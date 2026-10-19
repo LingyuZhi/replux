@@ -1,20 +1,26 @@
 """Bounded event delivery and cancellation through the public Agent boundary."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from contextlib import aclosing
 import json
+import os
 from pathlib import Path
+import shlex
+import signal
 from typing import Any
 
 import pytest
 
-from replux.agent import create_agent
+from replux.agent import Agent, create_agent
 from replux.events import AgentFailed, ReplyCompleted, TextDelta, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted
-from replux.tools import create_default_registry
+from replux.llm import AnthropicAdapter, IncompleteReplyError, LLMError, OpenAIAdapter, ProtocolAdapter, ResponseEvent
+from replux.tools import ToolDefinition, ToolRegistry, create_default_registry
 from replux.tools.commit import CommitHold
 from replux.tools.write_file import WriteFileTool
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
+from tests.test_run_command import command_call, process_state, wait_for_text
 
 
 class BurstSSE(ControlledSSE):
@@ -72,6 +78,129 @@ async def test_turn_keeps_running_while_its_consumer_pauses(protocol: str) -> No
     assert len([event for event in received if isinstance(event, ReplyCompleted)]) == 1
     assert len([event for event in received if isinstance(event, TurnFinished)]) == 1
     assert isinstance(received[-1], TurnFinished) and received[-1].reason == "completed"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("already_finished", [False, True])
+async def test_cancellation_during_process_creation_keeps_its_real_result_and_joins_the_group(
+    tmp_path: Path, protocol: str, already_finished: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn_entered, release_spawn = asyncio.Event(), asyncio.Event()
+    processes: list[asyncio.subprocess.Process] = []
+    create_subprocess = asyncio.create_subprocess_exec
+
+    async def hold_created_process(*argv: str, **kwargs: Any) -> asyncio.subprocess.Process:
+        process = await create_subprocess(*argv, **kwargs)
+        processes.append(process)
+        if already_finished:
+            await process.wait()
+        spawn_entered.set()
+        await release_spawn.wait()
+        return process
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", hold_created_process)
+    target, later = tmp_path / "kept.txt", tmp_path / "later.txt"
+    command = f"printf 'started\\n'; printf kept > {shlex.quote(str(target))}"
+    if not already_finished:
+        command += "; sleep 30"
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, (
+            command_call("run", command), command_call("later", f"printf no > {shlex.quote(str(later))}"),
+        ))),
+        ControlledSSE(reply_events(protocol)),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("run then cancel")
+        try:
+            await asyncio.wait_for(spawn_entered.wait(), timeout=2)
+            await wait_for_text(target)
+            agent.cancel()
+            waiting_started = asyncio.Event()
+
+            async def wait_idle() -> None:
+                waiting_started.set()
+                await agent.wait_idle()
+
+            waiting = asyncio.create_task(wait_idle())
+            await waiting_started.wait()
+            agent.cancel()
+            assert not waiting.done()
+            release_spawn.set()
+            await asyncio.wait_for(waiting, timeout=3)
+            received = [event async for event in events]
+            results = [event.result for event in received if isinstance(event, ToolFinished)]
+            expected_code = 0 if already_finished else -signal.SIGTERM
+            assert [result.status for result in results] == ["success" if already_finished else "cancelled", "skipped"]
+            assert results[0].details["exit_code"] == expected_code
+            assert "started\n" in results[0].output
+            if not already_finished:
+                assert "process group was stopped" in results[0].output
+                assert results[0].details["side_effects"] == "kept"
+            assert process_state(processes[0].pid) == "dead"
+            assert target.read_text(encoding="utf-8") == "kept" and not later.exists()
+            _ = [event async for event in agent.stream_reply("follow-up")]
+            replayed = result_pairs(protocol, transport.requests[1])
+            assert replayed[0][1]["details"]["exit_code"] == expected_code
+        finally:
+            release_spawn.set()
+            await events.aclose()
+            # Keep the regression safe even when startup cancellation loses
+            # the process handle in the implementation under test.
+            for process in processes:
+                if process.returncode is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    await process.wait()
+    assert len([event for event in received if isinstance(event, TurnFinished)]) == 1
+    assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancelling_full_queue_delivery_preserves_an_already_determined_request_failure(
+    protocol: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pending = BurstSSE(protocol, count=255)
+    pending.events.pop()
+    transport = RecordingTransport(pending)
+    adapter: ProtocolAdapter[Any] = (
+        AnthropicAdapter(provider_config(protocol), transport=transport) if protocol == "anthropic"
+        else OpenAIAdapter(provider_config(protocol), transport=transport)
+    )
+    request_failed = asyncio.Event()
+    stream_response = adapter.stream_response
+
+    async def observe_failure(
+        context: list[Any], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
+        system_prompt: str | None = None,
+    ) -> AsyncGenerator[ResponseEvent[Any], None]:
+        try:
+            async with aclosing(stream_response(
+                context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt,
+            )) as response:
+                async for event in response:
+                    yield event
+        except LLMError:
+            request_failed.set()
+            raise
+
+    # Observe the real protocol adapter's error at its public request boundary.
+    monkeypatch.setattr(adapter, "stream_response", observe_failure)
+    async with Agent(adapter, ToolRegistry()) as agent:
+        events = agent.stream_reply("hello")
+        try:
+            await asyncio.wait_for(request_failed.wait(), timeout=2)
+            assert pending.closed and not agent.is_idle
+            agent.cancel()
+            await asyncio.wait_for(agent.wait_idle(), timeout=2)
+            received = [event async for event in events]
+        finally:
+            await events.aclose()
+    [failure] = [event for event in received if isinstance(event, AgentFailed)]
+    assert isinstance(failure.error, IncompleteReplyError)
+    [terminal] = [event for event in received if isinstance(event, TurnFinished)]
+    assert terminal is received[-1] and terminal.reason == "failed"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

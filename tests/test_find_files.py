@@ -531,7 +531,7 @@ async def test_cancelling_a_search_skips_the_rest_of_the_batch(
             pass
         pending = asyncio.create_task(anext(reply))
         await wait_for_tick(marker)
-        pending.cancel()
+        client.cancel()
         finished = await asyncio.wait_for(pending, timeout=3)
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):

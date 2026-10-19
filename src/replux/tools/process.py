@@ -81,7 +81,7 @@ async def run_process_group(
     Timeout, cancellation, and a False return all finish the process group before
     this coroutine returns. Cancellation is reported on the outcome; it is not re-raised.
     """
-    process = await asyncio.create_subprocess_exec(
+    creating = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=os.fspath(cwd),
         stdin=subprocess.DEVNULL,
@@ -89,7 +89,16 @@ async def run_process_group(
         stderr=asyncio.subprocess.STDOUT,
         start_new_session=True,
         preexec_fn=_close_stdin,
-    )
+    ))
+    cancel_requested = False
+    # A child can already be running while subprocess setup is still awaited.
+    # Keep its handle so cancellation can stop and join the whole process group.
+    while not creating.done():
+        try:
+            await asyncio.wait({creating})
+        except asyncio.CancelledError:
+            cancel_requested = True
+    process = creating.result()
     pid = process.pid
     assert pid is not None
     try:
@@ -101,12 +110,12 @@ async def run_process_group(
         await process.wait()
         raise RuntimeError(f"Command process {pid} stayed in process group {pgid}.")
     reader = asyncio.create_task(_read_output(process, on_output))
-    cancel_requested = False
     timed_out = False
     deadline = time.monotonic() + timeout_seconds
     try:
         try:
-            await asyncio.wait({reader}, timeout=timeout_seconds)
+            if not cancel_requested:
+                await asyncio.wait({reader}, timeout=timeout_seconds)
         except asyncio.CancelledError:
             cancel_requested = True
         if not cancel_requested and not reader.done():
@@ -116,6 +125,10 @@ async def run_process_group(
         # Closing stdout does not extend the time limit. _shield keeps cleanup running if
         # the caller is cancelled again.
         natural = _natural_eof(reader)
+        if cancel_requested and process.returncode is not None and not _group_alive(pgid):
+            # Setup may return a handle after the whole command already exited.
+            # Drain its output below and retain that completed result.
+            natural = True
         parent = asyncio.current_task()
         already_cancelling = cancel_requested or (parent is not None and parent.cancelling() > 0)
         forced_timeout, saw_cancel = await _shield(_finish_process(

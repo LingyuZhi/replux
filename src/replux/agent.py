@@ -37,7 +37,7 @@ WORK_MODE_PROMPT = (
 class Agent(LLMClient, Generic[ContextItem]):
     """Own one Conversation Context, its mode, and its active Turn.
 
-    A Turn runs up to 50 model requests, including its final text response.
+    Each Turn runs in its own task, for up to 50 model requests including its final text response.
     """
 
     def __init__(self, adapter: ProtocolAdapter[ContextItem], tools: ToolRegistry) -> None:
@@ -142,7 +142,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._context.extend([*uncommitted, *self._adapter.tool_results(results)])
                 uncommitted = []
         except asyncio.CancelledError:
-            if reason != "completed":
+            if reason not in {"completed", "failed"}:
                 reason = "cancelled"
         yield TurnFinished(reason, turn_id=turn_id, step=step)
 

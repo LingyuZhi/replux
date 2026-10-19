@@ -180,7 +180,7 @@ class LLMClient(ABC):
 
     @abstractmethod
     async def aclose(self) -> None:
-        """Release the client's network resources."""
+        """Cancel the active Turn, wait for cleanup, and release session resources."""
 
     async def __aenter__(self) -> Self:
         return self
