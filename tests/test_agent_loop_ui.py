@@ -2,6 +2,7 @@
 
 import asyncio
 from collections.abc import AsyncGenerator
+import json
 from pathlib import Path
 
 import pytest
@@ -13,8 +14,9 @@ from replux.events import (
     AgentEvent, AgentFailed, ReplyCompleted, TextDelta, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import LLMClient, LLMError
+from replux.reply import ReplyMessage
 from replux.tui import RepluxApp, ToolCallView
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
 from tests.test_tool_batch import batch_events, read_call
 from tests.test_tool_ui import visible_text
 
@@ -44,6 +46,51 @@ async def test_each_step_keeps_its_text_and_reused_call_id_in_separate_views(
         assert visible_text(app).count("你好，世界") == 1
         assert app.query_one("#status", Static).content == "Ready"
         assert str(app.query_one(".turn-outcome", Static).content).startswith("Finished in ")
+    assert transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancelling_while_rendering_a_complete_reply_preserves_the_agents_terminal_reason(protocol: str) -> None:
+    events = reply_events(protocol)
+    if protocol == "anthropic":
+        events = [event for event in events if event["type"] != "content_block_delta"]
+        for event in events:
+            if event["type"] == "content_block_start":
+                event["content_block"]["text"] = "你好，世界\n"
+    else:
+        events = [event for event in events if event["type"] != "response.output_text.delta"]
+    transport = RecordingTransport([ControlledSSE(events), ControlledSSE(reply_events(protocol))])
+    app = RepluxApp(create_agent(provider_config(protocol), transport=transport), model="test-model")
+    async with app.run_test(size=(90, 40)) as pilot:
+        transcript = app.query_one("#transcript-content")
+        mount = transcript.mount
+        cancelled = False
+
+        async def cancel_when_reply_mounts(*children: object, **kwargs: object) -> None:
+            nonlocal cancelled
+            await mount(*children, **kwargs)  # type: ignore[arg-type]
+            if not cancelled and any(isinstance(child, ReplyMessage) for child in children):
+                cancelled = True
+                app.action_cancel_or_quit()
+
+        transcript.mount = cancel_when_reply_mounts  # type: ignore[assignment]
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "first"
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
+        await pilot.pause()
+        assert cancelled
+        assert str(app.query_one(".turn-outcome", Static).content).startswith("Finished in ")
+        assert visible_text(app).count("你好，世界") == 1
+        assert len(app.query(".reply")) == 1
+        assert app.query_one("#status", Static).content == "Ready"
+        prompt.text = "follow-up"
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
+    field = "messages" if protocol == "anthropic" else "input"
+    assert json.loads(transport.requests[1].content)[field] == [
+        {"role": "user", "content": "first"}, *native_reply(protocol), {"role": "user", "content": "follow-up"},
+    ]
     assert transport.closed
 
 

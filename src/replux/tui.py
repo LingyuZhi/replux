@@ -21,7 +21,7 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, ReplyCompleted, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished,
+    AgentEvent, AgentFailed, ReplyCompleted, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import IncompleteReplyError, LLMClient
 from replux.tools import ToolResult
@@ -481,12 +481,13 @@ class RepluxApp(App[None]):
         current_step: int | None = None
         tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
         outcome: str | None = None
+        terminal_reason: TurnReason | None = None
 
         async def show(event: AgentEvent) -> None:
             if not self.is_running:
                 return
-            if isinstance(event, TextDelta):
-                # Finish displaying the returned delta before forwarding cancellation.
+            if isinstance(event, (TextDelta, ReplyCompleted)):
+                # Finish displaying the returned text before forwarding cancellation.
                 rendering = asyncio.create_task(render_event(event))
                 try:
                     await asyncio.shield(rendering)
@@ -501,7 +502,7 @@ class RepluxApp(App[None]):
                 await show_event(event)
 
         async def show_event(event: AgentEvent) -> None:
-            nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome
+            nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome, terminal_reason
             self._follow_transcript()
             if event.step is not None and event.step != current_step:
                 current_step = event.step
@@ -565,6 +566,7 @@ class RepluxApp(App[None]):
                 message = str(event.error) if isinstance(event.error, IncompleteReplyError) else f"Request failed: {event.error}"
                 await transcript.mount(Static(message, classes="turn-status", markup=False))
             elif isinstance(event, TurnFinished):
+                terminal_reason = event.reason
                 outcome = {
                     "completed": "Finished in", "step_limit": "Stopped after",
                     "cancelled": "Cancelled after", "failed": "Failed after",
@@ -596,10 +598,11 @@ class RepluxApp(App[None]):
             if outcome is None:
                 outcome = "Finished in"
         except asyncio.CancelledError:
-            outcome = "Cancelled after"
-            for view in tools.values():
-                view.cancel()
-            raise
+            if terminal_reason in {None, "cancelled"}:
+                outcome = "Cancelled after"
+                for view in tools.values():
+                    view.cancel()
+                raise
         finally:
             for control in thinking_controls:
                 control.title = "Thoughts"
