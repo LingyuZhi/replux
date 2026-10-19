@@ -8,6 +8,7 @@ from textual.widgets import Collapsible, Static, TextArea
 from textual.worker import WorkerCancelled
 
 from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
 from tests.tui_support import screen_text
@@ -183,6 +184,7 @@ async def test_thinking_is_one_line_and_becomes_thoughts_only_after_turn_cleanup
 
         async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
+            failure: LLMError | None = None
             try:
                 yield ThinkingDelta("[bold]First thought[/bold]\n")
                 self.reached[0].set()
@@ -193,9 +195,14 @@ async def test_thinking_is_one_line_and_becomes_thoughts_only_after_turn_cleanup
                 if ending == "error":
                     raise LLMError("offline failure")
                 yield ReplyCompleted("end_turn", None, None)
+            except LLMError as error:
+                failure = error
             finally:
                 self.closing.set()
                 await self.finish_cleanup.wait()
+            if failure is not None:
+                yield AgentFailed(failure)
+                yield TurnFinished("failed")
 
         async def aclose(self) -> None:
             pass

@@ -21,7 +21,7 @@ from replux.tools.search_content import (
 )
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_find_files import arm_slow_ripgrep, install_slow_ripgrep, provider_file
 from tests.test_run_command import _term_gap, process_state, wait_for_tick
 from tests.test_tool_batch import batch_events, open_client, result_pairs
@@ -543,8 +543,8 @@ async def test_both_protocols_search_a_directory_and_an_explicit_file(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("find those strings")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "find those strings")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["call_dir", "call_file"]
     assert _lines(finished[0].result.output) == ["notes.txt:1:bat", "notes.txt:3:b.t"]
@@ -558,7 +558,7 @@ async def test_both_protocols_search_a_directory_and_an_explicit_file(
     assert _lines(str(replayed[1][1]["output"])) == ["only.txt:1:a.b"]
     assert result_pairs(protocol, follow_up)[0][0] == "call_dir"
     summary_body = json.loads(summary.content)
-    assert summary_body["tool_choice"] == ({"type": "none"} if protocol == "anthropic" else "none")
+    assert "tool_choice" not in summary_body
     tools = json.loads(transport.requests[0].content)["tools"]
     definition = next(tool for tool in tools if tool["name"] == "search_content")
     schema = definition["input_schema"] if protocol == "anthropic" else definition["parameters"]
@@ -583,7 +583,7 @@ async def test_cancelling_a_search_skips_the_rest_of_the_batch(
         ControlledSSE(reply_events(protocol)),
     ])
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("search then write")
+        reply = reply_content(client, "search then write")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -593,7 +593,7 @@ async def test_cancelling_a_search_skips_the_rest_of_the_batch(
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
             await anext(reply)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert isinstance(finished, ToolFinished) and isinstance(skipped, ToolFinished)
     assert finished.result.status == "cancelled"
     assert "process group was stopped" in finished.result.output

@@ -18,7 +18,7 @@ from replux.tools import FILE_OPERATION_TIMEOUT_SECONDS, ToolRegistry, ToolResul
 from replux.tools.commit import CommitHold
 from replux.tools.edit_file import EditFileTool
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_tool_batch import batch_events, open_client, result_pairs, text_gate
 from tests.test_tool_ui import provider_file, statuses
 from tests.test_write_file import write_call
@@ -497,8 +497,8 @@ async def test_both_protocols_edit_a_real_file_and_replay_the_result(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("edit the file")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "edit the file")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     assert (tmp_path / "notes.txt").read_bytes() == b"alpha gamma"
     assert not (tmp_path / "wrong.txt").exists()
@@ -513,7 +513,7 @@ async def test_both_protocols_edit_a_real_file_and_replay_the_result(
     ]
     assert [call_id for call_id, _ in result_pairs(protocol, follow_up)] == ["call_edit"]
     summary_body = json.loads(summary.content)
-    assert summary_body["tool_choice"] == ({"type": "none"} if protocol == "anthropic" else "none")
+    assert "tool_choice" not in summary_body
     assert "edit_file" in {tool["name"] for tool in json.loads(transport.requests[0].content)["tools"]}
     assert list(tmp_path.glob(".replux-*")) == []
 
@@ -536,7 +536,7 @@ async def test_an_edit_batch_keeps_the_finished_file_and_skips_the_rest(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("edit then write")]
+        received = [event async for event in reply_content(client, "edit then write")]
     assert (tmp_path / "a.txt").read_bytes() == b"done"
     assert (tmp_path / "later.txt").read_bytes() == b"keep"
     assert not (tmp_path / "blocked" / "nope").exists()
@@ -571,14 +571,14 @@ async def test_an_unfinished_edit_response_leaves_the_file_unchanged(
         received: list[object] = []
         if ending == "eof":
             with pytest.raises(IncompleteReplyError):
-                async for event in client.stream_reply("edit"):
+                async for event in reply_content(client, "edit"):
                     received.append(event)
         else:
             with pytest.raises(LLMError) as caught:
-                async for event in client.stream_reply("edit"):
+                async for event in reply_content(client, "edit"):
                     received.append(event)
             assert not isinstance(caught.value, IncompleteReplyError)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert (tmp_path / "a.txt").read_bytes() == b"old"
     assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
     field = "messages" if protocol == "anthropic" else "input"
@@ -620,7 +620,7 @@ async def test_a_failed_summary_keeps_the_edit_and_its_result(
         received: list[object] = []
 
         async def consume() -> None:
-            async for event in client.stream_reply("edit it"):
+            async for event in reply_content(client, "edit it"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -632,7 +632,7 @@ async def test_a_failed_summary_keeps_the_edit_and_its_result(
                 consuming.cancel()
                 await asyncio.wait_for(held[0].closing.wait(), timeout=2)
                 with pytest.raises(RuntimeError, match="in progress"):
-                    await anext(client.stream_reply("too soon"))
+                    await anext(reply_content(client, "too soon"))
             else:
                 with pytest.raises(LLMError):
                     await asyncio.wait_for(consuming, timeout=2)
@@ -643,7 +643,7 @@ async def test_a_failed_summary_keeps_the_edit_and_its_result(
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(consuming, timeout=2)
         assert not any(isinstance(event, ReplyCompleted) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     assert (tmp_path / "a.txt").read_bytes() == b"kept"
     pairs = result_pairs(protocol, requests[-1])
@@ -672,7 +672,7 @@ async def test_cancelling_a_turn_keeps_only_an_edit_that_already_started(
         ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
     ])
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("edit them")
+        reply = reply_content(client, "edit them")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -687,7 +687,7 @@ async def test_cancelling_a_turn_keeps_only_an_edit_that_already_started(
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
             await anext(reply)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert isinstance(finished, ToolFinished) and isinstance(skipped, ToolFinished)
     assert skipped.result.status == "skipped"
     assert (tmp_path / "later.txt").read_bytes() == b"keep"

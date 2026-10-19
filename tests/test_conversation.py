@@ -7,7 +7,7 @@ import httpx2 as httpx
 
 from replux.agent import create_agent
 from replux.llm import IncompleteReplyError, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta
-from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -19,15 +19,16 @@ async def test_next_request_replays_each_completed_turn(protocol: str, refusal: 
     async with create_agent(provider_config(protocol), transport=transport) as client:
         assert client.mode == "work"
         for user_input in ["  第一问  ", "为什么？", "再说明一次"]:
-            received = [event async for event in client.stream_reply(user_input)]
+            received = [event async for event in reply_content(client, user_input)]
             expected.append({"role": "user", "content": user_input})
             field = "messages" if protocol == "anthropic" else "input"
             request = json.loads(transport.requests[-1].content)
             assert request[field] == expected
             assert set(request) == (
-                {"model", "messages", "max_tokens", "tools", "stream"} if protocol == "anthropic"
-                else {"model", "input", "tools", "stream", "store"}
+                {"model", "messages", "max_tokens", "tools", "stream", "system"} if protocol == "anthropic"
+                else {"model", "input", "tools", "stream", "store", "instructions"}
             )
+            assert "Work Mode" in request["system" if protocol == "anthropic" else "instructions"]
             stop_reason = ("refusal" if refusal else "end_turn") if protocol == "anthropic" else "completed"
             chunks = ["抱歉，", "无法回答。\n"] if refusal else ["你好", "，世界\n"]
             assert received == [TextDelta(chunks[0]), TextDelta(chunks[1]), ReplyCompleted(stop_reason, 11, 5)]
@@ -53,10 +54,10 @@ async def test_turn_commit_requires_final_success_and_finished_cleanup(
     ])
     received: list[StreamEvent] = []
     async with create_agent(provider_config(protocol), transport=transport) as client:
-        _ = [event async for event in client.stream_reply("first")]
+        _ = [event async for event in reply_content(client, "first")]
 
         async def consume() -> None:
-            async for event in client.stream_reply("pending"):
+            async for event in reply_content(client, "pending"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -69,7 +70,7 @@ async def test_turn_commit_requires_final_success_and_finished_cleanup(
             assert received == [TextDelta("你好"), TextDelta("，世界\n")]
             assert not consuming.done()
             with pytest.raises(RuntimeError, match="in progress"):
-                await anext(client.stream_reply("too soon"))
+                await anext(reply_content(client, "too soon"))
             assert len(transport.requests) == 2
         finally:
             pending.release.set()
@@ -82,7 +83,7 @@ async def test_turn_commit_requires_final_success_and_finished_cleanup(
         assert pending.closed
         completions = [event for event in received if isinstance(event, ReplyCompleted)]
         assert len(completions) == (0 if cleanup_failure else 1)
-        _ = [event async for event in client.stream_reply("after cleanup")]
+        _ = [event async for event in reply_content(client, "after cleanup")]
     expected = [{"role": "user", "content": "first"}, *native_reply(protocol)]
     if not cleanup_failure:
         expected.extend([{"role": "user", "content": "pending"}, *native_reply(protocol)])
@@ -98,14 +99,14 @@ async def test_abandoned_reply_closes_stream_and_stays_out_of_next_request(proto
     abandoned = ControlledSSE(events, gate_after=len(events) - 2)
     transport = RecordingTransport([ControlledSSE(reply_events(protocol)), abandoned, ControlledSSE(reply_events(protocol))])
     async with create_agent(provider_config(protocol), transport=transport) as client:
-        _ = [event async for event in client.stream_reply("first")]
-        reply = client.stream_reply("abandoned")
+        _ = [event async for event in reply_content(client, "first")]
+        reply = reply_content(client, "abandoned")
         assert await anext(reply) == TextDelta("你好")
         assert await anext(reply) == TextDelta("，世界\n")
         await asyncio.wait_for(reply.aclose(), timeout=2)
         assert abandoned.closed
         assert [event async for event in reply] == []
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[2].content)[field] == [
         {"role": "user", "content": "first"}, *native_reply(protocol),
@@ -126,10 +127,10 @@ async def test_unfinished_turn_preserves_previously_completed_history(protocol: 
     ]
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(protocol), transport=transport) as client:
-        _ = [event async for event in client.stream_reply("first")]
+        _ = [event async for event in reply_content(client, "first")]
         received: list[StreamEvent] = []
         with pytest.raises(IncompleteReplyError) as caught:
-            async for event in client.stream_reply("unfinished"):
+            async for event in reply_content(client, "unfinished"):
                 received.append(event)
         if ending == "tool_terminal" and protocol == "anthropic":
             assert "tool request is incomplete" in str(caught.value)
@@ -138,7 +139,7 @@ async def test_unfinished_turn_preserves_previously_completed_history(protocol: 
         elif ending == "tool_terminal":
             assert "tool request is unfinished" in str(caught.value)
         assert received == [TextDelta("你好"), TextDelta("，世界\n")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[2].content)[field] == [
@@ -159,12 +160,12 @@ async def test_anthropic_replays_native_thinking_signature_redacted_and_citation
     streams = [ControlledSSE(events), ControlledSSE()]
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(), transport=transport) as client:
-        received = [event async for event in client.stream_reply("first")]
+        received = [event async for event in reply_content(client, "first")]
         assert received == [
             ThinkingDelta("先分析\n"), ThinkingDelta("再回答"),
             TextDelta("你好"), TextDelta("，世界\n"), ReplyCompleted("end_turn", 11, 5),
         ]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert json.loads(transport.requests[1].content)["messages"] == [
         {"role": "user", "content": "first"},
         {"role": "assistant", "content": [

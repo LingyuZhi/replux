@@ -15,6 +15,7 @@ from textual.widgets import Collapsible, Static, TextArea
 
 from replux.cli import create_app
 from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, create_client
+from replux.events import AgentFailed, TurnFinished
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
 from tests.test_config import VALID_YAML
@@ -137,7 +138,9 @@ async def test_streaming_follows_bottom_and_preserves_old_transcript_while_editi
                 self.reached[index].set()
                 await self.release[index].wait()
             if ending == "error":
-                raise LLMError("offline failure")
+                yield AgentFailed(LLMError("offline failure"))
+                yield TurnFinished("failed")
+                return
             yield ReplyCompleted("end_turn", None, None)
 
         async def aclose(self) -> None:

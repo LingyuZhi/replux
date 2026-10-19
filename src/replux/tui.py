@@ -20,11 +20,10 @@ from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, Static, TextArea
 
-from replux.agent import AgentEvent
-from replux.llm import (
-    IncompleteReplyError, LLMClient, LLMError, TextDelta, ThinkingDelta,
-    ToolBatchLimitError, ToolFinished, ToolStarted,
+from replux.events import (
+    AgentEvent, AgentFailed, ReplyCompleted, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished,
 )
+from replux.llm import IncompleteReplyError, LLMClient
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
@@ -478,9 +477,14 @@ class RepluxApp(App[None]):
         thinking_text = ""
         thinking: Static | None = None
         thinking_control: Collapsible | None = None
-        tools: dict[str, ToolCallView] = {}
+        thinking_controls: list[Collapsible] = []
+        current_step: int | None = None
+        tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
+        outcome: str | None = None
 
         async def show(event: AgentEvent) -> None:
+            if not self.is_running:
+                return
             if isinstance(event, TextDelta):
                 # Finish displaying the returned delta before forwarding cancellation.
                 rendering = asyncio.create_task(render_event(event))
@@ -497,8 +501,12 @@ class RepluxApp(App[None]):
                 await show_event(event)
 
         async def show_event(event: AgentEvent) -> None:
-            nonlocal reply, text, thinking, thinking_text, thinking_control
+            nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome
             self._follow_transcript()
+            if event.step is not None and event.step != current_step:
+                current_step = event.step
+                reply, text = None, ""
+                thinking, thinking_text, thinking_control = None, "", None
             if isinstance(event, TextDelta):
                 text += event.text
                 if event.text.strip():
@@ -521,31 +529,49 @@ class RepluxApp(App[None]):
                         thinking, title="Thinking", collapsed=True,
                         collapsed_symbol="+", expanded_symbol="-", classes="thinking",
                     )
+                    thinking_controls.append(thinking_control)
                     await transcript.mount(
-                        thinking_control,
-                        after=user,
+                        thinking_control, after=user if event.step in {None, 1} else None,
                     )
                 else:
                     thinking.update(thinking_text)
             elif isinstance(event, ToolStarted):
                 view = ToolCallView(event.name, event.arguments)
-                tools[event.call_id] = view
+                tools[event.turn_id, event.step, event.call_id] = view
                 await transcript.mount(view)
                 self._show_activity(_tool_title(event.name, event.arguments, ongoing=True))
                 reply = None
                 text = ""
             elif isinstance(event, ToolFinished):
-                finished = tools.get(event.call_id)
+                key = (event.turn_id, event.step, event.call_id)
+                finished = tools.get(key)
                 if finished is None:
                     finished = ToolCallView(event.name, event.arguments, running=False)
-                    tools[event.call_id] = finished
+                    tools[key] = finished
                     await transcript.mount(finished)
                 finished.finish(event.result, event.duration_seconds)
                 self._show_activity("Working…")
                 reply = None
                 text = ""
+            elif isinstance(event, ReplyCompleted) and event.text:
+                if reply is None:
+                    reply = ReplyMessage()
+                    await transcript.mount(reply)
+                if event.text != text:
+                    text = event.text
+                    await reply.update(text)
+            elif isinstance(event, AgentFailed):
+                outcome = "Failed after"
+                message = str(event.error) if isinstance(event.error, IncompleteReplyError) else f"Request failed: {event.error}"
+                await transcript.mount(Static(message, classes="turn-status", markup=False))
+            elif isinstance(event, TurnFinished):
+                outcome = {
+                    "completed": "Finished in", "step_limit": "Stopped after",
+                    "cancelled": "Cancelled after", "failed": "Failed after",
+                }[event.reason]
+                if event.reason == "step_limit":
+                    await transcript.mount(Static("Step limit reached", classes="turn-status", markup=False))
 
-        outcome: str | None = None
         try:
             self._follow_transcript()
             await transcript.mount(user)
@@ -561,27 +587,22 @@ class RepluxApp(App[None]):
                     try:
                         await show(event)
                     except asyncio.CancelledError:
-                        # The generator is paused on the event just shown. Throw cancellation
-                        # there so an unstarted call stays skipped and the UI can render it.
+                        # Forward cancellation at the paused event, then display
+                        # the results produced after real tool cleanup.
                         await _show_after_cancel(events, show)
                         raise
-            outcome = "Finished in"
+            if outcome == "Cancelled after":
+                raise asyncio.CancelledError
+            if outcome is None:
+                outcome = "Finished in"
         except asyncio.CancelledError:
             outcome = "Cancelled after"
             for view in tools.values():
                 view.cancel()
             raise
-        except LLMError as error:
-            outcome = "Failed after"
-            if isinstance(error, (IncompleteReplyError, ToolBatchLimitError)):
-                message = str(error)
-            else:
-                message = f"Request failed: {error}"
-            self._follow_transcript()
-            await transcript.mount(Static(message, classes="turn-status", markup=False))
         finally:
-            if thinking_control is not None:
-                thinking_control.title = "Thoughts"
+            for control in thinking_controls:
+                control.title = "Thoughts"
             if outcome is not None and self.is_running:
                 elapsed = self.query_one(TurnActivity).elapsed
                 self._follow_transcript()

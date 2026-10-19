@@ -11,7 +11,7 @@ from textual.widgets import Static, TextArea
 from replux.agent import create_agent
 from replux.llm import AuthenticationError, LLMError, NetworkError, RateLimitError, StreamEvent, TextDelta
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
 from tests.tui_support import screen_lines, screen_text
 
 
@@ -46,7 +46,7 @@ async def test_stream_error_codes_keep_their_category_and_actual_http_status(
     received: list[StreamEvent] = []
     async with create_agent(config, transport=transport) as client:
         with pytest.raises(error_type) as caught:
-            async for event in client.stream_reply("failed"):
+            async for event in reply_content(client, "failed"):
                 received.append(event)
         assert type(caught.value) is error_type
         assert caught.value.status_code == 200
@@ -58,7 +58,7 @@ async def test_stream_error_codes_keep_their_category_and_actual_http_status(
         assert failed.closed
         assert received == [TextDelta("你好")]
         assert len(transport.requests) == 1
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 2
     assert json.loads(transport.requests[-1].content)[field] == [{"role": "user", "content": "follow-up"}]
@@ -101,9 +101,9 @@ async def test_request_errors_keep_cause_and_status_without_retry_or_history_cha
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
 
     async with create_agent(config, transport=httpx.MockTransport(respond)) as client:
-        _ = [event async for event in client.stream_reply("first")]
+        _ = [event async for event in reply_content(client, "first")]
         with pytest.raises(error_type, match=hint) as caught:
-            _ = [event async for event in client.stream_reply("failed")]
+            _ = [event async for event in reply_content(client, "failed")]
         error = caught.value
         assert type(error) is error_type
         assert error.status_code == (failure if isinstance(failure, int) else None)
@@ -114,7 +114,7 @@ async def test_request_errors_keep_cause_and_status_without_retry_or_history_cha
             assert error.retry_after == "60"
         assert config.api_key not in str(error)
         assert len(requests) == 2
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     field = "messages" if protocol == "anthropic" else "input"
     assert len(requests) == 3
@@ -142,10 +142,10 @@ async def test_cancel_closes_stream_and_discards_late_events_and_unfinished_turn
     transport = RecordingTransport(streams)
     received: list[StreamEvent] = []
     async with create_agent(provider_config(protocol), transport=transport) as client:
-        _ = [event async for event in client.stream_reply("first")]
+        _ = [event async for event in reply_content(client, "first")]
 
         async def consume() -> None:
-            async for event in client.stream_reply("cancelled"):
+            async for event in reply_content(client, "cancelled"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -161,7 +161,7 @@ async def test_cancel_closes_stream_and_discards_late_events_and_unfinished_turn
             assert not pending.closed
             assert received == expected
             with pytest.raises(RuntimeError, match="in progress"):
-                await anext(client.stream_reply("too soon"))
+                await anext(reply_content(client, "too soon"))
             assert len(transport.requests) == 2
         finally:
             pending.release.set()
@@ -170,7 +170,7 @@ async def test_cancel_closes_stream_and_discards_late_events_and_unfinished_turn
                 await asyncio.wait_for(consuming, timeout=2)
         assert pending.closed
         assert received == expected
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[-1].content)[field] == [
@@ -274,7 +274,7 @@ async def test_cancel_during_stream_cleanup_waits_before_releasing_client(protoc
     received: list[StreamEvent] = []
     async with create_agent(provider_config(protocol), transport=transport) as client:
         async def consume() -> None:
-            async for event in client.stream_reply("cancelled during cleanup"):
+            async for event in reply_content(client, "cancelled during cleanup"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -287,14 +287,14 @@ async def test_cancel_during_stream_cleanup_waits_before_releasing_client(protoc
                 await asyncio.wait_for(asyncio.shield(consuming), timeout=0.05)
             assert not pending.closed
             with pytest.raises(RuntimeError, match="in progress"):
-                await anext(client.stream_reply("too soon"))
+                await anext(reply_content(client, "too soon"))
         finally:
             pending.release_close.set()
             with pytest.raises(asyncio.CancelledError):
                 await asyncio.wait_for(consuming, timeout=2)
         assert pending.closed
         assert received == [TextDelta("你好"), TextDelta("，世界\n")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 2
     assert json.loads(transport.requests[-1].content)[field] == [{"role": "user", "content": "follow-up"}]

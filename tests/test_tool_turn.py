@@ -8,11 +8,11 @@ import pytest
 from replux.agent import Agent, create_agent
 from replux.llm import (
     AnthropicAdapter, IncompleteReplyError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta,
-    ToolBatchLimitError, ToolFinished, ToolStarted,
+    ToolFinished, ToolStarted,
 )
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry
 from tests.support import (
-    ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use, provider_config,
+    ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use, provider_config, reply_content,
     reply_events, tool_use_events,
 )
 
@@ -60,7 +60,7 @@ def messages(request: Any) -> list[dict[str, Any]]:
     return list(decoded)
 
 
-async def test_anthropic_reads_a_real_file_and_summarizes_with_tools_disabled(
+async def test_anthropic_reads_a_real_file_and_keeps_tools_available(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "notes.txt").write_text("第一行\nsecond\n", encoding="utf-8")
@@ -69,8 +69,8 @@ async def test_anthropic_reads_a_real_file_and_summarizes_with_tools_disabled(
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("读一下 notes.txt")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "读一下 notes.txt")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     result = ToolResult("success", "1\t第一行\n2\tsecond", details={
         "path": str(tmp_path / "notes.txt"), "start_line": 1, "end_line": 2,
@@ -88,7 +88,7 @@ async def test_anthropic_reads_a_real_file_and_summarizes_with_tools_disabled(
     assert "tool_choice" not in first
     assert first["messages"] == [{"role": "user", "content": "读一下 notes.txt"}]
     assert summary["tools"] == first["tools"]
-    assert summary["tool_choice"] == {"type": "none"}
+    assert "tool_choice" not in summary
     committed = [
         {"role": "user", "content": "读一下 notes.txt"},
         native_tool_use({"path": "notes.txt"}),
@@ -119,8 +119,8 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
     transport = RecordingTransport(streams)
     async with create_agent(provider_config("openai"), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("读一下 notes.txt")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "读一下 notes.txt")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     notes = ToolResult("success", "1\t第一行\n2\tsecond", details={
         "path": str(tmp_path / "notes.txt"), "start_line": 1, "end_line": 2,
@@ -145,7 +145,7 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
     assert first["input"] == [{"role": "user", "content": "读一下 notes.txt"}]
     assert first["store"] is False
     assert summary["tools"] == first["tools"]
-    assert summary["tool_choice"] == "none"
+    assert "tool_choice" not in summary
     assert follow_up["tools"] == first["tools"]
     assert "tool_choice" not in follow_up
     reasoning = {
@@ -191,7 +191,7 @@ async def test_responses_tool_runs_only_after_the_response_completes_and_closes(
     received: list[StreamEvent] = []
     async with create_agent(provider_config("openai"), transport=transport) as client:
         async def consume() -> None:
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -234,11 +234,11 @@ async def test_unfinished_responses_tool_call_executes_nothing_and_stays_out_of_
     received: list[StreamEvent] = []
     async with create_agent(provider_config("openai"), transport=transport) as client:
         with pytest.raises(IncompleteReplyError):
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
         assert received == [TextDelta("我先读文件。")]
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert unfinished.closed
     assert responses_input(transport.requests[1]) == [{"role": "user", "content": "follow-up"}]
 
@@ -256,11 +256,11 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
     received: list[StreamEvent] = []
     async with create_agent(provider_config("openai"), transport=transport) as client:
         with pytest.raises(IncompleteReplyError):
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
         assert any(isinstance(event, ToolFinished) for event in received)
         assert not any(isinstance(event, ReplyCompleted) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     history = responses_input(transport.requests[2])
     assert history[0] == {"role": "user", "content": "read it"}
     assert history[3]["type"] == "function_call" and history[3]["call_id"] == "call_notes"
@@ -284,7 +284,7 @@ async def test_responses_invalid_arguments_use_the_shared_tool_error(
     events = function_call_events((("fc_bad", "call_bad", "read_file", (arguments,)),))
     transport = RecordingTransport([ControlledSSE(events), ControlledSSE(reply_events("openai"))])
     async with create_agent(provider_config("openai"), transport=transport) as client:
-        received = [event async for event in client.stream_reply("read it")]
+        received = [event async for event in reply_content(client, "read it")]
     [finished] = [event for event in received if isinstance(event, ToolFinished)]
     assert (finished.result.status, finished.result.error_code) == ("error", "invalid_arguments")
     assert "content" not in finished.result.output
@@ -307,7 +307,7 @@ async def test_tool_errors_are_returned_to_the_model_and_the_turn_completes(
     }[tool_call]
     transport = RecordingTransport([ControlledSSE(tool_use_events((arguments,), name=name)), ControlledSSE(reply_events())])
     async with create_agent(provider_config(), transport=transport) as client:
-        received = [event async for event in client.stream_reply("read it")]
+        received = [event async for event in reply_content(client, "read it")]
     [finished] = [event for event in received if isinstance(event, ToolFinished)]
     assert (finished.result.status, finished.result.error_code) == ("error", code)
     assert received[-1] == ReplyCompleted("end_turn", 11, 5)
@@ -331,7 +331,7 @@ async def test_tool_runs_only_after_the_response_completes_and_closes(
     received: list[StreamEvent] = []
     async with create_agent(provider_config(), transport=transport) as client:
         async def consume() -> None:
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -368,11 +368,11 @@ async def test_unfinished_tool_response_executes_nothing_and_stays_out_of_contex
     received: list[StreamEvent] = []
     async with create_agent(provider_config(), transport=transport) as client:
         with pytest.raises(IncompleteReplyError):
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
         assert received == [ThinkingDelta("先看文件"), TextDelta("我先读文件。")]
         assert len(transport.requests) == 1
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert unfinished.closed
     assert messages(transport.requests[1]) == [{"role": "user", "content": "follow-up"}]
 
@@ -391,7 +391,7 @@ async def test_unpairable_tool_calls_execute_nothing(
     async with create_agent(provider_config(), transport=transport) as client:
         received: list[StreamEvent] = []
         with pytest.raises(IncompleteReplyError, match="IDs"):
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
     assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
     assert len(transport.requests) == 1
@@ -424,7 +424,7 @@ async def test_ended_tool_batch_commits_its_real_results_without_a_summary(endin
     registry.register(tool)
     transport = RecordingTransport([ControlledSSE(tool_use_events()), ControlledSSE(reply_events())])
     async with Agent(AnthropicAdapter(provider_config(), transport=transport), registry) as client:
-        reply = client.stream_reply("read it")
+        reply = reply_content(client, "read it")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         if ending == "cancel_during_tool":
@@ -440,10 +440,10 @@ async def test_ended_tool_batch_commits_its_real_results_without_a_summary(endin
             await reply.aclose()
         assert not tool.release.is_set()
         assert len(transport.requests) == 1
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     status, output = {
         "cancel_during_tool": ("cancelled", "Cancelled by the user before the tool call finished."),
-        "close_after_start": ("skipped", "Not run because the user cancelled the Turn."),
+        "close_after_start": ("cancelled", "Cancelled by the user before the tool call finished."),
     }[ending]
     assert messages(transport.requests[1]) == [
         {"role": "user", "content": "read it"},
@@ -453,22 +453,24 @@ async def test_ended_tool_batch_commits_its_real_results_without_a_summary(endin
     ]
 
 
-async def test_tool_request_in_the_summary_stops_the_turn_and_keeps_earlier_results(
+async def test_another_tool_step_continues_and_keeps_earlier_results(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     (tmp_path / "notes.txt").write_text("content\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     again = tool_use_events(call_id="toolu_again")
-    transport = RecordingTransport([ControlledSSE(tool_use_events()), ControlledSSE(again), ControlledSSE(reply_events())])
+    transport = RecordingTransport([
+        ControlledSSE(tool_use_events()), ControlledSSE(again),
+        ControlledSSE(reply_events()), ControlledSSE(reply_events()),
+    ])
     async with create_agent(provider_config(), transport=transport) as client:
         received: list[StreamEvent] = []
-        with pytest.raises(ToolBatchLimitError):
-            async for event in client.stream_reply("read it"):
-                received.append(event)
-        assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["toolu_read"]
-        assert not any(isinstance(event, ReplyCompleted) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
-    history = messages(transport.requests[2])
+        received = [event async for event in reply_content(client, "read it")]
+        assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["toolu_read", "toolu_again"]
+        assert isinstance(received[-1], ReplyCompleted)
+        _ = [event async for event in reply_content(client, "follow-up")]
+    history = messages(transport.requests[3])
     assert history[:2] == [{"role": "user", "content": "read it"}, native_tool_use({"path": "notes.txt"})]
     assert history[2]["content"][0]["tool_use_id"] == "toolu_read"
-    assert history[3:] == [{"role": "user", "content": "follow-up"}]
+    assert history[4]["content"][0]["tool_use_id"] == "toolu_again"
+    assert history[5:] == [*native_reply("anthropic"), {"role": "user", "content": "follow-up"}]

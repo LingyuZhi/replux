@@ -1,13 +1,53 @@
 """Controlled HTTP responses at the SDK's transport boundary."""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing
+from dataclasses import replace
 import json
 from typing import Any
 
 import httpx2 as httpx
 
 from replux.config import ProviderConfig
+from replux.events import AgentEvent, AgentFailed, ReplyCompleted, TurnFinished, UserMessageAccepted
+from replux.llm import LLMClient
+
+
+async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[AgentEvent, None]:
+    """Project content for older protocol regressions; lifecycle tests consume Agent directly.
+
+    Keep their assertions about text, native replay, and resource cleanup independent
+    of location metadata. Forward cancellation to the paused public stream.
+    """
+    async with aclosing(client.stream_reply(user_input)) as events:
+        pending: AgentEvent | None = None
+        while True:
+            if pending is None:
+                try:
+                    event = await anext(events)
+                except StopAsyncIteration:
+                    return
+            else:
+                event, pending = pending, None
+            if isinstance(event, UserMessageAccepted):
+                continue
+            if isinstance(event, AgentFailed):
+                raise event.error
+            if isinstance(event, TurnFinished):
+                if event.reason == "cancelled":
+                    raise asyncio.CancelledError
+                return
+            content = replace(event, turn_id=None, step=None)
+            if isinstance(content, ReplyCompleted):
+                content = replace(content, text="")
+            try:
+                yield content
+            except asyncio.CancelledError:
+                try:
+                    pending = await events.athrow(asyncio.CancelledError())
+                except StopAsyncIteration:
+                    return
 
 
 def provider_config(protocol: str = "anthropic") -> ProviderConfig:

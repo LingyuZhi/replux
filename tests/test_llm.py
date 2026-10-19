@@ -13,7 +13,7 @@ import openai
 
 from replux.llm import LLMClient, LLMError, ReplyCompleted, TextDelta, create_client
 from replux.tools import create_default_registry
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
 
 
 @pytest.mark.parametrize(
@@ -39,7 +39,7 @@ async def test_rejected_thinking_configuration_is_reported_without_fallback(
     config = replace(provider_config(), thinking=thinking)
     async with create_client(config, transport=httpx.MockTransport(reject)) as client:
         with pytest.raises(LLMError, match="thinking") as caught:
-            await anext(client.stream_reply("hello"))
+            await anext(reply_content(client, "hello"))
 
     assert isinstance(caught.value.__cause__, APIStatusError)
     assert caught.value.__cause__.status_code == 400
@@ -65,7 +65,7 @@ async def test_rejected_effort_is_reported_without_changing_the_request(protocol
     config = replace(provider_config(protocol), thinking_effort="max")
     async with create_client(config, transport=httpx.MockTransport(reject)) as client:
         with pytest.raises(LLMError, match="thinking") as caught:
-            await anext(client.stream_reply("hello"))
+            await anext(reply_content(client, "hello"))
 
     assert caught.value.status_code == 400
     assert "test-secret-never-display" not in str(caught.value)
@@ -92,7 +92,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
     assert isinstance(client, LLMClient)
 
     async with client:
-        reply = client.stream_reply("  你好，Replux  ")
+        reply = reply_content(client, "  你好，Replux  ")
         assert await anext(reply) == TextDelta("你好")
         assert await anext(reply) == TextDelta("，世界\n")
         completed = asyncio.create_task(anext(reply))
@@ -110,11 +110,14 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
     assert transport.closed
     assert len(transport.requests) == 1
     request = transport.requests[0]
+    body = json.loads(request.content)
+    prompt = body.pop("system" if protocol == "anthropic" else "instructions")
+    assert "Work Mode" in prompt
     if protocol == "anthropic":
         assert str(request.url) == "https://gateway.example/anthropic/v2/v1/messages"
         assert request.headers["x-api-key"] == "${LITERAL_KEY}"
         assert "authorization" not in request.headers
-        assert json.loads(request.content) == {
+        assert body == {
             "model": "custom-model-20261001", "max_tokens": 128000,
             "messages": [{"role": "user", "content": "  你好，Replux  "}], "stream": True,
             "tools": [
@@ -125,7 +128,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
     else:
         assert str(request.url) == "https://gateway.example/anthropic/v2/responses"
         assert request.headers["authorization"] == "Bearer ${LITERAL_KEY}"
-        assert json.loads(request.content) == {
+        assert body == {
             "model": "custom-model-20261001",
             "input": [{"role": "user", "content": "  你好，Replux  "}],
             "stream": True, "store": False,
@@ -147,7 +150,7 @@ async def test_completed_refusal_is_visible_reply_text(protocol: str) -> None:
     stream = ControlledSSE(reply_events(protocol, refusal=True))
     transport = RecordingTransport(stream)
     async with create_client(provider_config(protocol), transport=transport) as client:
-        received = [event async for event in client.stream_reply("hello")]
+        received = [event async for event in reply_content(client, "hello")]
 
     stop_reason = "refusal" if protocol == "anthropic" else "completed"
     assert received == [TextDelta("抱歉，"), TextDelta("无法回答。\n"), ReplyCompleted(stop_reason, 11, 5)]
@@ -193,7 +196,7 @@ async def test_usage_is_final_cumulative_data_with_missing_values_unknown(
         events.insert(5, {"type": "message_delta", "delta": {"stop_reason": None}, "usage": {"output_tokens": 2}})
     transport = RecordingTransport(ControlledSSE(events))
     async with create_client(provider_config(protocol), transport=transport) as client:
-        received = [event async for event in client.stream_reply("hello")]
+        received = [event async for event in reply_content(client, "hello")]
 
     stop_reason = "end_turn" if protocol == "anthropic" else "completed"
     tokens = expected if protocol == "anthropic" else openai_expected
@@ -219,7 +222,7 @@ async def test_incomplete_or_unsupported_response_never_publishes_completion(fai
     received = []
     async with create_client(provider_config(), transport=RecordingTransport(stream)) as client:
         with pytest.raises(RuntimeError):
-            async for event in client.stream_reply("hello"):
+            async for event in reply_content(client, "hello"):
                 received.append(event)
     assert not any(isinstance(event, ReplyCompleted) for event in received)
     assert stream.closed
@@ -244,7 +247,7 @@ async def test_openai_terminal_failure_closes_without_waiting_for_eof(terminal: 
     received = []
     async with create_client(provider_config("openai"), transport=transport) as client:
         async def consume() -> None:
-            async for event in client.stream_reply("hello"):
+            async for event in reply_content(client, "hello"):
                 received.append(event)
 
         with pytest.raises(LLMError) as caught:
@@ -276,7 +279,7 @@ async def test_openai_requires_a_completed_supported_response(failure: str) -> N
     received = []
     async with create_client(provider_config("openai"), transport=transport) as client:
         with pytest.raises(LLMError):
-            async for event in client.stream_reply("hello"):
+            async for event in reply_content(client, "hello"):
                 received.append(event)
     assert not any(isinstance(event, ReplyCompleted) for event in received)
     assert stream.closed
@@ -310,8 +313,8 @@ async def test_openai_replays_complete_output_without_displaying_reasoning() -> 
     follow_up = ControlledSSE(reply_events("openai"))
     transport = RecordingTransport([stream, follow_up])
     async with create_client(provider_config("openai"), transport=transport) as client:
-        received = [event async for event in client.stream_reply("hello")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "hello")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert received == [TextDelta("你好"), TextDelta("，世界\n"), ReplyCompleted("completed", 11, 5)]
     request = json.loads(transport.requests[1].content)
     assert request["input"] == [
@@ -319,7 +322,7 @@ async def test_openai_replays_complete_output_without_displaying_reasoning() -> 
         *events[-1]["response"]["output"],
         {"role": "user", "content": "follow-up"},
     ]
-    assert set(request) == {"model", "input", "tools", "stream", "store"}
+    assert set(request) == {"model", "input", "tools", "stream", "store", "instructions"}
     assert request["store"] is False
     assert stream.closed
     assert follow_up.closed
@@ -331,9 +334,9 @@ async def test_concurrent_reply_is_rejected_before_another_request(protocol: str
     stream = ControlledSSE(reply_events(protocol))
     transport = RecordingTransport(stream)
     async with create_client(provider_config(protocol), transport=transport) as client:
-        async with aclosing(client.stream_reply("first")) as first:
+        async with aclosing(reply_content(client, "first")) as first:
             assert await anext(first) == TextDelta("你好")
-            async with aclosing(client.stream_reply("second")) as second:
+            async with aclosing(reply_content(client, "second")) as second:
                 with pytest.raises(RuntimeError, match="in progress"):
                     await anext(second)
     assert stream.closed
@@ -361,7 +364,7 @@ async def test_sdk_request_failure_has_no_automatic_retry(failure: int | str, pr
 
     async with create_client(provider_config(protocol), transport=httpx.MockTransport(fail)) as client:
         with pytest.raises(LLMError) as caught:
-            await anext(client.stream_reply("hello"))
+            await anext(reply_content(client, "hello"))
     errors = (APIStatusError, APITimeoutError) if protocol == "anthropic" else (openai.APIStatusError, openai.APITimeoutError)
     assert isinstance(caught.value.__cause__, errors)
     assert len(requests) == 1

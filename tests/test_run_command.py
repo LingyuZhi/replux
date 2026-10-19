@@ -32,7 +32,7 @@ from replux.tools.run_command import (
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_config import VALID_YAML
 from tests.test_tool_batch import batch_events, open_client, result_pairs, text_gate
 from tests.test_tool_ui import statuses
@@ -559,7 +559,7 @@ async def test_session_logs_remain_readable_and_disappear_on_exit(
     try:
         async with create_client(provider_config(), transport=transport) as client:
             monkeypatch.chdir(tmp_path.parent)
-            received = [event async for event in client.stream_reply("run")]
+            received = [event async for event in reply_content(client, "run")]
             finished = next(event for event in received if isinstance(event, ToolFinished))
             log_path = Path(str(finished.result.details["log_path"]))
             assert log_path.read_text(encoding="utf-8") == "".join(f"L{number}\n" for number in range(1, 2002))
@@ -606,7 +606,7 @@ async def test_an_internal_error_still_removes_only_this_session(tmp_path: Path)
         async with open_client("anthropic", transport, registry) as client:
             received: list[object] = []
             with pytest.raises(RuntimeError, match="injected defect"):
-                async for event in client.stream_reply("run"):
+                async for event in reply_content(client, "run"):
                     received.append(event)
             finished = next(event for event in received if isinstance(event, ToolFinished))
             assert isinstance(finished, ToolFinished)
@@ -638,8 +638,8 @@ async def test_both_protocols_run_a_real_command_and_replay_the_result(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("run it")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "run it")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert target.read_text(encoding="utf-8") == "kept"
     finished = next(event for event in received if isinstance(event, ToolFinished))
     assert finished.result.status == "success"
@@ -651,7 +651,7 @@ async def test_both_protocols_run_a_real_command_and_replay_the_result(
     assert result_pairs(protocol, summary)[0][1]["details"]["exit_code"] == 0
     assert result_pairs(protocol, follow_up)[0][0] == "call_run"
     summary_body = json.loads(summary.content)
-    assert summary_body["tool_choice"] == ({"type": "none"} if protocol == "anthropic" else "none")
+    assert "tool_choice" not in summary_body
     assert "run_command" in {tool["name"] for tool in json.loads(transport.requests[0].content)["tools"]}
 
 
@@ -672,7 +672,7 @@ async def test_a_nonzero_command_stops_the_batch(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("run two")]
+        received = [event async for event in reply_content(client, "run two")]
     assert made.read_text(encoding="utf-8") == "partial"
     assert not skipped.exists()
     finished = [event for event in received if isinstance(event, ToolFinished)]
@@ -704,7 +704,7 @@ async def test_cancelling_a_command_keeps_its_side_effect_and_skips_the_rest(
         ControlledSSE(reply_events(protocol)),
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
-        reply = client.stream_reply("run them")
+        reply = reply_content(client, "run them")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -714,7 +714,7 @@ async def test_cancelling_a_command_keeps_its_side_effect_and_skips_the_rest(
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
             await anext(reply)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert isinstance(finished, ToolFinished) and isinstance(skipped, ToolFinished)
     assert finished.result.status == "cancelled"
     assert skipped.result.status == "skipped"
@@ -765,7 +765,7 @@ async def test_a_failed_summary_keeps_the_command_side_effect(
         received: list[object] = []
 
         async def consume() -> None:
-            async for event in client.stream_reply("run it"):
+            async for event in reply_content(client, "run it"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -785,7 +785,7 @@ async def test_a_failed_summary_keeps_the_command_side_effect(
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(consuming, timeout=2)
         assert not any(isinstance(event, ReplyCompleted) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert target.read_text(encoding="utf-8") == "kept"
     pairs = result_pairs(protocol, requests[-1])
     assert [(call_id, payload["status"], payload["details"]["exit_code"]) for call_id, payload in pairs] == [
@@ -814,14 +814,14 @@ async def test_an_unfinished_command_response_has_no_side_effect(
         received: list[object] = []
         if ending == "eof":
             with pytest.raises(IncompleteReplyError):
-                async for event in client.stream_reply("run"):
+                async for event in reply_content(client, "run"):
                     received.append(event)
         else:
             with pytest.raises(LLMError) as caught:
-                async for event in client.stream_reply("run"):
+                async for event in reply_content(client, "run"):
                     received.append(event)
             assert not isinstance(caught.value, IncompleteReplyError)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert not target.exists()
     assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
 

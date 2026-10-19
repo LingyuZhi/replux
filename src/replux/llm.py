@@ -16,50 +16,14 @@ from openai.types.responses import FunctionToolParam, Response
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig
+from replux.events import (
+    AgentEvent, ReplyCompleted as ReplyCompleted, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
+    ToolFinished as ToolFinished, ToolStarted as ToolStarted,
+)
 from replux.tools import ToolDefinition, ToolResult
 
 
-@dataclass(frozen=True)
-class TextDelta:
-    text: str
-
-
-@dataclass(frozen=True)
-class ThinkingDelta:
-    text: str
-
-
-@dataclass(frozen=True)
-class ToolStarted:
-    call_id: str
-    name: str
-    summary: str
-    arguments: str
-
-
-@dataclass(frozen=True)
-class ToolFinished:
-    """A Tool Call has its final Tool Result; skipped calls never ran and have no duration."""
-
-    call_id: str
-    name: str
-    summary: str
-    result: ToolResult
-    duration_seconds: float | None
-    arguments: str
-
-
-@dataclass(frozen=True)
-class ReplyCompleted:
-    """The final Reply is complete and committed, so the Turn is complete."""
-
-    stop_reason: str
-    input_tokens: int | None
-    output_tokens: int | None
-
-
-StreamEvent = TextDelta | ThinkingDelta | ToolStarted | ToolFinished | ReplyCompleted
-
+StreamEvent = AgentEvent
 ContextItem = TypeVar("ContextItem")
 
 
@@ -81,6 +45,7 @@ class ModelResponse(Generic[ContextItem]):
     input_tokens: int | None
     output_tokens: int | None
     tool_calls: tuple[ToolCall, ...] = ()
+    text: str = ""
 
 
 ResponseEvent = TextDelta | ThinkingDelta | ModelResponse[ContextItem]
@@ -114,10 +79,6 @@ class NetworkError(LLMError):
 
 class IncompleteReplyError(LLMError):
     """The stream ended without a supported, complete reply."""
-
-
-class ToolBatchLimitError(LLMError):
-    """The Turn stopped because the model requested tools after its Tool Batch limit."""
 
 
 def _request_error(
@@ -198,7 +159,10 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 class LLMClient(ABC):
     @abstractmethod
     def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
-        """Reply using completed turns; the caller must close an abandoned generator."""
+        """Yield located Turn events, reporting known failures before a failed terminal event.
+
+        The caller must close an abandoned generator and let tool cleanup finish.
+        """
 
     @abstractmethod
     async def aclose(self) -> None:
@@ -226,6 +190,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     @abstractmethod
     def stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
+        system_prompt: str | None = None,
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
         """Yield deltas, then ModelResponse last, only after the stream is complete and closed.
 
@@ -261,6 +226,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
 
     async def stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
+        system_prompt: str | None = None,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         try:
             content: list[ContentBlock] = []
@@ -277,6 +243,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 model=self._config.model,
                 max_tokens=self._config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
                 messages=context,
+                system=system_prompt if system_prompt is not None else omit,
                 thinking=self._config.thinking if self._config.thinking is not None else omit,
                 output_config={"effort": self._config.thinking_effort} if self._config.thinking_effort is not None else omit,
                 tools=definitions or omit,
@@ -346,6 +313,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 calls.append(ToolCall(block.id, block.name, raw))
             yield ModelResponse(
                 ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
+                "".join(block.text for block in content if block.type == "text"),
             )
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
@@ -382,6 +350,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
 
     async def stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
+        system_prompt: str | None = None,
     ) -> AsyncGenerator[ResponseEvent[ResponseInputItemParam], None]:
         try:
             arguments: dict[int, list[str]] = {}
@@ -398,6 +367,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 max_output_tokens=self._config.max_output_tokens if self._config.max_output_tokens is not None else openai.omit,
                 reasoning={"effort": self._config.thinking_effort} if self._config.thinking_effort is not None else openai.omit,
                 input=context,
+                instructions=system_prompt if system_prompt is not None else openai.omit,
                 tools=definitions or openai.omit,
                 tool_choice="none" if definitions and not tools_allowed else openai.omit,
                 store=False,
@@ -451,6 +421,10 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 getattr(usage, "input_tokens", None),
                 getattr(usage, "output_tokens", None),
                 tuple(calls),
+                "".join(
+                    part.text if part.type == "output_text" else part.refusal
+                    for item in final.output if item.type == "message" for part in item.content
+                ),
             )
         except (openai.APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()

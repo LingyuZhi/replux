@@ -11,6 +11,7 @@ from textual.widgets import TextArea
 
 from replux.cli import create_app
 from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, reply_events
@@ -337,12 +338,18 @@ async def test_interrupted_markdown_keeps_partial_reply_and_waits_for_real_clean
             self.finish_cleanup = asyncio.Event()
 
         async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+            failure: LLMError | None = None
             try:
                 async for event in super().stream_reply(user_input):
                     yield event
+            except LLMError as error:
+                failure = error
             finally:
                 self.cleaning.set()
                 await self.finish_cleanup.wait()
+            if failure is not None:
+                yield AgentFailed(failure)
+                yield TurnFinished("failed")
 
     client = CleanupClient()
     app = RepluxApp(client, model="scripted-model")

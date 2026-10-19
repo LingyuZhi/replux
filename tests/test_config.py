@@ -8,7 +8,7 @@ import pytest
 from replux.cli import create_app
 from replux.config import ConfigError, load_config
 from replux.llm import ReplyCompleted, create_client
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, reply_events
 
 
 VALID_YAML = (
@@ -39,7 +39,7 @@ async def test_active_provider_and_thinking_effort_reach_sdk_request(
     transport = RecordingTransport(ControlledSSE(reply_events(protocol)))
 
     async with create_client(config, transport=transport) as client:
-        received = [event async for event in client.stream_reply("hello")]
+        received = [event async for event in reply_content(client, "hello")]
 
     assert config.name == "example"
     assert config.protocol == protocol
@@ -121,7 +121,7 @@ async def test_thinking_configuration_reaches_request_without_changes(
     transport = RecordingTransport(ControlledSSE())
 
     async with create_client(load_config(path), transport=transport) as client:
-        received = [event async for event in client.stream_reply("hello")]
+        received = [event async for event in reply_content(client, "hello")]
 
     assert received[-1] == ReplyCompleted("end_turn", 11, 5)
     assert len(transport.requests) == 1

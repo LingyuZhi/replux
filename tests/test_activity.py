@@ -10,6 +10,7 @@ from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled
 
 from replux.llm import IncompleteReplyError, LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
 
@@ -265,6 +266,7 @@ async def test_failure_records_total_time_only_after_cleanup_and_allows_a_follow
                 yield TextDelta("Recovered.")
                 yield ReplyCompleted("end_turn", None, None)
                 return
+            failure: LLMError | None = None
             try:
                 yield TextDelta("Partial reply.")
                 self.reached.set()
@@ -274,12 +276,17 @@ async def test_failure_records_total_time_only_after_cleanup_and_allows_a_follow
                 if ending == "incomplete":
                     raise IncompleteReplyError("Reply incomplete: output limit reached.")
                 yield ReplyCompleted("end_turn", None, None)
+            except LLMError as error:
+                failure = error
             finally:
                 self.closing.set()
                 await self.finish_cleanup.wait()
                 self.closed.set()
                 if ending == "cleanup-error":
-                    raise LLMError("Stream close failed.")
+                    failure = LLMError("Stream close failed.")
+            if failure is not None:
+                yield AgentFailed(failure)
+                yield TurnFinished("failed")
 
         async def aclose(self) -> None:
             pass

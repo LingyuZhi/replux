@@ -13,12 +13,12 @@ import httpx2 as httpx
 from replux.agent import Agent, create_agent
 from replux.llm import (
     AnthropicAdapter, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
-    ProtocolAdapter, ReplyCompleted, StreamEvent, TextDelta, ToolBatchLimitError, ToolFinished, ToolStarted,
+    ProtocolAdapter, ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted,
 )
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry, run_file_operation
 from replux.tools.read_file import ReadFileParams, ReadFileTool
 from tests.support import (
-    ControlledSSE, RecordingTransport, function_call_events, provider_config, reply_events, tool_batch_events,
+    ControlledSSE, RecordingTransport, function_call_events, provider_config, reply_content, reply_events, tool_batch_events,
 )
 from tests.test_tool_turn import messages, responses_input
 
@@ -178,8 +178,8 @@ async def test_one_batch_reads_files_in_order_and_keeps_argument_pieces_apart(
     ])
     client, tool = recording_client(protocol, transport, tmp_path)
     async with client:
-        received = [event async for event in client.stream_reply("read both")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "read both")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [event.call_id for event in finished] == ["call_a", "call_b"]
@@ -204,10 +204,10 @@ async def test_one_batch_reads_files_in_order_and_keeps_argument_pieces_apart(
     summary = json.loads(transport.requests[1].content)
     follow_up = json.loads(transport.requests[2].content)
     if protocol == "anthropic":
-        assert summary["tool_choice"] == {"type": "none"}
+        assert "tool_choice" not in summary
         assert "tool_choice" not in follow_up
     else:
-        assert summary["tool_choice"] == "none"
+        assert "tool_choice" not in summary
         assert "tool_choice" not in follow_up
 
 
@@ -221,7 +221,7 @@ async def test_first_failure_skips_the_rest_without_running_them(tmp_path: Path,
     ])
     client, tool = recording_client(protocol, transport, tmp_path)
     async with client:
-        received = [event async for event in client.stream_reply("read three")]
+        received = [event async for event in reply_content(client, "read three")]
 
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [event.call_id for event in finished] == ["call_ok", "call_missing", "call_later"]
@@ -263,7 +263,7 @@ async def test_replayable_call_errors_stop_the_batch(tmp_path: Path, protocol: s
     ])
     client, tool = recording_client(protocol, transport, tmp_path)
     async with client:
-        received = [event async for event in client.stream_reply("read")]
+        received = [event async for event in reply_content(client, "read")]
 
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert finished[-1].call_id == "call_later"
@@ -295,14 +295,14 @@ async def test_replayable_invalid_json_stops_the_batch_without_a_forged_call(
     async with client:
         if protocol == "anthropic":
             with pytest.raises(IncompleteReplyError):
-                async for event in client.stream_reply("read"):
+                async for event in reply_content(client, "read"):
                     received.append(event)
             assert tool.paths == []
             assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
-            _ = [event async for event in client.stream_reply("follow-up")]
+            _ = [event async for event in reply_content(client, "follow-up")]
             assert messages(transport.requests[1]) == [{"role": "user", "content": "follow-up"}]
             return
-        received = [event async for event in client.stream_reply("read")]
+        received = [event async for event in reply_content(client, "read")]
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [(event.call_id, event.result.status, event.result.error_code) for event in finished] == [
         ("call_bad", "error", "invalid_arguments"),
@@ -331,11 +331,11 @@ async def test_unpairable_ids_execute_nothing_even_when_an_earlier_call_is_valid
     received: list[StreamEvent] = []
     async with client:
         with pytest.raises(IncompleteReplyError, match="IDs"):
-            async for event in client.stream_reply("read"):
+            async for event in reply_content(client, "read"):
                 received.append(event)
         assert tool.paths == []
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
     assert len(transport.requests) == 2
@@ -359,16 +359,16 @@ async def test_a_broken_response_executes_nothing_after_arguments_are_complete(
     async with client:
         if ending == "eof":
             with pytest.raises(IncompleteReplyError):
-                async for event in client.stream_reply("read"):
+                async for event in reply_content(client, "read"):
                     received.append(event)
         else:
             with pytest.raises(LLMError) as caught:
-                async for event in client.stream_reply("read"):
+                async for event in reply_content(client, "read"):
                     received.append(event)
             assert not isinstance(caught.value, IncompleteReplyError)
         assert tool.paths == []
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
     assert stream.closed
@@ -387,7 +387,7 @@ async def test_cancel_waits_for_cleanup_then_commits_cancelled_and_skipped_resul
         ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
     ])
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("read them")
+        reply = reply_content(client, "read them")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -405,7 +405,7 @@ async def test_cancel_waits_for_cleanup_then_commits_cancelled_and_skipped_resul
             await anext(reply)
         assert tool.stopped.is_set()
         assert len(transport.requests) == 1
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     assert tool.runs == 1
     assert not side_effect.exists()
@@ -449,7 +449,7 @@ async def test_cancel_keeps_a_finished_tool_result_and_skips_the_rest(tmp_path: 
         ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
     ])
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("read them")
+        reply = reply_content(client, "read them")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -462,7 +462,7 @@ async def test_cancel_keeps_a_finished_tool_result_and_skips_the_rest(tmp_path: 
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
             await anext(reply)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert side_effect.read_text(encoding="utf-8") == "ran"
     assert isinstance(finished, ToolFinished) and finished.result.status == "success"
     assert finished.result.output == "ran"
@@ -514,7 +514,7 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
         received: list[StreamEvent] = []
 
         async def consume() -> None:
-            async for event in client.stream_reply("read it"):
+            async for event in reply_content(client, "read it"):
                 received.append(event)
 
         consuming = asyncio.create_task(consume())
@@ -527,7 +527,7 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
                 await asyncio.wait_for(held[0].closing.wait(), timeout=2)
                 assert not held[0].closed
                 with pytest.raises(RuntimeError, match="in progress"):
-                    await anext(client.stream_reply("too soon"))
+                    await anext(reply_content(client, "too soon"))
             else:
                 with pytest.raises(LLMError):
                     await asyncio.wait_for(consuming, timeout=2)
@@ -541,7 +541,7 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
         assert [event.result.status for event in finished] == ["success"]
         assert finished[0].result.output == "1\talpha"
         assert not any(isinstance(event, ReplyCompleted) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
 
     field = "messages" if protocol == "anthropic" else "input"
     history = json.loads(requests[-1].content)[field]
@@ -556,31 +556,30 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_a_valid_tool_call_in_the_summary_stops_without_a_second_batch(
+async def test_a_valid_tool_call_in_the_next_response_runs_a_second_batch(
     tmp_path: Path, protocol: str,
 ) -> None:
     (tmp_path / "ok.txt").write_text("alpha\n", encoding="utf-8")
-    (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
+    (tmp_path / "later.txt").write_text("second read\n", encoding="utf-8")
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (read_call("call_ok", "ok.txt"),))),
         ControlledSSE(batch_events(protocol, (read_call("call_again", "later.txt"),))),
+        ControlledSSE(reply_events(protocol)),
         ControlledSSE(reply_events(protocol)),
     ])
     client, tool = recording_client(protocol, transport, tmp_path)
     received: list[StreamEvent] = []
     async with client:
-        with pytest.raises(ToolBatchLimitError, match="tool batch"):
-            async for event in client.stream_reply("read"):
-                received.append(event)
-        assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["call_ok"]
-        assert not any(isinstance(event, ReplyCompleted) for event in received)
-        assert tool.paths == ["ok.txt"]
-        _ = [event async for event in client.stream_reply("follow-up")]
-    body = json.dumps(json.loads(transport.requests[2].content), ensure_ascii=False)
-    assert "call_again" not in body
-    assert "should-not" not in body
+        received = [event async for event in reply_content(client, "read")]
+        assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["call_ok", "call_again"]
+        assert isinstance(received[-1], ReplyCompleted)
+        assert tool.paths == ["ok.txt", "later.txt"]
+        _ = [event async for event in reply_content(client, "follow-up")]
+    body = json.dumps(json.loads(transport.requests[3].content), ensure_ascii=False)
+    assert "call_again" in body
+    assert "second read" in body
     assert "call_ok" in body
-    assert len(transport.requests) == 3
+    assert len(transport.requests) == 4
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -635,8 +634,8 @@ async def test_the_next_turn_can_run_its_own_tool_batch(
     ])
     async with create_agent(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        first = [event async for event in client.stream_reply("first")]
-        second = [event async for event in client.stream_reply("second")]
+        first = [event async for event in reply_content(client, "first")]
+        second = [event async for event in reply_content(client, "second")]
     assert [event.result.output for event in first if isinstance(event, ToolFinished)] == ["1\talpha"]
     assert [event.result.output for event in second if isinstance(event, ToolFinished)] == ["1\tbeta"]
     assert isinstance(first[-1], ReplyCompleted) and isinstance(second[-1], ReplyCompleted)
@@ -655,7 +654,7 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
     transport = RecordingTransport([stream, ControlledSSE(reply_events(protocol))])
     received: list[StreamEvent] = []
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("read")
+        reply = reply_content(client, "read")
 
         async def consume() -> None:
             async for event in reply:
@@ -670,7 +669,7 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
             await asyncio.wait_for(consuming, timeout=2)
         assert tool.runs == 1
         assert not any(isinstance(event, ToolFinished) for event in received)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
     assert stream.closed

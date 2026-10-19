@@ -2,8 +2,9 @@
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from functools import partial
 import json
 import re
 import threading
@@ -115,8 +116,8 @@ class ToolRegistry:
     def definitions(self) -> list[ToolDefinition]:
         return list(self._definitions)
 
-    async def execute(self, name: str, arguments: str) -> ToolResult:
-        """Validate raw model arguments, then run the tool."""
+    def prepare(self, name: str, arguments: str) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        """Validate without starting work; return a runnable operation or a rejection."""
         tool = self._tools.get(name)
         if tool is None:
             available = ", ".join(self._tools) or "none"
@@ -129,7 +130,12 @@ class ToolRegistry:
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {name}: {problems}.")
-        return await tool.execute(params)
+        return partial(tool.execute, params)
+
+    async def execute(self, name: str, arguments: str) -> ToolResult:
+        """Validate raw model arguments, then run the tool."""
+        operation = self.prepare(name, arguments)
+        return operation if isinstance(operation, ToolResult) else await operation()
 
 
 def summarize_arguments(arguments: str, *, width: int = 100) -> str:

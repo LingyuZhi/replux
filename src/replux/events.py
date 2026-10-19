@@ -1,0 +1,81 @@
+"""UI-independent Turn events; protocol deltas receive their location in Agent."""
+
+from dataclasses import dataclass
+from typing import Literal, TYPE_CHECKING
+
+from replux.tools import ToolResult
+
+if TYPE_CHECKING:
+    from replux.llm import LLMError
+
+
+TurnReason = Literal["completed", "step_limit", "cancelled", "failed"]
+
+
+@dataclass(frozen=True, kw_only=True)
+class EventLocation:
+    turn_id: int | None = None
+    step: int | None = None
+
+
+@dataclass(frozen=True)
+class UserMessageAccepted(EventLocation):
+    user_input: str
+
+
+@dataclass(frozen=True)
+class TextDelta(EventLocation):
+    text: str
+
+
+@dataclass(frozen=True)
+class ThinkingDelta(EventLocation):
+    text: str
+
+
+@dataclass(frozen=True)
+class ToolStarted(EventLocation):
+    call_id: str
+    name: str
+    summary: str
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ToolFinished(EventLocation):
+    """A final Tool Result; calls rejected before execution have no duration."""
+
+    call_id: str
+    name: str
+    summary: str
+    result: ToolResult
+    duration_seconds: float | None
+    arguments: str
+
+
+@dataclass(frozen=True)
+class ReplyCompleted(EventLocation):
+    """The complete final Reply, already committed to Conversation Context."""
+
+    stop_reason: str
+    input_tokens: int | None
+    output_tokens: int | None
+    text: str = ""
+
+
+@dataclass(frozen=True)
+class AgentFailed(EventLocation):
+    error: "LLMError"
+
+
+@dataclass(frozen=True)
+class TurnFinished(EventLocation):
+    """Cleanup is complete. This is the last event delivered for the Turn."""
+
+    reason: TurnReason
+
+
+AgentEvent = (
+    UserMessageAccepted | TextDelta | ThinkingDelta | ToolStarted | ToolFinished
+    | ReplyCompleted | AgentFailed | TurnFinished
+)

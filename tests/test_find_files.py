@@ -21,7 +21,7 @@ from replux.tools.find_files import FIND_RESULT_LIMIT, FIND_TIMEOUT_SECONDS, Fin
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_config import VALID_YAML
 from tests.test_run_command import _term_gap, process_state, wait_for_tick
 from tests.test_tool_batch import batch_events, open_client, result_pairs
@@ -487,8 +487,8 @@ async def test_both_protocols_find_real_files_and_replay_the_sorted_paths(
     ])
     async with create_client(provider_config(protocol), transport=transport) as client:
         monkeypatch.chdir(tmp_path.parent)
-        received = [event async for event in client.stream_reply("find the text files")]
-        _ = [event async for event in client.stream_reply("follow-up")]
+        received = [event async for event in reply_content(client, "find the text files")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     finished = next(event for event in received if isinstance(event, ToolFinished))
     assert finished.result.status == "success"
     assert _paths(finished.result.output) == ["a.txt", "b.txt"]
@@ -500,7 +500,7 @@ async def test_both_protocols_find_real_files_and_replay_the_sorted_paths(
     assert _paths(str(replayed["output"])) == ["a.txt", "b.txt"]
     assert result_pairs(protocol, follow_up)[0][0] == "call_find"
     summary_body = json.loads(summary.content)
-    assert summary_body["tool_choice"] == ({"type": "none"} if protocol == "anthropic" else "none")
+    assert "tool_choice" not in summary_body
     tools = json.loads(transport.requests[0].content)["tools"]
     definition = next(tool for tool in tools if tool["name"] == "find_files")
     schema = definition["input_schema"] if protocol == "anthropic" else definition["parameters"]
@@ -526,7 +526,7 @@ async def test_cancelling_a_search_skips_the_rest_of_the_batch(
         ControlledSSE(reply_events(protocol)),
     ])
     async with open_client(protocol, transport, registry) as client:
-        reply = client.stream_reply("find then write")
+        reply = reply_content(client, "find then write")
         while not isinstance(await anext(reply), ToolStarted):
             pass
         pending = asyncio.create_task(anext(reply))
@@ -536,7 +536,7 @@ async def test_cancelling_a_search_skips_the_rest_of_the_batch(
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
             await anext(reply)
-        _ = [event async for event in client.stream_reply("follow-up")]
+        _ = [event async for event in reply_content(client, "follow-up")]
     assert isinstance(finished, ToolFinished) and isinstance(skipped, ToolFinished)
     assert finished.result.status == "cancelled"
     assert "process group was stopped" in finished.result.output

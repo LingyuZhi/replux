@@ -238,7 +238,7 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
     if protocol == "anthropic":
         assert first["tools"][0]["input_schema"]["properties"]["path"]["minLength"] == 1
         assert "tool_choice" not in first
-        assert summary_request["tool_choice"] == {"type": "none"}
+        assert "tool_choice" not in summary_request
         assert messages(transport.requests[1])[1] == native_tool_use({"path": "notes.txt"})
         assert messages(transport.requests[2]) == [
             *messages(transport.requests[1]), *native_reply(protocol), {"role": "user", "content": "follow-up"},
@@ -249,7 +249,7 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
         assert first["tools"][0]["parameters"]["properties"]["path"]["minLength"] == 1
         assert first["tools"][0]["strict"] is False
         assert "tool_choice" not in first
-        assert summary_request["tool_choice"] == "none"
+        assert "tool_choice" not in summary_request
         assert summary_request["store"] is False
         assert summary_request["input"][1:-1] == tool_events[-1]["response"]["output"]
         assert responses_input(transport.requests[2]) == [
@@ -367,15 +367,16 @@ async def test_cleanup_failure_shows_an_error_and_accepts_another_turn(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_a_second_tool_batch_stops_the_turn_and_keeps_the_finished_tool(
+async def test_a_second_tool_batch_finishes_and_keeps_both_tool_records(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:
     (tmp_path / "ok.txt").write_text("alpha\n", encoding="utf-8")
-    (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
+    (tmp_path / "later.txt").write_text("second step\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (read_call("call_ok", "ok.txt"),))),
         ControlledSSE(batch_events(protocol, (read_call("call_again", "later.txt"),))),
+        ControlledSSE(reply_events(protocol)),
         ControlledSSE(reply_events(protocol)),
     ])
     app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)
@@ -385,19 +386,18 @@ async def test_a_second_tool_batch_stops_the_turn_and_keeps_the_finished_tool(
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
         await pilot.pause()
-        assert len(statuses(app)) == 1
-        assert statuses(app)[0].startswith("Success")
-        assert "tool batch" in str(app.query_one(".turn-status", Static).content)
-        assert str(app.query_one(".turn-outcome", Static).content).startswith("Failed after ")
-        assert "should-not" not in visible_text(app)
+        assert statuses(app) == ["Success", "Success"]
+        assert not app.query(".turn-status")
+        assert str(app.query_one(".turn-outcome", Static).content).startswith("Finished in ")
+        assert "你好，世界" in visible_text(app)
         assert app.query_one("#status", Static).content == "Ready"
         prompt.text = "follow-up"
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
-    body = transport.requests[2].content.decode()
+    body = transport.requests[3].content.decode()
     assert "call_ok" in body
-    assert "call_again" not in body
-    assert "should-not" not in body
+    assert "call_again" in body
+    assert "second step" in body
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -510,7 +510,7 @@ async def test_tool_cleanup_blocks_submit_then_shows_cancelled_and_skipped(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_cancel_while_showing_a_tool_keeps_unstarted_calls_skipped(
+async def test_cancel_while_showing_a_tool_stops_started_work_and_skips_later_calls(
     tmp_path: Path, protocol: str,
 ) -> None:
     tool = GatedRead(tmp_path / "ran.txt")
@@ -537,16 +537,26 @@ async def test_cancel_while_showing_a_tool_keeps_unstarted_calls_skipped(
         transcript.mount = cancel_first_tool  # type: ignore[assignment]
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "read them"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert [status.split(" · ", 1)[0] for status in statuses(app)] == ["Skipped", "Skipped"]
+        try:
+            await pilot.press("enter")
+            await asyncio.wait_for(tool.entered.wait(), timeout=2)
+            await pilot.pause()
+            worker = next(iter(app.workers))
+            assert not tool.stopped.is_set()
+            tool.release.set()
+            with pytest.raises(WorkerCancelled):
+                await asyncio.wait_for(worker.wait(), timeout=2)
+            await pilot.pause()
+        finally:
+            tool.release.set()
+        assert [status.split(" · ", 1)[0] for status in statuses(app)] == ["Cancelled", "Skipped"]
         assert app.query_one("#status", Static).content == "Ready"
         prompt.text = "follow-up"
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
-    assert tool.runs == 0
+    assert tool.runs == 1
     assert not (tmp_path / "ran.txt").exists()
-    assert [payload["status"] for _, payload in result_pairs(protocol, transport.requests[1])] == ["skipped", "skipped"]
+    assert [payload["status"] for _, payload in result_pairs(protocol, transport.requests[1])] == ["cancelled", "skipped"]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
