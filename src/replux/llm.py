@@ -16,6 +16,7 @@ from openai.types.responses import FunctionToolParam, Response
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig
+from replux.event_stream import ReplyStream
 from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
@@ -157,12 +158,25 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 
 class LLMClient(ABC):
+    @property
     @abstractmethod
-    def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    def is_idle(self) -> bool:
+        """Whether another Turn may start; cleanup counts as active work."""
+
+    @abstractmethod
+    def stream_reply(self, user_input: str) -> ReplyStream:
         """Yield located Turn events, reporting known failures before a failed terminal event.
 
-        The caller must close an abandoned generator and let tool cleanup finish.
+        The caller must close an abandoned stream and let tool cleanup finish.
         """
+
+    @abstractmethod
+    def cancel(self) -> None:
+        """Request cancellation without waiting for event consumption."""
+
+    @abstractmethod
+    async def wait_idle(self) -> None:
+        """Wait until the active Turn has stopped and committed its results."""
 
     @abstractmethod
     async def aclose(self) -> None:

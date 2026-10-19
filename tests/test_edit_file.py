@@ -677,7 +677,7 @@ async def test_cancelling_a_turn_keeps_only_an_edit_that_already_started(
             pass
         pending = asyncio.create_task(anext(reply))
         assert await asyncio.to_thread(hold.entered.wait, 2)
-        pending.cancel()
+        client.cancel()
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(pending), timeout=0.1)
         assert target.read_bytes() == b"old"

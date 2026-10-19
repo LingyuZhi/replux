@@ -7,20 +7,21 @@ from textual.containers import VerticalScroll
 from textual.widgets import Collapsible, Static, TextArea
 from textual.worker import WorkerCancelled
 
-from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
 from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
+from tests.support import ScriptedAgent
 from tests.tui_support import screen_text
 
 
 async def test_tool_first_turn_has_no_empty_reply_or_spacing_before_the_tool() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield TextDelta("")
             yield TextDelta(" \n")
             yield ToolStarted("read", "read_file", "path=notes.txt", '{"path": "notes.txt"}')
@@ -59,12 +60,12 @@ async def test_tool_first_turn_has_no_empty_reply_or_spacing_before_the_tool() -
 
 
 async def test_late_thinking_follows_its_input_even_when_reply_and_tools_are_already_visible() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.ready = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield TextDelta("Before the tool")
             yield ToolFinished("read", "read_file", "path=notes.txt", ToolResult("skipped", "Not run."), None, '{"path": "notes.txt"}')
             yield ThinkingDelta(" \n")
@@ -107,12 +108,12 @@ async def test_late_thinking_follows_its_input_even_when_reply_and_tools_are_alr
 
 
 async def test_expanding_thinking_while_reading_keeps_position_focus_and_bottom_following() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = [asyncio.Event(), asyncio.Event()]
             self.release = [asyncio.Event(), asyncio.Event()]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield ThinkingDelta("".join(f"Thought {line}\n" for line in range(60)))
             yield TextDelta("Old reply  \n" * 60)
             self.reached[0].set()
@@ -174,7 +175,7 @@ async def test_expanding_thinking_while_reading_keeps_position_focus_and_bottom_
 
 @pytest.mark.parametrize("ending", ["success", "error", "cancel"])
 async def test_thinking_is_one_line_and_becomes_thoughts_only_after_turn_cleanup(ending: str) -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.reached = [asyncio.Event(), asyncio.Event()]
@@ -182,7 +183,7 @@ async def test_thinking_is_one_line_and_becomes_thoughts_only_after_turn_cleanup
             self.closing = asyncio.Event()
             self.finish_cleanup = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             failure: LLMError | None = None
             try:
@@ -277,8 +278,8 @@ async def test_multiline_input_background_markers_and_body_columns_at_agreed_siz
     user_input = "首行 [bold]literal[/bold]\n  second line\n" + "wrap " * 40
     reply_text = "[bold]Plain reply[/bold]  \n" + "reply " * 30
 
-    class ScriptedClient(LLMClient):
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    class ScriptedClient(ScriptedAgent):
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield ThinkingDelta("Visible reasoning")
             yield ToolStarted("read", "read_file", "path=notes.txt", '{"path": "notes.txt"}')
             yield ToolFinished("read", "read_file", "path=notes.txt", ToolResult("success", "1\talpha"), 0.1, '{"path": "notes.txt"}')

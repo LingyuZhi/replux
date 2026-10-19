@@ -7,12 +7,14 @@ from dataclasses import replace
 from pathlib import Path
 import time
 from typing import Generic, Literal
+from weakref import WeakSet
 
 from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import ProviderConfig
+from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished,
     TurnReason, UserMessageAccepted,
@@ -41,7 +43,10 @@ class Agent(LLMClient, Generic[ContextItem]):
     def __init__(self, adapter: ProtocolAdapter[ContextItem], tools: ToolRegistry) -> None:
         self._adapter = adapter
         self._tools = tools
-        self._active = False
+        self._turn: TurnEvents | None = None
+        self._streams: WeakSet[TurnEvents] = WeakSet()
+        self._closed = False
+        self._closing: asyncio.Task[None] | None = None
         self._mode: Literal["work"] = "work"
         self._context: list[ContextItem] = []
         self._turn_id = 0
@@ -50,12 +55,31 @@ class Agent(LLMClient, Generic[ContextItem]):
     def mode(self) -> Literal["work"]:
         return self._mode
 
-    async def stream_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
-        if self._active:
+    @property
+    def is_idle(self) -> bool:
+        return not self._closed and (self._turn is None or self._turn.done)
+
+    def stream_reply(self, user_input: str) -> TurnEvents:
+        if self._closed:
+            raise RuntimeError("The Agent is closed.")
+        if not self.is_idle:
             raise RuntimeError("A reply is already in progress.")
-        self._active = True
+        if self._turn is not None:
+            self._turn.raise_if_failed()
         self._turn_id += 1
-        turn_id = self._turn_id
+        self._turn = TurnEvents(self._reply_events(user_input, self._turn_id))
+        self._streams.add(self._turn)
+        return self._turn
+
+    def cancel(self) -> None:
+        if self._turn is not None:
+            self._turn.cancel()
+
+    async def wait_idle(self) -> None:
+        if self._turn is not None:
+            await self._turn.wait()
+
+    async def _reply_events(self, user_input: str, turn_id: int) -> AsyncGenerator[AgentEvent, None]:
         step = 0
         reason: TurnReason = "step_limit"
         try:
@@ -120,8 +144,6 @@ class Agent(LLMClient, Generic[ContextItem]):
         except asyncio.CancelledError:
             if reason != "completed":
                 reason = "cancelled"
-        finally:
-            self._active = False
         yield TurnFinished(reason, turn_id=turn_id, step=step)
 
     async def _run_batch(
@@ -184,11 +206,30 @@ class Agent(LLMClient, Generic[ContextItem]):
             yield ToolFinished(call.id, call.name, summary, result, time.monotonic() - started, call.arguments)
 
     async def aclose(self) -> None:
+        self._closed = True
+        self.cancel()
+        if self._closing is None:
+            self._closing = asyncio.create_task(self._close_resources(), name="agent-close")
+        cancelled = False
+        while not self._closing.done():
+            try:
+                await asyncio.wait({self._closing})
+            except asyncio.CancelledError:
+                cancelled = True
+        self._closing.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def _close_resources(self) -> None:
         try:
-            await self._adapter.aclose()
+            for stream in tuple(self._streams):
+                await stream.aclose()
         finally:
-            if self._tools.session is not None:
-                self._tools.session.cleanup()
+            try:
+                await self._adapter.aclose()
+            finally:
+                if self._tools.session is not None:
+                    self._tools.session.cleanup()
 
 
 def create_agent(

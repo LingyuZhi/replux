@@ -1,6 +1,7 @@
 """Controlled HTTP responses at the SDK's transport boundary."""
 
 import asyncio
+from abc import abstractmethod
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import replace
@@ -21,15 +22,11 @@ async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[Ag
     of location metadata. Forward cancellation to the paused public stream.
     """
     async with aclosing(client.stream_reply(user_input)) as events:
-        pending: AgentEvent | None = None
         while True:
-            if pending is None:
-                try:
-                    event = await anext(events)
-                except StopAsyncIteration:
-                    return
-            else:
-                event, pending = pending, None
+            try:
+                event = await anext(events)
+            except StopAsyncIteration:
+                return
             if isinstance(event, UserMessageAccepted):
                 continue
             if isinstance(event, AgentFailed):
@@ -44,10 +41,63 @@ async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[Ag
             try:
                 yield content
             except asyncio.CancelledError:
-                try:
-                    pending = await events.athrow(asyncio.CancelledError())
-                except StopAsyncIteration:
-                    return
+                client.cancel()
+
+
+class ScriptedAgent(LLMClient):
+    """Consume display scripts at render boundaries; lifecycle tests use the real Agent."""
+
+    _busy = False
+    _reading = False
+    _cancel_requested = False
+    _signalled = False
+    _consumer: asyncio.Task[Any] | None = None
+    _idle: asyncio.Event | None = None
+
+    @property
+    def is_idle(self) -> bool:
+        return not self._busy
+
+    async def stream_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
+        if not self.is_idle:
+            raise RuntimeError("A reply is already in progress.")
+        self._busy = True
+        self._cancel_requested = self._signalled = False
+        self._consumer = asyncio.current_task()
+        self._idle = asyncio.Event()
+        try:
+            async with aclosing(self.scripted_reply(user_input)) as source:
+                while True:
+                    self._reading = True
+                    try:
+                        if self._cancel_requested and not self._signalled:
+                            self._signalled = True
+                            event = await source.athrow(asyncio.CancelledError())
+                        else:
+                            event = await anext(source)
+                    except StopAsyncIteration:
+                        return
+                    finally:
+                        self._reading = False
+                    yield event
+        except asyncio.CancelledError:
+            yield TurnFinished("cancelled")
+        finally:
+            self._busy = False
+            self._idle.set()
+
+    @abstractmethod
+    def scripted_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]: ...
+
+    def cancel(self) -> None:
+        self._cancel_requested = True
+        if self._reading and not self._signalled and self._consumer is not None:
+            self._signalled = True
+            self._consumer.cancel()
+
+    async def wait_idle(self) -> None:
+        if self._idle is not None:
+            await self._idle.wait()
 
 
 def provider_config(protocol: str = "anthropic") -> ProviderConfig:

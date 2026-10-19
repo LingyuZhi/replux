@@ -14,24 +14,24 @@ from textual.worker import WorkerCancelled, WorkerFailed
 from textual.widgets import Collapsible, Static, TextArea
 
 from replux.cli import create_app
-from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, create_client
+from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, create_client
 from replux.events import AgentFailed, TurnFinished
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
+from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
 from tests.test_config import VALID_YAML
 from tests.tui_support import screen_text
 
 
 @pytest.mark.parametrize("empty_text", ["", " \n"], ids=["empty", "whitespace"])
 async def test_thinking_toggle_preserves_streaming_content_and_stays_local_to_each_turn(empty_text: str) -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.reached = [asyncio.Event() for _ in range(3)]
             self.release = [asyncio.Event() for _ in range(3)]
             self.closed = False
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             for index, text in enumerate([empty_text, "[bold]先分析[/bold]\n", "再回答"]):
                 yield ThinkingDelta(text)
@@ -117,13 +117,13 @@ async def test_thinking_toggle_preserves_streaming_content_and_stays_local_to_ea
 async def test_streaming_follows_bottom_and_preserves_old_transcript_while_editing(
     channel: str, ending: str,
 ) -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.reached = [asyncio.Event() for _ in range(5)]
             self.release = [asyncio.Event() for _ in range(5)]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             delta = TextDelta if channel == "reply" else ThinkingDelta
             chunks = [
@@ -427,12 +427,12 @@ async def test_selected_yaml_controls_actual_request_until_restart(
 
 
 async def test_tui_accepts_a_scripted_llm_client_and_preserves_input() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.closed = False
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             yield TextDelta("[bold]这仍是正文[/bold]\n```python\n    print('你好')\n```\n")
             yield ReplyCompleted("end_turn", None, None)
@@ -464,11 +464,11 @@ async def test_tui_accepts_a_scripted_llm_client_and_preserves_input() -> None:
 
 
 async def test_batched_typing_newline_paste_and_enter_keep_their_order() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             yield ReplyCompleted("end_turn", None, None)
 

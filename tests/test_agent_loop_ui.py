@@ -13,11 +13,14 @@ from replux.agent import create_agent
 from replux.events import (
     AgentEvent, AgentFailed, ReplyCompleted, TextDelta, TurnFinished, TurnReason, UserMessageAccepted,
 )
-from replux.llm import LLMClient, LLMError
+from replux.llm import LLMError
 from replux.reply import ReplyMessage
 from replux.tui import RepluxApp, ToolCallView
-from tests.support import ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
-from tests.test_tool_batch import batch_events, read_call
+from replux.tools import create_default_registry
+from replux.tools.commit import CommitHold
+from replux.tools.write_file import WriteFileTool
+from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
+from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_tool_ui import visible_text
 
 
@@ -46,6 +49,70 @@ async def test_each_step_keeps_its_text_and_reused_call_id_in_separate_views(
         assert visible_text(app).count("你好，世界") == 1
         assert app.query_one("#status", Static).content == "Ready"
         assert str(app.query_one(".turn-outcome", Static).content).startswith("Finished in ")
+    assert transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_a_paused_display_does_not_block_cancellation_cleanup_or_context_submission(
+    tmp_path: Path, protocol: str,
+) -> None:
+    hold = CommitHold("during")
+    registry = create_default_registry(tmp_path)
+    writer = WriteFileTool(tmp_path, hold=hold)
+    writer.name = "held_write"
+    registry.register(writer)
+    calls = (
+        ("write", "held_write", ('{"path":"saved.txt","content":"saved"}',)),
+        ("later", "write_file", ('{"path":"later.txt","content":"no"}',)),
+    )
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
+    ])
+    agent = open_client(protocol, transport, registry)
+    app = RepluxApp(agent, model="test-model")
+    display_entered, release_display = asyncio.Event(), asyncio.Event()
+    async with app.run_test(size=(90, 40)) as pilot:
+        transcript = app.query_one("#transcript-content")
+        mount = transcript.mount
+
+        async def pause_first_tool(*children: object, **kwargs: object) -> None:
+            await mount(*children, **kwargs)  # type: ignore[arg-type]
+            if not display_entered.is_set() and any(isinstance(child, ToolCallView) for child in children):
+                display_entered.set()
+                await release_display.wait()
+
+        transcript.mount = pause_first_tool  # type: ignore[assignment]
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "save"
+        try:
+            await pilot.press("enter")
+            await asyncio.wait_for(display_entered.wait(), timeout=2)
+            assert await asyncio.to_thread(hold.entered.wait, 2)
+            worker = next(iter(app.workers))
+            app.action_cancel_or_quit()
+            app.action_cancel_or_quit()
+            assert not agent.is_idle
+            assert app.query_one("#status", Static).content == "Cancelling…"
+            hold.release.set()
+            await asyncio.wait_for(agent.wait_idle(), timeout=2)
+            assert agent.is_idle and (tmp_path / "saved.txt").read_text(encoding="utf-8") == "saved"
+            assert not (tmp_path / "later.txt").exists()
+            assert app.query_one("#status", Static).content == "Cancelling…"
+            assert not app.query(".turn-outcome")
+            prompt.text = "follow-up"
+            app.action_submit_prompt()
+            assert prompt.text == "follow-up" and len(transport.requests) == 1
+            release_display.set()
+            with pytest.raises(WorkerCancelled):
+                await asyncio.wait_for(worker.wait(), timeout=2)
+            assert [view.query_one(".tool-status", Static).content for view in app.query(ToolCallView)] == ["Success", "Skipped"]
+            assert app.query_one("#status", Static).content == "Ready"
+            app.action_submit_prompt()
+            await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
+        finally:
+            hold.release.set()
+            release_display.set()
+    assert [result["status"] for _, result in result_pairs(protocol, transport.requests[1])] == ["success", "skipped"]
     assert transport.closed
 
 
@@ -95,11 +162,11 @@ async def test_cancelling_while_rendering_a_complete_reply_preserves_the_agents_
 
 
 async def test_an_exception_from_the_agent_is_not_relabelled_as_a_known_request_failure() -> None:
-    class DefectiveClient(LLMClient):
+    class DefectiveClient(ScriptedAgent):
         def __init__(self) -> None:
             self.closed = False
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
             yield UserMessageAccepted(user_input, turn_id=1)
             raise LLMError("internal defect")
 
@@ -129,8 +196,8 @@ async def test_an_exception_from_the_agent_is_not_relabelled_as_a_known_request_
 async def test_terminal_events_show_one_english_outcome_without_repeating_messages(
     reason: TurnReason, outcome: str, notice: str | None,
 ) -> None:
-    class ResultClient(LLMClient):
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
+    class ResultClient(ScriptedAgent):
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
             yield UserMessageAccepted(user_input, turn_id=1)
             yield TextDelta("Visible reply", turn_id=1, step=50)
             if reason == "completed":

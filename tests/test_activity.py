@@ -9,10 +9,11 @@ from textual.events import Paste
 from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled
 
-from replux.llm import IncompleteReplyError, LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.llm import IncompleteReplyError, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
 from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
+from tests.support import ScriptedAgent
 
 
 def screen_text(app: RepluxApp) -> str:
@@ -26,7 +27,7 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
     now = 100.0
     monkeypatch.setattr("replux.tui.monotonic", lambda: now, raising=False)
 
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = [asyncio.Event() for _ in range(6)]
             self.release = [asyncio.Event() for _ in range(6)]
@@ -34,7 +35,7 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
             self.closed = asyncio.Event()
             self.finish_cleanup = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             events: list[StreamEvent | None] = [
                 None, ThinkingDelta("Check the file."),
                 ToolStarted("read", "read_file", "unreliable summary", '{"path": "notes.txt"}'),
@@ -112,11 +113,11 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
 async def test_composer_uses_a_top_rule_and_marker_and_preserves_multiline_paste(
     size: tuple[int, int],
 ) -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             yield TextDelta("Recorded.")
             yield ReplyCompleted("end_turn", None, None)
@@ -166,7 +167,7 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
     now = 500.0
     monkeypatch.setattr("replux.tui.monotonic", lambda: now)
 
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.running = asyncio.Event()
@@ -174,7 +175,7 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
             self.finish_cleanup = asyncio.Event()
             self.closed = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             if len(self.inputs) == 1:
                 try:
@@ -253,7 +254,7 @@ async def test_failure_records_total_time_only_after_cleanup_and_allows_a_follow
     now = 1000.0
     monkeypatch.setattr("replux.tui.monotonic", lambda: now)
 
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = asyncio.Event()
             self.release = asyncio.Event()
@@ -261,7 +262,7 @@ async def test_failure_records_total_time_only_after_cleanup_and_allows_a_follow
             self.finish_cleanup = asyncio.Event()
             self.closed = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             if user_input == "follow-up":
                 yield TextDelta("Recovered.")
                 yield ReplyCompleted("end_turn", None, None)
@@ -352,12 +353,12 @@ async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint
         ("run_command", {"command": command, "cwd": "/work"}, "Running… " + "printf 'long command' " * 30 + "printf done in /work"),
     ]
 
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = [asyncio.Event() for _ in cases]
             self.release = [asyncio.Event() for _ in cases]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             for index, (name, arguments, _) in enumerate(cases):
                 raw = json.dumps(arguments)
                 yield ToolStarted(str(index), name, "decoy: never use this summary", raw)
@@ -402,12 +403,12 @@ async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint
 
 
 async def test_composer_growth_activity_changes_and_outcomes_keep_focus_and_transcript_position() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = [asyncio.Event() for _ in range(3)]
             self.release = [asyncio.Event() for _ in range(3)]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield TextDelta("".join(f"Old reply line {line}\n" for line in range(80)))
             self.reached[0].set()
             await self.release[0].wait()

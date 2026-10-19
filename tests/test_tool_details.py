@@ -8,15 +8,15 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 
 from replux.cli import create_app
-from replux.llm import LLMClient, ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted
+from replux.llm import ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted
 from replux.tools import ToolResult
 from replux.tui import RepluxApp, ToolCallView
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, reply_events
 from tests.test_tool_batch import batch_events, result_pairs
 from tests.test_tool_ui import provider_file
 
 
-class ResultClient(LLMClient):
+class ResultClient(ScriptedAgent):
     def __init__(self, name: str, arguments: str, result: ToolResult, duration: float | None = 0.125) -> None:
         self.name = name
         self.arguments = arguments
@@ -24,7 +24,7 @@ class ResultClient(LLMClient):
         self.duration = duration
         self.inputs: list[str] = []
 
-    async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
         self.inputs.append(user_input)
         if self.result.status != "skipped":
             yield ToolStarted("call", self.name, "deliberately incomplete…", self.arguments)
@@ -339,12 +339,12 @@ async def test_long_targets_leave_status_arrow_and_focus_visible(
 
 
 async def test_each_call_keeps_its_own_details_while_running_finishing_and_starting_another_turn() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.started = asyncio.Event()
             self.release = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             if user_input == "first turn":
                 result = ToolResult("success", "1\talpha", details={"start_line": 1, "end_line": 1})
                 yield ToolStarted("first", "read_file", "path=notes.txt", '{"path": "notes.txt"}')
@@ -400,12 +400,12 @@ async def test_each_call_keeps_its_own_details_while_running_finishing_and_start
 
 
 async def test_expanding_tool_details_while_reading_keeps_position_focus_and_bottom_following() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.reached = [asyncio.Event(), asyncio.Event()]
             self.release = [asyncio.Event(), asyncio.Event()]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             output = "".join(f"{line}\tfile content\n" for line in range(1, 61))
             yield ToolFinished("read", "read_file", "path=notes.txt", ToolResult("success", output), 0.1, '{"path": "notes.txt"}')
             yield TextDelta("Old reply\n" * 60)

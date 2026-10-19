@@ -8,9 +8,10 @@ from textual.containers import VerticalScroll
 from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled
 
-from replux.llm import LLMClient, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.llm import ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
+from tests.support import ScriptedAgent
 from tests.test_reply_markdown import GatedClient
 from tests.tui_support import screen_text, text_position
 
@@ -71,7 +72,7 @@ async def test_cancelling_keeps_both_animations_until_each_cleanup_boundary_and_
     now = 300.0
     monkeypatch.setattr("replux.tui.monotonic", lambda: now)
 
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.running = asyncio.Event()
@@ -81,7 +82,7 @@ async def test_cancelling_keeps_both_animations_until_each_cleanup_boundary_and_
             self.finish_stream = asyncio.Event()
             self.closed = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             if len(self.inputs) > 1:
                 yield TextDelta("Next turn completed.")

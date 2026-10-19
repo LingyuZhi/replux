@@ -10,10 +10,11 @@ from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled, WorkerFailed
 
 from replux.cli import create_app
-from replux.llm import LLMClient, ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted
+from replux.llm import ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted
 from replux.tools import ToolRegistry, ToolResult
 from replux.tui import RepluxApp, ToolCallView
 from tests.support import (
+    ScriptedAgent,
     ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
     provider_config, reply_events, tool_use_events,
 )
@@ -32,13 +33,13 @@ def visible_text(app: RepluxApp) -> str:
 
 
 async def test_running_tool_keeps_details_and_draft_while_bottom_activity_animates() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.inputs: list[str] = []
             self.reached = [asyncio.Event(), asyncio.Event()]
             self.release = [asyncio.Event(), asyncio.Event()]
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             self.inputs.append(user_input)
             yield TextDelta("我先读文件。")
             yield ToolStarted("call_1", "read_file", "path=notes.txt", '{"path": "notes.txt"}')
@@ -114,8 +115,8 @@ async def test_running_tool_keeps_details_and_draft_while_bottom_activity_animat
 
 
 async def test_failed_and_skipped_calls_keep_their_states() -> None:
-    class ScriptedClient(LLMClient):
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    class ScriptedClient(ScriptedAgent):
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield ToolStarted("call_1", "read_file", "path=absent.txt", '{"path": "absent.txt"}')
             missing = ToolResult("error", "File not found: absent.txt.", "file_not_found")
             yield ToolFinished("call_1", "read_file", "path=absent.txt", missing, 0.012, '{"path": "absent.txt"}')
@@ -145,11 +146,11 @@ async def test_failed_and_skipped_calls_keep_their_states() -> None:
 
 
 async def test_cancelling_a_running_tool_keeps_its_status_and_ends_bottom_activity() -> None:
-    class ScriptedClient(LLMClient):
+    class ScriptedClient(ScriptedAgent):
         def __init__(self) -> None:
             self.started = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield ToolStarted("call_1", "read_file", "path=notes.txt", '{"path": "notes.txt"}')
             self.started.set()
             await asyncio.Event().wait()

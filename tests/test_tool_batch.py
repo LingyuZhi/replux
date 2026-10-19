@@ -392,8 +392,8 @@ async def test_cancel_waits_for_cleanup_then_commits_cancelled_and_skipped_resul
             pass
         pending = asyncio.create_task(anext(reply))
         await asyncio.wait_for(tool.entered.wait(), timeout=2)
-        pending.cancel()
-        pending.cancel()
+        client.cancel()
+        client.cancel()
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(pending), timeout=0.1)
         assert not side_effect.exists()
@@ -454,7 +454,7 @@ async def test_cancel_keeps_a_finished_tool_result_and_skips_the_rest(tmp_path: 
             pass
         pending = asyncio.create_task(anext(reply))
         await asyncio.wait_for(tool.entered.wait(), timeout=2)
-        pending.cancel()
+        client.cancel()
         with pytest.raises(asyncio.TimeoutError):
             await asyncio.wait_for(asyncio.shield(pending), timeout=0.1)
         tool.release.set()

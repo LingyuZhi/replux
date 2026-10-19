@@ -1,7 +1,6 @@
 """Full-screen text chat displaying the Agent's Turn events."""
 
 import asyncio
-from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from importlib.metadata import version
 import json
@@ -234,23 +233,6 @@ def _tool_summary(name: str, result: ToolResult) -> str:
     return f"Truncated · {summary}" if truncated else summary
 
 
-async def _show_after_cancel(
-    events: AsyncGenerator[AgentEvent, None], show: Callable[[AgentEvent], Awaitable[None]],
-) -> None:
-    """Ask a paused reply to publish terminal tool events, then render them."""
-    try:
-        event = await events.athrow(asyncio.CancelledError())
-    except (asyncio.CancelledError, StopAsyncIteration):
-        return
-    await show(event)
-    while True:
-        try:
-            event = await anext(events)
-        except (asyncio.CancelledError, StopAsyncIteration):
-            return
-        await show(event)
-
-
 class Prompt(TextArea):
     def on_mount(self) -> None:
         setattr(self.vertical_scrollbar, "renderer", ThinScrollBarRender)
@@ -419,7 +401,7 @@ class RepluxApp(App[None]):
     def action_submit_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
-        if self._generating or not user_input.strip():
+        if self._generating or not self._agent.is_idle or not user_input.strip():
             return
         self._generating = True
         prompt.clear()
@@ -432,8 +414,7 @@ class RepluxApp(App[None]):
         elif not self._cancelling:
             self._cancelling = True
             self.query_one(TurnActivity).show_action("Cancelling…")
-            if self._reply_task is not None:
-                self._reply_task.cancel()
+            self._agent.cancel()
 
     def _follow_transcript(self) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -453,6 +434,7 @@ class RepluxApp(App[None]):
         except asyncio.CancelledError:
             # Textual also cancels workers on exit. Forward cancellation once so
             # exiting during an existing cancellation cannot interrupt cleanup.
+            self._agent.cancel()
             if not reply.cancelling():
                 reply.cancel()
             while not reply.done():
@@ -589,9 +571,11 @@ class RepluxApp(App[None]):
                     try:
                         await show(event)
                     except asyncio.CancelledError:
-                        # Forward cancellation at the paused event, then display
-                        # the results produced after real tool cleanup.
-                        await _show_after_cancel(events, show)
+                        self._agent.cancel()
+                        # Keep consuming actual cleanup results when display
+                        # code was cancelled. The Agent owns their production.
+                        async for remaining in events:
+                            await show(remaining)
                         raise
             if outcome == "Cancelled after":
                 raise asyncio.CancelledError

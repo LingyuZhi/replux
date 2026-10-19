@@ -10,11 +10,11 @@ from textual.worker import WorkerCancelled
 from textual.widgets import TextArea
 
 from replux.cli import create_app
-from replux.llm import LLMClient, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
+from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, ToolFinished, ToolStarted
 from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, reply_events
 from tests.test_config import VALID_YAML
 from tests.tui_support import screen_lines, screen_text, text_position
 
@@ -54,12 +54,12 @@ def greet():
 """
 
 
-class ScriptedClient(LLMClient):
+class ScriptedClient(ScriptedAgent):
     def __init__(self, chunks: list[str]) -> None:
         self.chunks = chunks
         self.inputs: list[str] = []
 
-    async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
         self.inputs.append(user_input)
         for chunk in self.chunks:
             yield TextDelta(chunk)
@@ -69,7 +69,7 @@ class ScriptedClient(LLMClient):
         pass
 
 
-class GatedClient(LLMClient):
+class GatedClient(ScriptedAgent):
     def __init__(self, events: list[StreamEvent], *, error: Exception | None = None) -> None:
         self.events = events
         self.reached = [asyncio.Event() for _ in events]
@@ -77,7 +77,7 @@ class GatedClient(LLMClient):
         self.inputs: list[str] = []
         self.error = error
 
-    async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+    async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
         self.inputs.append(user_input)
         for index, event in enumerate(self.events):
             yield event
@@ -337,10 +337,10 @@ async def test_interrupted_markdown_keeps_partial_reply_and_waits_for_real_clean
             self.cleaning = asyncio.Event()
             self.finish_cleanup = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             failure: LLMError | None = None
             try:
-                async for event in super().stream_reply(user_input):
+                async for event in super().scripted_reply(user_input):
                     yield event
             except LLMError as error:
                 failure = error
@@ -491,7 +491,7 @@ async def test_late_thinking_and_open_tool_details_coexist_with_markdown_reflow(
 
 
 async def test_exit_during_markdown_reflow_waits_for_stream_cleanup() -> None:
-    class ClosingClient(LLMClient):
+    class ClosingClient(ScriptedAgent):
         def __init__(self) -> None:
             self.ready = asyncio.Event()
             self.release = asyncio.Event()
@@ -500,7 +500,7 @@ async def test_exit_during_markdown_reflow_waits_for_stream_cleanup() -> None:
             self.finish_cleanup = asyncio.Event()
             self.closed = False
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             try:
                 yield TextDelta("Reading line  \n" * 100)
                 self.ready.set()
@@ -567,13 +567,13 @@ async def test_streaming_repeated_lines_keeps_the_same_occurrence_in_view() -> N
 
 
 async def test_cancel_while_rendering_keeps_the_entire_returned_delta() -> None:
-    class SendingClient(LLMClient):
+    class SendingClient(ScriptedAgent):
         def __init__(self) -> None:
             self.ready = asyncio.Event()
             self.release = asyncio.Event()
             self.sending = asyncio.Event()
 
-        async def stream_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
+        async def scripted_reply(self, user_input: str) -> AsyncGenerator[StreamEvent, None]:
             yield TextDelta("## Initial reply\n\n")
             self.ready.set()
             await self.release.wait()

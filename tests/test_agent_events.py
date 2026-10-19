@@ -1,0 +1,429 @@
+"""Bounded event delivery and cancellation through the public Agent boundary."""
+
+import asyncio
+from collections.abc import AsyncIterator
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from replux.agent import create_agent
+from replux.events import AgentFailed, ReplyCompleted, TextDelta, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted
+from replux.tools import create_default_registry
+from replux.tools.commit import CommitHold
+from replux.tools.write_file import WriteFileTool
+from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
+
+
+class BurstSSE(ControlledSSE):
+    """Expose the transport's progress without inspecting the Agent's queue."""
+
+    def __init__(self, protocol: str, count: int = 300) -> None:
+        events = reply_events(protocol)
+        template = next(event for event in events if event["type"] in {"content_block_delta", "response.output_text.delta"})
+        self.chunks = [f"{index}," for index in range(count)]
+        deltas: list[dict[str, Any]] = []
+        for chunk in self.chunks:
+            delta = dict(template)
+            delta["delta"] = {"type": "text_delta", "text": chunk} if protocol == "anthropic" else chunk
+            deltas.append(delta)
+        first = events.index(template)
+        events = events[:first] + deltas + [
+            event for event in events[first:] if event["type"] != template["type"]
+        ]
+        if protocol == "openai":
+            for number, event in enumerate(events):
+                event["sequence_number"] = number
+            events[-1]["response"]["output"][0]["content"][0]["text"] = "".join(self.chunks)
+        super().__init__(events)
+        self.overflow = asyncio.Event()
+        self.after_overflow = asyncio.Event()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        count = 0
+        async for chunk in super().__aiter__():
+            if b'"type": "text_delta"' in chunk or b'"type": "response.output_text.delta"' in chunk:
+                count += 1
+                if count == 257:
+                    self.overflow.set()
+                if count == 258:
+                    self.after_overflow.set()
+            yield chunk
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_turn_keeps_running_while_its_consumer_pauses(protocol: str) -> None:
+    pending = ControlledSSE(reply_events(protocol), gate_after=0)
+    transport = RecordingTransport(pending)
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("hello")
+        try:
+            assert isinstance(await anext(events), UserMessageAccepted)
+            await asyncio.wait_for(pending.blocked.wait(), timeout=2)
+            pending.release.set()
+            received = [event async for event in events]
+        finally:
+            pending.release.set()
+            await events.aclose()
+    assert pending.closed and transport.closed
+    assert len(transport.requests) == 1
+    assert len([event for event in received if isinstance(event, ReplyCompleted)]) == 1
+    assert len([event for event in received if isinstance(event, TurnFinished)]) == 1
+    assert isinstance(received[-1], TurnFinished) and received[-1].reason == "completed"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_agent_close_stops_delivery_from_each_of_its_unclosed_streams(protocol: str) -> None:
+    transport = RecordingTransport([ControlledSSE(reply_events(protocol)), ControlledSSE(reply_events(protocol))])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    first = agent.stream_reply("first")
+    await asyncio.wait_for(agent.wait_idle(), timeout=2)
+    second = agent.stream_reply("second")
+    await asyncio.wait_for(agent.wait_idle(), timeout=2)
+    await agent.aclose()
+    assert [event async for event in first] == []
+    assert [event async for event in second] == []
+    assert transport.closed and len(transport.requests) == 2
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_queue_holds_256_events_then_resumes_without_losing_events(protocol: str) -> None:
+    burst = BurstSSE(protocol)
+    transport = RecordingTransport(burst)
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("hello")
+        try:
+            assert isinstance(await anext(events), UserMessageAccepted)
+            await asyncio.wait_for(burst.overflow.wait(), timeout=2)
+            assert not burst.after_overflow.is_set()
+            first = await anext(events)
+            assert isinstance(first, TextDelta) and first.text == "0,"
+            await asyncio.wait_for(burst.after_overflow.wait(), timeout=2)
+            received = [first, *[event async for event in events]]
+        finally:
+            await events.aclose()
+    assert [event.text for event in received if isinstance(event, TextDelta)] == burst.chunks
+    assert isinstance(received[-1], TurnFinished) and received[-1].reason == "completed"
+    assert burst.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancelling_a_full_queue_cleans_the_model_before_consumption_resumes(protocol: str) -> None:
+    burst = BurstSSE(protocol)
+    burst.release_close.clear()
+    transport = RecordingTransport([burst, ControlledSSE(reply_events(protocol))])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("discard this partial reply")
+        try:
+            assert isinstance(await anext(events), UserMessageAccepted)
+            await asyncio.wait_for(burst.overflow.wait(), timeout=2)
+            agent.cancel()
+            await asyncio.wait_for(burst.closing.wait(), timeout=2)
+            agent.cancel()
+            assert not agent.is_idle and not burst.closed
+            with pytest.raises(RuntimeError, match="in progress"):
+                agent.stream_reply("too soon")
+            burst.release_close.set()
+            await asyncio.wait_for(agent.wait_idle(), timeout=2)
+            assert agent.is_idle and burst.closed
+            assert len(transport.requests) == 1
+            received = [event async for event in events]
+            assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
+            assert len([event for event in received if isinstance(event, TurnFinished)]) == 1
+            assert not any(isinstance(event, (AgentFailed, ReplyCompleted)) for event in received)
+            _ = [event async for event in agent.stream_reply("follow-up")]
+        finally:
+            burst.release_close.set()
+            await events.aclose()
+    assert "discard this partial reply" not in transport.requests[1].content.decode()
+    assert "0,1,2," not in transport.requests[1].content.decode()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("ending", ["close_stream", "cancel_consumer", "close_agent"])
+async def test_closing_a_consumer_waits_for_the_model_and_stops_event_delivery(protocol: str, ending: str) -> None:
+    pending = ControlledSSE(reply_events(protocol), gate_after=0)
+    pending.release_close.clear()
+    transport = RecordingTransport([pending, ControlledSSE(reply_events(protocol))])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("interrupted")
+        assert isinstance(await anext(events), UserMessageAccepted)
+        await asyncio.wait_for(pending.blocked.wait(), timeout=2)
+        if ending == "cancel_consumer":
+            entered = asyncio.Event()
+
+            async def receive() -> None:
+                entered.set()
+                await anext(events)
+
+            closing = asyncio.create_task(receive())
+            await entered.wait()
+            closing.cancel()
+        else:
+            closing = asyncio.create_task(events.aclose() if ending == "close_stream" else agent.aclose())
+        try:
+            await asyncio.wait_for(pending.closing.wait(), timeout=2)
+            assert not closing.done() and not pending.closed and not transport.closed
+            agent.cancel()
+            closing.cancel()
+            with pytest.raises(RuntimeError, match="in progress|closed"):
+                agent.stream_reply("too soon")
+        finally:
+            pending.release_close.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(closing, timeout=2)
+        assert pending.closed
+        assert [event async for event in events] == []
+        if ending != "close_agent":
+            assert agent.is_idle
+            _ = [event async for event in agent.stream_reply("follow-up")]
+            field = "messages" if protocol == "anthropic" else "input"
+            assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_repeated_cancellation_of_agent_close_waits_for_network_shutdown(protocol: str) -> None:
+    class ClosingTransport(RecordingTransport):
+        def __init__(self) -> None:
+            super().__init__(ControlledSSE(reply_events(protocol)))
+            self.closing = asyncio.Event()
+            self.release_close = asyncio.Event()
+
+        async def aclose(self) -> None:
+            self.closing.set()
+            await self.release_close.wait()
+            await super().aclose()
+
+    transport = ClosingTransport()
+    agent = create_agent(provider_config(protocol), transport=transport)
+    closing = asyncio.create_task(agent.aclose())
+    try:
+        await asyncio.wait_for(transport.closing.wait(), timeout=2)
+        closing.cancel()
+        cancelled = asyncio.Event()
+
+        def repeat_cancel() -> None:
+            closing.cancel()
+            cancelled.set()
+
+        asyncio.get_running_loop().call_soon(repeat_cancel)
+        await cancelled.wait()
+        assert not closing.done() and not transport.closed
+    finally:
+        transport.release_close.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(closing, timeout=2)
+        await agent.aclose()
+    assert transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("stage", ["before", "during"])
+async def test_full_queue_cancellation_joins_real_file_work_and_replays_its_actual_result(
+    tmp_path: Path, protocol: str, stage: str,
+) -> None:
+    hold = CommitHold("before" if stage == "before" else "during")
+    (tmp_path / "notes.txt").write_text("fact\n", encoding="utf-8")
+    registry = create_default_registry(tmp_path)
+    writer = WriteFileTool(tmp_path, hold=hold)
+    writer.name = "held_write"
+    registry.register(writer)
+    calls = (
+        *(read_call(f"read_{index}", "notes.txt") for index in range(127)),
+        ("write", "held_write", ('{"path":"saved.txt","content":"saved"}',)),
+        ("later", "write_file", ('{"path":"later.txt","content":"no"}',)),
+    )
+    batch = batch_events(protocol, calls)
+    if protocol == "anthropic":
+        batch = [event for event in batch if event.get("delta", {}).get("type") != "thinking_delta"]
+    transport = RecordingTransport([ControlledSSE(batch), ControlledSSE(reply_events(protocol))])
+    async with open_client(protocol, transport, registry) as agent:
+        events = agent.stream_reply("read and save")
+        try:
+            assert await asyncio.to_thread(hold.entered.wait, 3)
+            agent.cancel()
+            waiting_started = asyncio.Event()
+
+            async def wait_idle() -> None:
+                waiting_started.set()
+                await agent.wait_idle()
+
+            waiting = asyncio.create_task(wait_idle())
+            await waiting_started.wait()
+            agent.cancel()
+            assert not agent.is_idle and not waiting.done()
+            assert not (tmp_path / "saved.txt").exists()
+            with pytest.raises(RuntimeError, match="in progress"):
+                agent.stream_reply("too soon")
+            hold.release.set()
+            await asyncio.wait_for(waiting, timeout=3)
+            assert agent.is_idle and len(transport.requests) == 1
+            # Context submission and cleanup do not require draining the old stream.
+            _ = [event async for event in agent.stream_reply("follow-up")]
+            received = [event async for event in events]
+        finally:
+            hold.release.set()
+            await events.aclose()
+    results = [event for event in received if isinstance(event, ToolFinished)]
+    status = "cancelled" if stage == "before" else "success"
+    assert [event.result.status for event in results] == ["success"] * 127 + [status, "skipped"]
+    assert [result["status"] for _, result in result_pairs(protocol, transport.requests[1])] == ["success"] * 127 + [status, "skipped"]
+    assert len([event for event in received if isinstance(event, ToolStarted)]) == 128
+    assert len([event for event in received if isinstance(event, TurnFinished)]) == 1
+    assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
+    assert not (tmp_path / "later.txt").exists() and not list(tmp_path.glob(".replux-*"))
+    if stage == "during":
+        assert (tmp_path / "saved.txt").read_text(encoding="utf-8") == "saved"
+    else:
+        assert not (tmp_path / "saved.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("ending", ["consume", "close_stream", "cancel_consumer"])
+async def test_a_background_cleanup_defect_reaches_the_caller_even_with_a_full_queue(protocol: str, ending: str) -> None:
+    burst = BurstSSE(protocol)
+    burst.close_error = RuntimeError("cleanup defect")
+    burst.release_close.clear()
+    transport = RecordingTransport(burst)
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("hello")
+        assert isinstance(await anext(events), UserMessageAccepted)
+        await asyncio.wait_for(burst.overflow.wait(), timeout=2)
+
+        async def finish() -> None:
+            if ending == "close_stream":
+                await events.aclose()
+            else:
+                async for _ in events:
+                    pass
+
+        if ending == "consume":
+            agent.cancel()
+        finishing = asyncio.create_task(finish())
+        if ending == "cancel_consumer":
+            # The first receive frees a slot and reaches the transport's next
+            # progress barrier before the consumer can wait on another event.
+            await asyncio.wait_for(burst.after_overflow.wait(), timeout=2)
+            finishing.cancel()
+        try:
+            await asyncio.wait_for(burst.closing.wait(), timeout=2)
+            assert not finishing.done() and not burst.closed
+        finally:
+            burst.release_close.set()
+            with pytest.raises(RuntimeError, match="cleanup defect"):
+                await asyncio.wait_for(finishing, timeout=2)
+            await events.aclose()
+    assert burst.closed and transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_one_turn_rejects_competing_consumers(protocol: str) -> None:
+    pending = ControlledSSE(reply_events(protocol), gate_after=0)
+    transport = RecordingTransport(pending)
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("hello")
+        assert isinstance(await anext(events), UserMessageAccepted)
+        await asyncio.wait_for(pending.blocked.wait(), timeout=2)
+        entered = asyncio.Event()
+
+        async def receive() -> object:
+            entered.set()
+            return await anext(events)
+
+        receiving = asyncio.create_task(receive())
+        await entered.wait()
+        try:
+            with pytest.raises(RuntimeError, match="one consumer"):
+                await anext(events)
+            agent.cancel()
+            ended = await asyncio.wait_for(receiving, timeout=2)
+            assert isinstance(ended, TurnFinished) and ended.reason == "cancelled"
+            assert [event async for event in events] == []
+        finally:
+            await events.aclose()
+    assert pending.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancellation_before_the_turn_task_enters_starts_no_model_request(protocol: str) -> None:
+    transport = RecordingTransport(ControlledSSE(reply_events(protocol)))
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("cancel immediately")
+        with pytest.raises(RuntimeError, match="in progress"):
+            agent.stream_reply("second submission")
+        agent.cancel()
+        received = [event async for event in events]
+        assert agent.is_idle
+        assert len(received) == 2
+        assert isinstance(received[0], UserMessageAccepted)
+        assert isinstance(received[1], TurnFinished) and received[1].reason == "cancelled"
+        assert not transport.requests
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_an_active_receiver_waits_for_cleanup_when_another_task_closes_its_stream(protocol: str) -> None:
+    pending = ControlledSSE(reply_events(protocol), gate_after=0)
+    pending.release_close.clear()
+    transport = RecordingTransport(pending)
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("hello")
+        assert isinstance(await anext(events), UserMessageAccepted)
+        await asyncio.wait_for(pending.blocked.wait(), timeout=2)
+        entered = asyncio.Event()
+
+        async def receive() -> object:
+            entered.set()
+            return await anext(events)
+
+        receiving = asyncio.create_task(receive())
+        await entered.wait()
+        closing = asyncio.create_task(events.aclose())
+        try:
+            await asyncio.wait_for(pending.closing.wait(), timeout=2)
+            assert not receiving.done() and not closing.done()
+        finally:
+            pending.release_close.set()
+            await asyncio.wait_for(closing, timeout=2)
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(receiving, timeout=2)
+        assert pending.closed and agent.is_idle
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_closing_the_agent_before_its_turn_enters_starts_no_model_request(protocol: str) -> None:
+    transport = RecordingTransport(ControlledSSE(reply_events(protocol)))
+    agent = create_agent(provider_config(protocol), transport=transport)
+    events = agent.stream_reply("close immediately")
+    await agent.aclose()
+    assert not transport.requests and transport.closed
+    assert [event async for event in events] == []
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_a_new_submission_cannot_hide_an_unconsumed_background_defect(protocol: str) -> None:
+    pending = ControlledSSE(reply_events(protocol), close_error=RuntimeError("unconsumed defect"))
+    transport = RecordingTransport([pending, ControlledSSE(reply_events(protocol))])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = agent.stream_reply("first")
+        assert isinstance(await anext(events), UserMessageAccepted)
+
+        async def until_idle() -> None:
+            while not agent.is_idle:
+                tick = asyncio.Event()
+                asyncio.get_running_loop().call_soon(tick.set)
+                await tick.wait()
+
+        await asyncio.wait_for(until_idle(), timeout=2)
+        try:
+            with pytest.raises(RuntimeError, match="unconsumed defect"):
+                agent.stream_reply("must not start")
+        finally:
+            try:
+                await events.aclose()
+            except RuntimeError as error:
+                assert str(error) == "unconsumed defect"
+    assert pending.closed and transport.closed
+    assert len(transport.requests) == 1

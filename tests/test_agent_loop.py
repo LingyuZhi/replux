@@ -160,9 +160,9 @@ async def test_cancelled_fiftieth_request_waits_for_cleanup_and_does_not_hit_the
         consuming = asyncio.create_task(consume())
         try:
             await asyncio.wait_for(pending.blocked.wait(), timeout=5)
-            consuming.cancel()
+            agent.cancel()
             await asyncio.wait_for(pending.closing.wait(), timeout=2)
-            consuming.cancel()
+            agent.cancel()
             assert not any(isinstance(event, TurnFinished) for event in received)
             with pytest.raises(RuntimeError, match="in progress"):
                 await anext(agent.stream_reply("too soon"))
@@ -201,9 +201,8 @@ async def test_cancelled_fiftieth_tool_batch_cleans_up_and_commits_cancelled_and
         consuming = asyncio.create_task(consume())
         try:
             await asyncio.wait_for(tool.entered.wait(), timeout=5)
-            consuming.cancel()
-            await asyncio.sleep(0)
-            consuming.cancel()
+            agent.cancel()
+            agent.cancel()
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(asyncio.shield(consuming), timeout=0.1)
             assert not any(isinstance(event, TurnFinished) for event in received)

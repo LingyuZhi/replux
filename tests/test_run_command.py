@@ -709,7 +709,7 @@ async def test_cancelling_a_command_keeps_its_side_effect_and_skips_the_rest(
             pass
         pending = asyncio.create_task(anext(reply))
         await wait_for_text(target)
-        pending.cancel()
+        client.cancel()
         finished = await asyncio.wait_for(pending, timeout=3)
         skipped = await asyncio.wait_for(anext(reply), timeout=2)
         with pytest.raises(asyncio.CancelledError):
