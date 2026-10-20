@@ -125,8 +125,8 @@ async def test_plan_runs_literal_read_commands_with_exact_argument_boundaries(
     "grep -Z TODO notes.txt", "rg --pre 'touch written.txt' TODO notes.txt",
     "rg --hostname-bin 'touch written.txt' --hyperlink-format=default TODO notes.txt", "rg -z TODO notes.txt",
     "rg --pre=helper TODO notes.txt", "rg --pre-glob '*.txt' TODO notes.txt",
-    "cat notes.txt; touch written.txt", "cat notes.txt || ls", "cat notes.txt | grep TODO",
-    "cat notes.txt > written.txt", "cat notes.txt >> written.txt", "cat < notes.txt", "cat notes.txt &",
+    "cat notes.txt; touch written.txt", "cat notes.txt || ls",
+    "cat notes.txt > written.txt", "cat notes.txt >> written.txt", "cat notes.txt &",
     "cat $(touch written.txt)", 'cat "$(touch written.txt)"', 'cat "`touch written.txt`"',
     'cat "$PLAN_FIXTURE"', "cat ${PLAN_FIXTURE}", "cat *.txt", "cat ~/notes.txt", "cat {a,b}",
     "for file in notes.txt; do cat notes.txt; done", "cat $'notes.txt'", "cat 'unclosed",
@@ -431,8 +431,12 @@ async def test_plan_refuses_git_worktree_queries_with_program_filters_before_sta
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("command", [
+    "pwd && git -C repository -C . diff -- notes.txt",
+    "pwd | cat && git -C repository -C . diff -- notes.txt 2>&1 | cat",
+])
 async def test_plan_checks_git_filter_includes_in_the_selected_directory_before_the_entire_chain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, command: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     repo = tmp_path / "repository"
@@ -442,7 +446,7 @@ async def test_plan_checks_git_filter_includes_in_the_selected_directory_before_
     include.write_text('[filter "plan"]\n\tclean = touch filter-started.txt\n', encoding="utf-8")
     with (repo / ".git" / "config").open("a", encoding="utf-8") as config:
         config.write('[include]\n\tpath = included-config\n')
-    events, _ = await plan_command(protocol, "pwd && git -C repository -C . diff -- notes.txt")
+    events, _ = await plan_command(protocol, command)
     [finished] = [event for event in events if isinstance(event, ToolFinished)]
     assert finished.result.error_code == "plan_mode_denied" and finished.duration_seconds is None
     assert not any(isinstance(event, ToolStarted) for event in events)
@@ -678,7 +682,10 @@ async def test_plan_checks_entire_and_list_before_bash_and_preserves_short_circu
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(tmp_path: Path, protocol: str) -> None:
+@pytest.mark.parametrize("command", ["pwd", "pwd | cat <&0 2>&1"])
+async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(
+    tmp_path: Path, protocol: str, command: str,
+) -> None:
     class GatedCommand(RunCommandTool):
         parallel_safe = True
 
@@ -695,7 +702,7 @@ async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(tmp_path
     registry = ToolRegistry(session)
     registry.register(reader)
     registry.register(GatedCommand(tmp_path, session))
-    calls = (read_call("before", "before.txt"), command_call("command", "pwd"), read_call("after", "after.txt"))
+    calls = (read_call("before", "before.txt"), command_call("command", command), read_call("after", "after.txt"))
     transport = RecordingTransport([ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol))])
     async with open_client(protocol, transport, registry) as agent:
         agent.switch_mode("plan")
@@ -715,5 +722,5 @@ async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(tmp_path
             reader.release_all()
             await events.aclose()
     assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["before", "command", "after"]
-    [command] = [event.result for event in received if isinstance(event, ToolFinished) and event.call_id == "command"]
-    assert command.status == "success" and str(tmp_path) in command.output
+    [result] = [event.result for event in received if isinstance(event, ToolFinished) and event.call_id == "command"]
+    assert result.status == "success" and str(tmp_path) in result.output

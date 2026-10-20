@@ -12,10 +12,29 @@ Plan Mode 允许 `read_file`、`find_files`、`search_content` 和受检查的 `
 
 ## 当前 Bash 范围
 
-支持单条命令、普通单引号和双引号、字面转义，以及 `&&` 链。
-检查器先解析整条调用，再检查每条命令的选项名称、参数个数和值。
-全部通过后，将已检查的参数重新引用，交给 Bash 执行，保留 `&&` 的短路行为。
+支持单条命令、普通单引号和双引号、字面转义、`&&` 链、`|` 管道及下表中的只读重定向。
+检查器先解析整条调用，再检查所有管道段的命令、选项名称、参数个数、值和重定向目标。
+全部通过后，将已检查的参数和目标重新引用，交给 Bash 执行。
+任一段或目标不通过时，整次调用不启动，包括前面的 `&&` 组。
+执行保留 Bash 的管道与短路语义：管道状态取最后一段，`&&` 仅在前一组成功时运行后一组。
 空参数仍是独立参数；引号中的 Shell 操作符只是文字。
+
+| 重定向 | 允许案例 | 检查规则 |
+| --- | --- | --- |
+| 输入文件 | `cat < notes.txt`、`< 'notes with spaces.txt' head -n 2` | 可放在命令前、参数之间或命令后；目标必须为字面路径 |
+| 复制描述符 | `ls missing.txt 2>&1 \| grep missing.txt`、`cat 3<notes.txt <&3` | 按源码顺序检查每个描述符的已知读写方向 |
+| 关闭描述符 | `cat 3<notes.txt <&3 3<&-` | 关闭后不能再作为复制来源 |
+
+描述符仅支持 `0` 到 `9`。首段的标准输入沿用工具的关闭状态，后续管道段有可读的标准输入。
+标准输出和标准错误是已知的输出描述符。通过 `<` 打开的描述符是已知的输入描述符。
+描述符状态仅属于当前命令，不跨管道段或 `&&` 组继承。
+紧贴重定向操作符且未加引号的数字才是描述符；`cat '2'<notes.txt` 中的 `2` 仍是文件参数。
+重定向次序保持不变，例如 `cat 3<a.txt <&3 3<b.txt` 仍从 `a.txt` 读取。
+
+普通文件的 `>`、`>>`、`>|`、`<>`、`&>`、`&>>` 及 `>&filename` 均拒绝，包括前置和中间位置。
+未知或方向不符的描述符、描述符移动、here document 和 here string 也拒绝。
+输入目标不接受 Bash 的 `/dev/tcp/`、`/dev/udp/` 网络路径，也不接受 `/dev/fd/` 和
+`/dev/stdin`、`/dev/stdout`、`/dev/stderr` 描述符路径；复制描述符请用受检查的 `<&` 或 `>&`。
 
 | 命令 | 支持的读取形式举例 | 拒绝的形式举例 |
 | --- | --- | --- |
@@ -46,13 +65,15 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
 这些规则限制已知入口，不提供 OS sandbox；宿主的可执行文件和文件系统仍是可信运行环境。
 命令仍独占工具执行位置，沿用原有超时、进程组回收、输出限制和会话日志。
 
-管道、重定向、变量展开、命令替换、glob、brace expansion、循环和其他未知 Shell 形式当前会被拒绝。
-管道与只读重定向由 ch04 的 06 票交付，可确定的变量展开由 07 票交付，正式 Plan 识别由 08 票交付。
+`||`、`|&`、变量展开、命令替换、glob、brace expansion、循环和其他未知 Shell 形式当前会被拒绝。
+可确定的变量展开由 ch04 的 07 票交付，正式 Plan 识别由 08 票交付。
 测试、构建、安装和项目脚本需要切回 Work Mode 后另行提交任务。
 
 ## 参数规则依据
 
 - [Bash quoting](https://www.gnu.org/software/bash/manual/html_node/Quoting.html)、
+  [pipelines](https://www.gnu.org/software/bash/manual/html_node/Pipelines.html)、
+  [redirections](https://www.gnu.org/software/bash/manual/html_node/Redirections.html)、
   [AND lists](https://www.gnu.org/software/bash/manual/html_node/Lists.html)、
   [`set -p`](https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html)。
 - [GNU Coreutils](https://www.gnu.org/software/coreutils/manual/html_node/index.html) 的各命令选项，
@@ -69,4 +90,5 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
   [filter attributes](https://git-scm.com/docs/gitattributes)。
 
 规则通过两种协议的 Agent 集成测试验证，包含真实命令、拒绝前未启动 Bash 的探针、
-受控 Git helper、index 内容与时间戳检查，以及下一次模型请求中的真实工具结果。
+输入目标与描述符顺序、管道末段状态、受控 Git helper、index 内容与时间戳检查，
+以及下一次模型请求中的真实工具结果。TUI 验证包含拒绝后继续探索及真实管道输出。

@@ -1,12 +1,13 @@
 """Check a deliberately small Bash language before any part of a Plan call runs.
 
-Only literal words and AND lists are supported here. Re-quoting the parsed words
-keeps the checked argument boundaries identical to the executed boundaries.
+Literal words, pipelines, read-only redirections, and AND lists are supported here.
+Re-quoting parsed words keeps checked argument boundaries identical to execution.
 Command rules follow the Bash, coreutils, grep, ripgrep, find, and Git manuals;
 see PLAN_MODE.md for sources and the supported subset.
 """
 
 import asyncio
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import re
@@ -20,36 +21,56 @@ class PlanCommandError(ValueError):
     """The command cannot be confirmed as a supported read-only operation."""
 
 
+@dataclass
+class _Command:
+    separator: str = ""
+    words: list[str] = field(default_factory=list)
+    redirections: list[tuple[str, str]] = field(default_factory=list)
+
+
 async def checked_plan_command(
     command: str, *, cwd: Path, timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
 ) -> str:
-    """Check the whole AND list, then return Bash with literal argument boundaries."""
+    """Check every pipeline and AND list before returning literal Bash commands."""
     commands = _literal_commands(command)
-    checked = [_check_command(words) for words in commands]
-    for words in commands:
+    checked = [
+        (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.separator == " | "))
+        for item in commands
+    ]
+    for item in commands:
+        words = item.words
         if words[0] == "git" and cwd.is_dir():
             prefix, subcommand, _ = _git_parts(words[1:])
             if subcommand in {"status", "diff", "ls-files"}:
                 await _check_git_filters(prefix, cwd, min(timeout_seconds, FILE_OPERATION_TIMEOUT_SECONDS))
-    return " && ".join(
-        ("GREP_OPTIONS='' " if words[0] == "grep" else "") + shlex.join(["command", *words])
-        for words in checked
+    return "".join(
+        item.separator + ("GREP_OPTIONS='' " if words[0] == "grep" else "")
+        + shlex.join(["command", *words]) + redirections
+        for item, (words, redirections) in zip(commands, checked, strict=True)
     )
 
 
-def _literal_commands(source: str) -> list[list[str]]:
-    commands: list[list[str]] = [[]]
+def _literal_commands(source: str) -> list[_Command]:
+    commands = [_Command()]
     word: list[str] = []
     started = False
+    io_number = True
+    redirection: str | None = None
     quote: str | None = None
     index = 0
 
     def finish_word() -> None:
-        nonlocal started
+        nonlocal started, io_number, redirection
         if started:
-            commands[-1].append("".join(word))
+            value = "".join(word)
+            if redirection is None:
+                commands[-1].words.append(value)
+            else:
+                commands[-1].redirections.append((redirection, value))
+                redirection = None
             word.clear()
             started = False
+            io_number = True
 
     while index < len(source):
         char = source[index]
@@ -72,37 +93,95 @@ def _literal_commands(source: str) -> list[list[str]]:
                 word.append(char)
         elif char in " \t":
             finish_word()
-        elif source.startswith("&&", index):
+        elif source.startswith("&&", index) or char == "|":
             finish_word()
-            if not commands[-1]:
-                raise PlanCommandError("Each side of && must contain a command.")
-            commands.append([])
-            index += 1
+            operator = "&&" if char == "&" else "|"
+            if char == "|" and source[index:index + 2] in {"||", "|&"}:
+                raise PlanCommandError("Only | pipelines and && lists are supported in Plan Mode.")
+            if redirection is not None:
+                raise PlanCommandError("Each redirection must have a literal target.")
+            if not commands[-1].words:
+                raise PlanCommandError(f"Each side of {operator} must contain a command.")
+            commands.append(_Command(separator=f" {operator} "))
+            index += len(operator) - 1
         elif char in "'\"":
             started = True
+            io_number = False
             quote = char
         elif char == "\\":
             index += 1
             if index == len(source) or ord(source[index]) < 32:
                 raise PlanCommandError("Incomplete escapes and line continuations are not supported in Plan Mode.")
             started = True
+            io_number = False
             word.append(source[index])
-        elif char in "|&;()<>":
-            raise PlanCommandError(f"Shell operator {char!r} is not supported in Plan Mode yet; use literal commands or &&.")
+        elif char in "<>":
+            descriptor = ""
+            if started and io_number:
+                descriptor = "".join(word)
+                word.clear()
+                started = False
+            else:
+                finish_word()
+            if redirection is not None:
+                raise PlanCommandError("Each redirection must have a literal target.")
+            operator = next(
+                value for value in ("<<<", "<<-", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">")
+                if source.startswith(value, index)
+            )
+            redirection = descriptor + operator
+            index += len(operator) - 1
+        elif char in "&;()":
+            raise PlanCommandError(f"Shell operator {char!r} is not supported in Plan Mode.")
         elif char in "$`*?[]{}~#!":
             raise PlanCommandError(
                 f"Unquoted shell syntax {char!r} is not supported in Plan Mode yet. Quote literal arguments."
             )
         else:
             started = True
+            io_number = io_number and char in "0123456789"
             word.append(char)
         index += 1
     if quote is not None:
         raise PlanCommandError("The command has an unclosed quote.")
     finish_word()
-    if not commands[-1]:
-        raise PlanCommandError("Expected a command, including after &&.")
+    if redirection is not None:
+        raise PlanCommandError("Each redirection must have a literal target.")
+    if not commands[-1].words:
+        raise PlanCommandError("Expected a command, including after && or |.")
     return commands
+
+
+def _check_redirections(redirections: list[tuple[str, str]], *, piped_input: bool) -> str:
+    # The process runner closes stdin; later pipeline stages receive a readable pipe.
+    descriptors = {1: "output", 2: "output"}
+    if piped_input:
+        descriptors[0] = "input"
+    for operator, target in redirections:
+        match = re.fullmatch(r"([0-9]?)(<|<&|>&)", operator)
+        if match is None:
+            raise PlanCommandError(
+                f"Redirection {operator + target!r} is not a supported read-only redirection; "
+                "file output and unknown forms are refused."
+            )
+        number, kind = match.groups()
+        descriptor = int(number) if number else (0 if kind.startswith("<") else 1)
+        direction = "input" if kind.startswith("<") else "output"
+        if kind == "<":
+            if target.startswith(("/dev/tcp/", "/dev/udp/", "/dev/fd/")) or target in {
+                "/dev/stdin", "/dev/stdout", "/dev/stderr",
+            }:
+                raise PlanCommandError("Special network and descriptor paths are not supported as input targets.")
+        elif target == "-":
+            descriptors.pop(descriptor, None)
+            continue
+        elif re.fullmatch(r"[0-9]", target) is None or descriptors.get(int(target)) != direction:
+            raise PlanCommandError(
+                f"Redirection {operator + target!r} requires a known {direction} descriptor; "
+                "output files and unconfirmed descriptors are refused."
+            )
+        descriptors[descriptor] = direction
+    return "".join(f" {operator}{shlex.quote(target)}" for operator, target in redirections)
 
 
 def _flags(short: str = "", long: str = "") -> dict[str, str | None]:

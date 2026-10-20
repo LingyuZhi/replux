@@ -17,6 +17,55 @@ from tests.tui_support import screen_text
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_tui_plan_shows_real_pipelines_redirected_input_and_descriptor_results_after_denial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes with spaces.txt").write_text("TODO && literal\nlast\n", encoding="utf-8")
+    denied = "pwd && cat <'notes with spaces.txt' | grep TODO >written.txt"
+    pipeline = "cat <'notes with spaces.txt' | grep -nF 'TODO && literal' | head -n 1"
+    merge = "ls missing.txt 2>&1 | grep -F missing.txt"
+    question = "Which file should the plan cover?"
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, (command_call("denied", denied),))),
+        ControlledSSE(batch_events(protocol, (command_call("pipeline", pipeline),))),
+        ControlledSSE(batch_events(protocol, (command_call("merge", merge),))),
+        ControlledSSE(reply_events(protocol, text=question)),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test-model")
+    async with app.run_test(size=(100, 60)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "/plan"
+        await pilot.press("enter")
+        prompt.text = "explore without changing files"
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await pilot.pause()
+        assert statuses(app) == ["Failed", "Success", "Success"]
+        views = list(app.query(ToolCallView).results(ToolCallView))
+        metadata = str(views[0].query_one(".tool-metadata", Static).content)
+        assert "plan_mode_denied" in metadata and "Duration:" not in metadata
+        assert "Redirection" in str(views[0].query_one(".tool-output", Static).content)
+        output = str(views[1].query_one(".tool-output", Static).content)
+        assert output == "Command finished with exit code 0.\n\n1:TODO && literal\n"
+        assert "missing.txt" in str(views[2].query_one(".tool-output", Static).content)
+        await pilot.click(views[1].query_one(".tool-heading"))
+        assert views[1].query_one(".tool-details").display
+        assert "1:TODO" in visible_text(app)
+        assert visible_text(app).count(question) == 1
+        assert app.query_one("#mode", Static).content == "Plan Mode"
+        assert app.query_one("#status", Static).content == "Ready"
+        assert agent.mode == "plan" and agent.is_idle
+        assert not (tmp_path / "written.txt").exists()
+        assert (tmp_path / "notes with spaces.txt").read_text(encoding="utf-8") == "TODO && literal\nlast\n"
+        assert result_pairs(protocol, transport.requests[1])[-1][1]["error_code"] == "plan_mode_denied"
+        assert result_pairs(protocol, transport.requests[2])[-1][1]["output"] == output
+        assert "missing.txt" in result_pairs(protocol, transport.requests[3])[-1][1]["output"]
+    assert transport.closed
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_tui_plan_explores_refuses_writes_and_continues_clarification_before_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:
