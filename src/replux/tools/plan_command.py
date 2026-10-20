@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+from typing import Literal
 
 from replux.tools.base import FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES
 from replux.tools.process import run_process_group
@@ -23,7 +24,7 @@ class PlanCommandError(ValueError):
 
 @dataclass
 class _Command:
-    separator: str = ""
+    connector: Literal["", "&&", "|"] = ""
     words: list[str] = field(default_factory=list)
     redirections: list[tuple[str, str]] = field(default_factory=list)
 
@@ -34,7 +35,7 @@ async def checked_plan_command(
     """Check every pipeline and AND list before returning literal Bash commands."""
     commands = _literal_commands(command)
     checked = [
-        (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.separator == " | "))
+        (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.connector == "|"))
         for item in commands
     ]
     for item in commands:
@@ -44,7 +45,7 @@ async def checked_plan_command(
             if subcommand in {"status", "diff", "ls-files"}:
                 await _check_git_filters(prefix, cwd, min(timeout_seconds, FILE_OPERATION_TIMEOUT_SECONDS))
     return "".join(
-        item.separator + ("GREP_OPTIONS='' " if words[0] == "grep" else "")
+        (f" {item.connector} " if item.connector else "") + ("GREP_OPTIONS='' " if words[0] == "grep" else "")
         + shlex.join(["command", *words]) + redirections
         for item, (words, redirections) in zip(commands, checked, strict=True)
     )
@@ -95,15 +96,15 @@ def _literal_commands(source: str) -> list[_Command]:
             finish_word()
         elif source.startswith("&&", index) or char == "|":
             finish_word()
-            operator = "&&" if char == "&" else "|"
+            connector: Literal["&&", "|"] = "&&" if char == "&" else "|"
             if char == "|" and source[index:index + 2] in {"||", "|&"}:
                 raise PlanCommandError("Only | pipelines and && lists are supported in Plan Mode.")
             if redirection is not None:
                 raise PlanCommandError("Each redirection must have a literal target.")
             if not commands[-1].words:
-                raise PlanCommandError(f"Each side of {operator} must contain a command.")
-            commands.append(_Command(separator=f" {operator} "))
-            index += len(operator) - 1
+                raise PlanCommandError(f"Each side of {connector} must contain a command.")
+            commands.append(_Command(connector=connector))
+            index += len(connector) - 1
         elif char in "'\"":
             started = True
             io_number = False
