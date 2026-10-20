@@ -39,6 +39,9 @@ Plan Bash 使用 `-p`，忽略 Bash 启动文件、继承的函数和 Shell 选�
 检查器清空 `GREP_OPTIONS`，为 ripgrep 加上 `--no-config`。
 Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked cache、外部 diff、textconv、签名显示和子模块摘要，
 并覆盖可能触发签名验证的默认 pretty format。Git 需支持 `--no-lazy-fetch`；旧版本会返回命令错误。
+`status`、`diff` 和 `ls-files` 在执行前读取同一作用目录和环境的 Git 配置，包含 include。
+若存在有效的非空 clean/process filter，或无法完整读取配置，则拒绝调用，避免读取过程执行过滤程序。
+检查可被取消；清理完成前仍不能开始工具主体或新的 Turn。可改用文件读取工具及 `log`、`show`。
 这些规则限制已知入口，不提供 OS sandbox；宿主的可执行文件和文件系统仍是可信运行环境。
 命令仍独占工具执行位置，沿用原有超时、进程组回收、输出限制和会话日志。
 
@@ -61,7 +64,8 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
   并核对本机 `/usr/share/man/man1/find.1` 的读取谓词和写入动作。
 - [Git global options](https://git-scm.com/docs/git)、[diff options](https://git-scm.com/docs/diff-options)、
   [pretty formats](https://git-scm.com/docs/pretty-formats)、[status](https://git-scm.com/docs/git-status)、
-  [ls-files](https://git-scm.com/docs/git-ls-files) 与 [config](https://git-scm.com/docs/git-config)。
+  [ls-files](https://git-scm.com/docs/git-ls-files)、[config](https://git-scm.com/docs/git-config) 与
+  [filter attributes](https://git-scm.com/docs/gitattributes)。
 
 规则通过两种协议的 Agent 集成测试验证，包含真实命令、拒绝前未启动 Bash 的探针、
 受控 Git helper、index 内容与时间戳检查，以及下一次模型请求中的真实工具结果。

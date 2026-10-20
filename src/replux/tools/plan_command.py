@@ -6,18 +6,28 @@ Command rules follow the Bash, coreutils, grep, ripgrep, find, and Git manuals;
 see PLAN_MODE.md for sources and the supported subset.
 """
 
+import asyncio
+from pathlib import Path
 import re
 import shlex
+
+from replux.tools.base import FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES
+from replux.tools.process import run_process_group
 
 
 class PlanCommandError(ValueError):
     """The command cannot be confirmed as a supported read-only operation."""
 
 
-def checked_plan_command(command: str) -> str:
+async def checked_plan_command(command: str, *, cwd: Path) -> str:
     """Check the whole AND list, then return Bash with literal argument boundaries."""
     commands = _literal_commands(command)
     checked = [_check_command(words) for words in commands]
+    for words in commands:
+        if words[0] == "git" and cwd.is_dir():
+            prefix, subcommand, _ = _git_parts(words[1:])
+            if subcommand in {"status", "diff", "ls-files"}:
+                await _check_git_filters(prefix, cwd)
     return " && ".join(
         ("GREP_OPTIONS='' " if words[0] == "grep" else "") + shlex.join(["command", *words])
         for words in checked
@@ -185,6 +195,12 @@ _GIT_RULES: dict[str, dict[str, str | None]] = {
         "--exclude-per-directory": _TEXT, "--with-tree": _TEXT,
     },
 }
+_GIT_GUARDS = (
+    "git", "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
+    "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
+    "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false",
+    "-c", "log.showSignature=false", "-c", "format.pretty=medium",
+)
 
 
 def _check_options(arguments: list[str], rules: dict[str, str | None]) -> list[str]:
@@ -279,7 +295,7 @@ def _check_find(arguments: list[str]) -> None:
         index += 1
 
 
-def _check_git(arguments: list[str]) -> list[str]:
+def _git_parts(arguments: list[str]) -> tuple[list[str], str, list[str]]:
     prefix: list[str] = []
     index = 0
     while index < len(arguments):
@@ -296,15 +312,12 @@ def _check_git(arguments: list[str]) -> list[str]:
         index += 1
     if index == len(arguments) or arguments[index] not in _GIT_RULES:
         raise PlanCommandError("Plan Mode supports only git status/diff/log/show/ls-files with checked options.")
-    subcommand = arguments[index]
-    remaining = arguments[index + 1:]
+    return prefix, arguments[index], arguments[index + 1:]
+
+
+def _check_git(arguments: list[str]) -> list[str]:
+    prefix, subcommand, remaining = _git_parts(arguments)
     _check_options(remaining, _GIT_RULES[subcommand])
-    guards = [
-        "git", "--no-pager", "--no-optional-locks", "--no-lazy-fetch",
-        "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false",
-        "-c", "diff.submodule=short", "-c", "status.submoduleSummary=false",
-        "-c", "log.showSignature=false", "-c", "format.pretty=medium",
-    ]
     options: list[str] = []
     if subcommand in {"diff", "log", "show"}:
         options.extend(["--no-ext-diff", "--no-textconv"])
@@ -312,4 +325,42 @@ def _check_git(arguments: list[str]) -> list[str]:
         options.append("--no-show-signature")
     if subcommand != "ls-files":
         options.append("--ignore-submodules=all")
-    return [*guards, *prefix, subcommand, *options, *remaining]
+    return [*_GIT_GUARDS, *prefix, subcommand, *options, *remaining]
+
+
+async def _check_git_filters(prefix: list[str], cwd: Path) -> None:
+    """Git worktree comparisons can run clean/process drivers, even without textconv."""
+    output = bytearray()
+
+    def capture(chunk: bytes) -> bool:
+        if len(output) + len(chunk) > OUTPUT_LIMIT_BYTES:
+            return False
+        output.extend(chunk)
+        return True
+
+    try:
+        outcome = await run_process_group(
+            [*_GIT_GUARDS, *prefix, "config", "--includes", "--null", "--get-regexp", r"^filter\..*\.(clean|process)$"],
+            cwd=cwd, on_output=capture, timeout_seconds=FILE_OPERATION_TIMEOUT_SECONDS,
+        )
+    except OSError as error:
+        raise PlanCommandError(f"Cannot check Git filters: {error.strerror}.") from error
+    if outcome.cancelled:
+        raise asyncio.CancelledError
+    if outcome.timed_out or outcome.output_limited:
+        raise PlanCommandError("Cannot check Git filters: configuration reading timed out or exceeded the output limit.")
+    if outcome.return_code == 1 and not output:
+        return
+    if outcome.return_code != 0 or not output or not output.endswith(b"\0"):
+        raise PlanCommandError("Cannot check Git filters: configuration reading failed.")
+    values: dict[bytes, bytes] = {}
+    for record in bytes(output[:-1]).split(b"\0"):
+        key, separator, value = record.partition(b"\n")
+        if not separator or re.fullmatch(rb"filter\.[^\n]*\.(clean|process)", key) is None:
+            raise PlanCommandError("Cannot check Git filters: unrecognized configuration output.")
+        values[key] = value
+    if any(values.values()):
+        raise PlanCommandError(
+            "Git worktree queries are refused while clean/process filters are configured, "
+            "because these filters can execute programs. Use file read tools instead."
+        )

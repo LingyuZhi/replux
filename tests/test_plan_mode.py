@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 
 import pytest
 
@@ -403,6 +404,165 @@ async def test_plan_git_ignores_default_signature_verification_formats(
     assert result.status == "success", result
     assert not (tmp_path / "signature-started.txt").exists()
     assert "fixture" in result.output
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("command", ["git status --short", "git diff -- notes.txt", "git ls-files --modified"])
+@pytest.mark.parametrize("driver", ["clean", "process"])
+async def test_plan_refuses_git_worktree_queries_with_program_filters_before_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, command: str, driver: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git_fixture(tmp_path)
+    helper = tmp_path / "filter-helper"
+    helper.write_text("#!/bin/sh\ntouch filter-started.txt\ncat\n", encoding="utf-8")
+    helper.chmod(0o755)
+    (tmp_path / ".gitattributes").write_text("*.txt filter=plan\n", encoding="utf-8")
+    with (tmp_path / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write(f'\n[filter "plan"]\n\t{driver} = {helper}\n')
+    events, transport = await plan_command(protocol, command)
+    [finished] = [event for event in events if isinstance(event, ToolFinished)]
+    assert finished.result.error_code == "plan_mode_denied", finished.result
+    assert "filter" in finished.result.output
+    assert finished.duration_seconds is None
+    assert not any(isinstance(event, ToolStarted) for event in events)
+    assert not (tmp_path / "filter-started.txt").exists()
+    assert result_pairs(protocol, transport.requests[1])[-1][1]["error_code"] == "plan_mode_denied"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_plan_checks_git_filter_includes_in_the_selected_directory_before_the_entire_chain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    repo = tmp_path / "repository"
+    repo.mkdir()
+    git_fixture(repo)
+    include = repo / ".git" / "included-config"
+    include.write_text('[filter "plan"]\n\tclean = touch filter-started.txt\n', encoding="utf-8")
+    with (repo / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write('[include]\n\tpath = included-config\n')
+    events, _ = await plan_command(protocol, "pwd && git -C repository -C . diff -- notes.txt")
+    [finished] = [event for event in events if isinstance(event, ToolFinished)]
+    assert finished.result.error_code == "plan_mode_denied" and finished.duration_seconds is None
+    assert not any(isinstance(event, ToolStarted) for event in events)
+    assert not (repo / "filter-started.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("values,denied", [(('',), False), (('touch filter-started.txt', ''), False), (('', 'touch filter-started.txt'), True)])
+async def test_plan_uses_effective_git_filter_values_in_configuration_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, values: tuple[str, ...], denied: bool,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git_fixture(tmp_path)
+    (tmp_path / ".gitattributes").write_text("*.txt filter=plan\n", encoding="utf-8")
+    with (tmp_path / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write('\n[filter "plan"]\n')
+        config.writelines(f"\tclean = {value}\n" for value in values)
+    events, _ = await plan_command(protocol, "git diff -- notes.txt")
+    [finished] = [event for event in events if isinstance(event, ToolFinished)]
+    if denied:
+        assert finished.result.error_code == "plan_mode_denied"
+        assert not any(isinstance(event, ToolStarted) for event in events)
+    else:
+        assert finished.result.status == "success" and "+after" in finished.result.output
+    assert not (tmp_path / "filter-started.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_plan_git_filter_preflight_includes_environment_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git_fixture(tmp_path)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "filter.environment.clean")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "touch filter-started.txt")
+    events, _ = await plan_command(protocol, "git status --short")
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    assert result.error_code == "plan_mode_denied"
+    assert not any(isinstance(event, ToolStarted) for event in events)
+    assert not (tmp_path / "filter-started.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize(
+    "code,output", [(0, b""), (1, b"unexpected"), (0, b"malformed\0"), (2, b"error"), (0, b"x" * (51 * 1024))],
+    ids=["empty", "not-found-with-output", "malformed", "failure", "too-large"],
+)
+async def test_plan_refuses_failed_or_unreadable_git_filter_configuration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, code: int, output: bytes,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git = tmp_path / "git"
+    git.write_text(
+        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({output!r})\nraise SystemExit({code})\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    events, _ = await plan_command(protocol, "git diff")
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    assert result.error_code == "plan_mode_denied"
+    assert not any(isinstance(event, ToolStarted) for event in events)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancelled_git_preflight_is_reaped_before_idle_without_starting_the_tool(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    ready, release = tmp_path / "ready", tmp_path / "release"
+    os.mkfifo(ready)
+    os.mkfifo(release)
+    git = tmp_path / "git"
+    git.write_text(
+        f"#!{sys.executable}\nimport os\nfrom pathlib import Path\n"
+        f"Path({str(ready)!r}).write_text(str(os.getpid()))\nPath({str(release)!r}).read_text()\n",
+        encoding="utf-8",
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    entered: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+    descriptor = os.open(ready, os.O_RDONLY | os.O_NONBLOCK)
+    loop = asyncio.get_running_loop()
+
+    def on_ready() -> None:
+        data = os.read(descriptor, 64)
+        if data and not entered.done():
+            entered.set_result(data)
+            loop.remove_reader(descriptor)
+
+    loop.add_reader(descriptor, on_ready)
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, (command_call("command", "git diff"),))),
+        ControlledSSE(reply_events(protocol)),
+    ])
+    try:
+        async with create_agent(provider_config(protocol), transport=transport) as agent:
+            agent.switch_mode("plan")
+            events = agent.stream_reply("explore")
+            try:
+                pid = int(await asyncio.wait_for(entered, timeout=3))
+                agent.cancel()
+                agent.cancel()
+                await asyncio.wait_for(agent.wait_idle(), timeout=3)
+                received = [event async for event in events]
+                assert not any(isinstance(event, ToolStarted) for event in received)
+                [finished] = [event for event in received if isinstance(event, ToolFinished)]
+                assert finished.result.status == "skipped" and finished.duration_seconds is None
+                assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
+                with pytest.raises(ProcessLookupError):
+                    os.kill(pid, 0)
+                assert agent.mode == "plan" and agent.is_idle and len(transport.requests) == 1
+                _ = [event async for event in agent.stream_reply("continue planning")]
+            finally:
+                await events.aclose()
+    finally:
+        loop.remove_reader(descriptor)
+        os.close(descriptor)
+    assert result_pairs(protocol, transport.requests[1])[-1][1]["status"] == "skipped"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

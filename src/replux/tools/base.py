@@ -73,7 +73,7 @@ class Tool(ABC, Generic[Params]):
     def plan_allowed(self) -> bool:
         return self.category == "read"
 
-    def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+    async def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         """Check validated arguments before any execution or start event."""
         if self.category != "read":
             return error_result(
@@ -136,7 +136,7 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return tool is not None and tool.category == "read" and tool.parallel_safe
 
-    def prepare(
+    async def prepare(
         self, name: str, arguments: str, *, read_only: bool = False,
     ) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         """Validate without starting work; return a runnable operation or a rejection."""
@@ -152,11 +152,11 @@ class ToolRegistry:
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {name}: {problems}.")
-        return tool.prepare_plan(params) if read_only else partial(tool.execute, params)
+        return await tool.prepare_plan(params) if read_only else partial(tool.execute, params)
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""
-        operation = self.prepare(name, arguments)
+        operation = await self.prepare(name, arguments)
         return operation if isinstance(operation, ToolResult) else await operation()
 
 

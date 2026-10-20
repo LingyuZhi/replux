@@ -202,7 +202,14 @@ class Agent(LLMClient, Generic[ContextItem]):
             if owner.cancelling():
                 return
             summary = summarize_arguments(call.arguments)
-            operation = self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
+            try:
+                operation = await self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
+                current = asyncio.current_task()
+                assert current is not None
+                if not isinstance(operation, ToolResult) and (owner.cancelling() or current.cancelling()):
+                    raise asyncio.CancelledError
+            except asyncio.CancelledError:
+                operation = ToolResult("skipped", "Not run because the user cancelled before tool preparation finished.")
             if isinstance(operation, ToolResult):
                 result = operation
             else:
