@@ -451,6 +451,52 @@ class DefectiveRead(Tool[ReadFileParams]):
         raise TypeError("injected concurrent defect")
 
 
+class CancellingRead(Tool[ReadFileParams]):
+    """Cancel at the boundary where a started read returns its real result."""
+
+    name = "read_file"
+    description = "Cancel when the first result is ready."
+    params_model = ReadFileParams
+    category = "read"
+    parallel_safe = True
+    cancel: Callable[[], None]
+
+    def __init__(self) -> None:
+        self.paths: list[str] = []
+
+    async def execute(self, params: ReadFileParams) -> ToolResult:
+        self.paths.append(params.path)
+        self.cancel()
+        return ToolResult("success", params.path)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancellation_at_read_completion_stops_scheduled_reads_before_they_enter(protocol: str) -> None:
+    reader = CancellingRead()
+    registry = ToolRegistry()
+    registry.register(reader)
+    calls = tuple(read_call(path, path) for path in ("a", "b", "c", "d", "e"))
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
+    ])
+    async with open_client(protocol, transport, registry) as agent:
+        reader.cancel = agent.cancel
+        received = [event async for event in agent.stream_reply("read and cancel")]
+        assert len(transport.requests) == 1
+        _ = [event async for event in agent.stream_reply("follow-up")]
+    assert reader.paths == ["a"]
+    assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["a"]
+    finished = [event for event in received if isinstance(event, ToolFinished)]
+    assert len(finished) == len({event.call_id for event in finished}) == 5
+    assert [event.result.status for event in finished] == ["success", "skipped", "skipped", "skipped", "skipped"]
+    assert finished[0].duration_seconds is not None
+    assert all(event.duration_seconds is None for event in finished[1:])
+    assert [payload["status"] for _, payload in result_pairs(protocol, transport.requests[1])] == [
+        "success", "skipped", "skipped", "skipped", "skipped",
+    ]
+    assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_a_read_defect_joins_siblings_before_reaching_the_caller(tmp_path: Path, protocol: str) -> None:
     paths = ("b.txt", "c.txt", "d.txt", "e.txt")

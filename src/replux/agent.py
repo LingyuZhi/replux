@@ -172,8 +172,14 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         ready = asyncio.Event()
+        owner = asyncio.current_task()
+        assert owner is not None
 
         async def run(call: ToolCall) -> None:
+            # A sibling can complete and request cancellation before this
+            # scheduled task enters. Such calls have not started executing.
+            if owner.cancelling():
+                return
             summary = summarize_arguments(call.arguments)
             operation = self._tools.prepare(call.name, call.arguments)
             if isinstance(operation, ToolResult):
