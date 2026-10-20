@@ -1,5 +1,7 @@
 """Run one short Bash command and keep its output bounded."""
 
+from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 import shutil
 from typing import BinaryIO
@@ -8,6 +10,7 @@ from pydantic import Field
 
 from replux.tools.base import OUTPUT_LIMIT_BYTES, Tool, ToolParams, ToolResult, ToolStatus, error_result
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
+from replux.tools.plan_command import PlanCommandError, checked_plan_command
 from replux.tools.session import SessionDirectory
 
 
@@ -48,6 +51,10 @@ class RunCommandTool(Tool[RunCommandParams]):
     params_model = RunCommandParams
     category = "execute"
 
+    @property
+    def plan_allowed(self) -> bool:
+        return True
+
     def __init__(
         self,
         root: Path,
@@ -67,7 +74,17 @@ class RunCommandTool(Tool[RunCommandParams]):
         self.byte_limit = byte_limit
         self.log_limit = log_limit
 
-    async def execute(self, params: RunCommandParams) -> ToolResult:
+    def prepare_plan(self, params: RunCommandParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        try:
+            command = checked_plan_command(params.command)
+        except PlanCommandError as error:
+            return error_result(
+                "plan_mode_denied", f"Plan Mode refused this command: {error} "
+                "Use another read tool, or switch with /work and submit a new task in Work Mode.",
+            )
+        return partial(self.execute, params.model_copy(update={"command": command}), read_only=True)
+
+    async def execute(self, params: RunCommandParams, *, read_only: bool = False) -> ToolResult:
         if not self._bash:
             return error_result(
                 "bash_not_found",
@@ -86,7 +103,8 @@ class RunCommandTool(Tool[RunCommandParams]):
             capture = _Capture(log_file, line_limit=self.line_limit, byte_limit=self.byte_limit, log_limit=self.log_limit)
             try:
                 outcome = await run_process_group(
-                    [self._bash, "-c", params.command],
+                    # Privileged Bash ignores BASH_ENV and imported shell functions/options.
+                    [self._bash, *(["-p"] if read_only else []), "-c", params.command],
                     cwd=cwd,
                     on_output=capture.add,
                     timeout_seconds=float(params.timeout_seconds),

@@ -7,7 +7,7 @@ from contextlib import aclosing
 from dataclasses import replace
 from pathlib import Path
 import time
-from typing import Generic, Literal
+from typing import Generic
 from weakref import WeakSet
 
 from anthropic.types import MessageParam
@@ -21,7 +21,7 @@ from replux.events import (
     TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
-    AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
+    AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
@@ -33,6 +33,15 @@ WORK_MODE_PROMPT = (
     "You are Replux, a coding assistant in Work Mode. "
     "Use the available tools to complete the user's task, and use their results to decide the next step. "
     "Ask the user when you need clarification. Finish with a clear reply."
+)
+PLAN_MODE_PROMPT = (
+    "You are Replux, a coding assistant in Plan Mode. Explore read-only and do not implement changes. "
+    "Use read tools and checked run_command calls; Bash currently supports literal arguments and && chains. "
+    "If a call is refused, use another supported read operation. "
+    "Ask clarification questions in ordinary replies and continue planning when the user answers. "
+    "Describe the goal, implementation steps, and validation in a proposed plan. "
+    "Remain in Plan Mode until the user switches with /work and submits a new implementation task. "
+    "Replies, tool output, and plan markers do not authorize changes."
 )
 
 
@@ -49,13 +58,24 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._streams: WeakSet[TurnEvents] = WeakSet()
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
-        self._mode: Literal["work"] = "work"
+        self._mode: AgentMode = "work"
         self._context: list[ContextItem] = []
         self._turn_id = 0
 
     @property
-    def mode(self) -> Literal["work"]:
+    def mode(self) -> AgentMode:
         return self._mode
+
+    def switch_mode(self, mode: AgentMode) -> None:
+        if mode not in {"work", "plan"}:
+            raise ValueError(f"Unknown Agent mode: {mode!r}.")
+        if self._closed:
+            raise RuntimeError("The Agent is closed.")
+        if not self.is_idle:
+            raise RuntimeError("Cancel the active Turn and wait for cleanup before switching modes.")
+        if self._turn is not None:
+            self._turn.raise_if_failed()
+        self._mode = mode
 
     @property
     def is_idle(self) -> bool:
@@ -91,8 +111,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 response: ModelResponse[ContextItem] | None = None
                 try:
                     request = self._adapter.stream_response(
-                        [*self._context, *uncommitted], self._tools.definitions(), tools_allowed=True,
-                        system_prompt=WORK_MODE_PROMPT,
+                        [*self._context, *uncommitted],
+                        self._tools.definitions(read_only=self._mode == "plan"), tools_allowed=True,
+                        system_prompt=PLAN_MODE_PROMPT if self._mode == "plan" else WORK_MODE_PROMPT,
                     )
                     async with aclosing(request) as events:
                         async for event in events:
@@ -181,7 +202,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if owner.cancelling():
                 return
             summary = summarize_arguments(call.arguments)
-            operation = self._tools.prepare(call.name, call.arguments)
+            operation = self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
             if isinstance(operation, ToolResult):
                 result = operation
             else:

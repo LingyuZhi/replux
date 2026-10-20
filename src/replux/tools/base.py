@@ -69,6 +69,20 @@ class Tool(ABC, Generic[Params]):
     category: ToolCategory
     parallel_safe: bool = False
 
+    @property
+    def plan_allowed(self) -> bool:
+        return self.category == "read"
+
+    def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        """Check validated arguments before any execution or start event."""
+        if self.category != "read":
+            return error_result(
+                "plan_mode_denied",
+                f"Plan Mode does not allow {self.name}. Use read tools, or switch to Work Mode "
+                "with /work and submit a new implementation task.",
+            )
+        return partial(self.execute, params)
+
     @abstractmethod
     async def execute(self, params: Params) -> ToolResult:
         """Run with validated arguments; return expected failures as error results."""
@@ -114,15 +128,17 @@ class ToolRegistry:
     def get(self, name: str) -> Tool[Any]:
         return self._tools[name]
 
-    def definitions(self) -> list[ToolDefinition]:
-        return list(self._definitions)
+    def definitions(self, *, read_only: bool = False) -> list[ToolDefinition]:
+        return [item for item in self._definitions if not read_only or self._tools[item.name].plan_allowed]
 
     def can_run_in_parallel(self, name: str) -> bool:
         """Only explicitly safe reads can share an execution group."""
         tool = self._tools.get(name)
         return tool is not None and tool.category == "read" and tool.parallel_safe
 
-    def prepare(self, name: str, arguments: str) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+    def prepare(
+        self, name: str, arguments: str, *, read_only: bool = False,
+    ) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         """Validate without starting work; return a runnable operation or a rejection."""
         tool = self._tools.get(name)
         if tool is None:
@@ -136,7 +152,7 @@ class ToolRegistry:
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {name}: {problems}.")
-        return partial(tool.execute, params)
+        return tool.prepare_plan(params) if read_only else partial(tool.execute, params)
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""

@@ -12,7 +12,7 @@ import httpx2 as httpx
 
 from replux.config import ProviderConfig
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, TurnFinished, UserMessageAccepted
-from replux.llm import LLMClient
+from replux.llm import AgentMode, LLMClient
 
 
 async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[AgentEvent, None]:
@@ -53,6 +53,16 @@ class ScriptedAgent(LLMClient):
     _signalled = False
     _consumer: asyncio.Task[Any] | None = None
     _idle: asyncio.Event | None = None
+    _mode: AgentMode = "work"
+
+    @property
+    def mode(self) -> AgentMode:
+        return self._mode
+
+    def switch_mode(self, mode: AgentMode) -> None:
+        if not self.is_idle:
+            raise RuntimeError("Cancel the active Turn and wait for cleanup before switching modes.")
+        self._mode = mode
 
     @property
     def is_idle(self) -> bool:
@@ -116,9 +126,12 @@ def native_reply(protocol: str, *, refusal: bool = False) -> list[dict[str, Any]
     return [{"role": "assistant", "content": [{"type": "text", "text": text}]}]
 
 
-def reply_events(protocol: str = "anthropic", *, refusal: bool = False) -> list[dict[str, Any]]:
+def reply_events(protocol: str = "anthropic", *, refusal: bool = False, text: str | None = None) -> list[dict[str, Any]]:
     if protocol == "openai":
-        return responses_events(refusal=refusal)
+        return responses_events(refusal=refusal, text=text)
+    chunks = ["抱歉，", "无法回答。\n"] if refusal else ["你好", "，世界\n"]
+    if text is not None:
+        chunks = [text, ""]
     return [
         {
             "type": "message_start",
@@ -134,18 +147,20 @@ def reply_events(protocol: str = "anthropic", *, refusal: bool = False) -> list[
             },
         },
         {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "抱歉，" if refusal else "你好"}},
-        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "无法回答。\n" if refusal else "，世界\n"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunks[0]}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": chunks[1]}},
         {"type": "content_block_stop", "index": 0},
         {"type": "message_delta", "delta": {"stop_reason": "refusal" if refusal else "end_turn", "stop_sequence": None}, "usage": {"output_tokens": 5}},
         {"type": "message_stop"},
     ]
 
 
-def responses_events(*, refusal: bool = False) -> list[dict[str, Any]]:
+def responses_events(*, refusal: bool = False, text: str | None = None) -> list[dict[str, Any]]:
     kind = "refusal" if refusal else "output_text"
     text_key = "refusal" if refusal else "text"
     chunks = ["抱歉，", "无法回答。\n"] if refusal else ["你好", "，世界\n"]
+    if text is not None:
+        chunks = [text, ""]
     text_fields: dict[str, Any] = {} if refusal else {"annotations": [], "logprobs": []}
     part = {"type": kind, text_key: "".join(chunks), **text_fields}
     message = {

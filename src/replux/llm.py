@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from dataclasses import dataclass
 import json
 from types import TracebackType
-from typing import Generic, Self, TypeVar, cast
+from typing import Generic, Literal, Self, TypeVar, cast
 
 from anthropic import APIConnectionError, APIError, APITimeoutError, AsyncAnthropic, DefaultAsyncHttpxClient, NOT_GIVEN, omit
 from anthropic.types import ContentBlock, MessageParam, ToolParam
@@ -26,6 +26,7 @@ from replux.tools import ToolDefinition, ToolResult
 
 StreamEvent = AgentEvent
 ContextItem = TypeVar("ContextItem")
+AgentMode = Literal["work", "plan"]
 
 
 @dataclass(frozen=True)
@@ -158,6 +159,15 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 
 class LLMClient(ABC):
+    @property
+    @abstractmethod
+    def mode(self) -> AgentMode:
+        """The application-controlled mode, retained across Turns."""
+
+    @abstractmethod
+    def switch_mode(self, mode: AgentMode) -> None:
+        """Switch only when idle, without starting a Turn or discarding context."""
+
     @property
     @abstractmethod
     def is_idle(self) -> bool:

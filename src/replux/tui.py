@@ -22,7 +22,7 @@ from textual.widgets import Collapsible, Static, TextArea
 from replux.events import (
     AgentEvent, AgentFailed, ReplyCompleted, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
-from replux.llm import IncompleteReplyError, LLMClient
+from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
@@ -251,8 +251,9 @@ class Prompt(TextArea):
 class TurnActivity(Horizontal):
     """Show one local clock and animation for the whole Turn, including cleanup."""
 
-    def __init__(self) -> None:
+    def __init__(self, mode: AgentMode = "work") -> None:
         super().__init__(id="activity")
+        self._mode_label = f"{mode.title()} Mode"
         self._started_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
@@ -260,6 +261,7 @@ class TurnActivity(Horizontal):
     def compose(self) -> ComposeResult:
         yield Static("", id="activity-dot", markup=False)
         yield Static("Ready", id="status", markup=False)
+        yield Static(self._mode_label, id="mode", markup=False)
         yield Static("", id="activity-time", markup=False)
         yield Static("Ctrl+C to cancel", id="activity-hint", markup=False)
 
@@ -322,7 +324,7 @@ class RepluxApp(App[None]):
     #activity { height: 1; padding: 0 2; color: $text-muted; }
     #activity-dot { width: 2; color: #c6b8eb; }
     #status { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
+    #mode, #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
     #transcript { height: 1fr; padding: 1 2; }
     #transcript-content { height: auto; min-height: 100%; }
     #startup { height: 5; }
@@ -378,7 +380,7 @@ class RepluxApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="composer"):
-            yield TurnActivity()
+            yield TurnActivity(self._agent.mode)
             with Horizontal(id="prompt-entry"):
                 yield Static("›", id="prompt-marker", markup=False)
                 yield Prompt(placeholder="Enter to send, Ctrl+J for a new line", id="prompt")
@@ -401,6 +403,17 @@ class RepluxApp(App[None]):
     def action_submit_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
+        command = user_input.strip()
+        if command in {"/plan", "/work"}:
+            if self._generating or not self._agent.is_idle:
+                self.notify("Cancel the active Turn and wait for cleanup before switching modes.", severity="warning")
+                return
+            self._agent.switch_mode("plan" if command == "/plan" else "work")
+            prompt.clear()
+            self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
+            if self._agent.mode == "work":
+                self.notify("Work Mode. Submit a new task to implement changes.")
+            return
         if self._generating or not self._agent.is_idle or not user_input.strip():
             return
         self._generating = True

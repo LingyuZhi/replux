@@ -77,6 +77,10 @@ uv run python -m replux --config /path/to/config.yaml
 请求自动重试已关闭。旧版平铺配置仍可读取。
 
 在底部输入问题，按 `Enter` 发送，按 `Ctrl+J` 换行。可粘贴中文多行内容，保留换行与缩进；纯空白不会发送。
+默认使用 `Work Mode`。空闲时输入 `/plan` 进入只读探索与需求澄清，输入 `/work` 切回执行模式。
+切换保留对话上下文，不请求模型；切回后需另行提交实施指令。
+运行或清理期间，先取消并等待清理，再重新提交模式命令。
+Plan 中 Bash 当前支持受检查的单条命令、引号参数和 `&&`，具体范围见 [Plan Mode](PLAN_MODE.md)。
 输入区使用上分隔线和 `›`，随内容扩高。运行时，上方显示当前动作、本地总经过时间和取消提示。
 `Working…` 表示等待具体活动，`Thinking…` 表示收到思考内容，`Writing reply…` 表示生成正文；
 工具运行时显示 `Reading…`、`Writing…`、`Editing…`、`Finding…`、`Searching…` 或 `Running…` 及目标。
