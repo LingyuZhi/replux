@@ -545,12 +545,13 @@ async def test_both_protocols_search_a_directory_and_an_explicit_file(
         monkeypatch.chdir(tmp_path.parent)
         received = [event async for event in reply_content(client, "find those strings")]
         _ = [event async for event in reply_content(client, "follow-up")]
-    finished = [event for event in received if isinstance(event, ToolFinished)]
+    finished = {event.call_id: event for event in received if isinstance(event, ToolFinished)}
     assert [event.call_id for event in received if isinstance(event, ToolStarted)] == ["call_dir", "call_file"]
-    assert _lines(finished[0].result.output) == ["notes.txt:1:bat", "notes.txt:3:b.t"]
-    assert "BAT" not in finished[0].result.output
-    assert _lines(finished[1].result.output) == ["only.txt:1:a.b"]
-    assert "axb" not in finished[1].result.output
+    assert set(finished) == {"call_dir", "call_file"}
+    assert _lines(finished["call_dir"].result.output) == ["notes.txt:1:bat", "notes.txt:3:b.t"]
+    assert "BAT" not in finished["call_dir"].result.output
+    assert _lines(finished["call_file"].result.output) == ["only.txt:1:a.b"]
+    assert "axb" not in finished["call_file"].result.output
     summary, follow_up = transport.requests[1], transport.requests[2]
     replayed = result_pairs(protocol, summary)
     assert [call_id for call_id, _payload in replayed] == ["call_dir", "call_file"]

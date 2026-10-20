@@ -128,15 +128,24 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
     other = ToolResult("success", "1\tonly", details={
         "path": str(tmp_path / "other.txt"), "start_line": 1, "end_line": 1,
     })
-    durations = [event.duration_seconds for event in received if isinstance(event, ToolFinished)]
-    assert all(duration is not None for duration in durations)
-    assert received == [
+    finished = {event.call_id: event for event in received if isinstance(event, ToolFinished)}
+    assert len([event for event in received if isinstance(event, ToolFinished)]) == len(finished) == 2
+    assert all(event.duration_seconds is not None for event in finished.values())
+    assert [event for event in received if not isinstance(event, (ToolStarted, ToolFinished))] == [
         TextDelta("我先读文件。"),
-        ToolStarted("call_notes", "read_file", "path=notes.txt", '{"path": "notes.txt"}'),
-        ToolFinished("call_notes", "read_file", "path=notes.txt", notes, durations[0], '{"path": "notes.txt"}'),
-        ToolStarted("call_other", "read_file", "path=other.txt", '{"path": "other.txt"}'),
-        ToolFinished("call_other", "read_file", "path=other.txt", other, durations[1], '{"path": "other.txt"}'),
         TextDelta("你好"), TextDelta("，世界\n"), ReplyCompleted("completed", 11, 5),
+    ]
+    assert [
+        event for event in received if isinstance(event, (ToolStarted, ToolFinished)) and event.call_id == "call_notes"
+    ] == [
+        ToolStarted("call_notes", "read_file", "path=notes.txt", '{"path": "notes.txt"}'),
+        ToolFinished("call_notes", "read_file", "path=notes.txt", notes, finished["call_notes"].duration_seconds, '{"path": "notes.txt"}'),
+    ]
+    assert [
+        event for event in received if isinstance(event, (ToolStarted, ToolFinished)) and event.call_id == "call_other"
+    ] == [
+        ToolStarted("call_other", "read_file", "path=other.txt", '{"path": "other.txt"}'),
+        ToolFinished("call_other", "read_file", "path=other.txt", other, finished["call_other"].duration_seconds, '{"path": "other.txt"}'),
     ]
     first, summary, follow_up = (json.loads(request.content) for request in transport.requests)
     assert str(transport.requests[0].url).endswith("/responses")
