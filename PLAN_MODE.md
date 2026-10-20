@@ -12,7 +12,8 @@ Plan Mode 允许 `read_file`、`find_files`、`search_content` 和受检查的 `
 
 ## 当前 Bash 范围
 
-支持单条命令、普通单引号和双引号、字面转义、`&&` 链、`|` 管道及下表中的只读重定向。
+支持单条命令、普通单引号和双引号、字面转义、`$NAME` 与 `${NAME}` 环境变量展开、
+`&&` 链、`|` 管道及下表中的只读重定向。
 检查器先解析整条调用，再检查所有管道段的命令、选项名称、参数个数、值和重定向目标。
 全部通过后，将已检查的参数和目标重新引用，交给 Bash 执行。
 任一段或目标不通过时，整次调用不启动，包括前面的 `&&` 组。
@@ -21,7 +22,7 @@ Plan Mode 允许 `read_file`、`find_files`、`search_content` 和受检查的 `
 
 | 重定向 | 允许案例 | 检查规则 |
 | --- | --- | --- |
-| 输入文件 | `cat < notes.txt`、`< 'notes with spaces.txt' head -n 2` | 可放在命令前、参数之间或命令后；目标必须为字面路径 |
+| 输入文件 | `cat < notes.txt`、`< "$PLAN_FIXTURE" head -n 2` | 可放在命令前、参数之间或命令后；展开后必须恰好为一个路径参数 |
 | 复制描述符 | `ls missing.txt 2>&1 \| grep missing.txt`、`cat 3<notes.txt <&3` | 按源码顺序检查每个描述符的已知读写方向 |
 | 关闭描述符 | `cat 3<notes.txt <&3 3<&-` | 关闭后不能再作为复制来源 |
 
@@ -30,6 +31,28 @@ Plan Mode 允许 `read_file`、`find_files`、`search_content` 和受检查的 `
 描述符状态仅属于当前命令，不跨管道段或 `&&` 组继承。
 紧贴重定向操作符且未加引号的数字才是描述符；`cat '2'<notes.txt` 中的 `2` 仍是文件参数。
 重定向次序保持不变，例如 `cat 3<a.txt <&3 3<b.txt` 仍从 `a.txt` 读取。
+
+变量从本次调用的环境快照取值。相同快照也用于每次 Git 配置预检查和最终 Bash 进程，
+避免检查期间宿主环境变化造成检查对象与执行对象不同。
+支持普通变量名，包括字母、数字和下划线，首字符不能为数字。
+`cat "$PLAN_FIXTURE"`、`cat "${PLAN_FIXTURE}"` 保留路径中的空格；
+`$PLAN_READER <"$PLAN_FIXTURE" | grep -nF "$PLAN_PATTERN"` 会检查展开后的命令、参数和目标。
+变量也可提供已允许的选项、选项值或描述符来源，例如 `head -n "$PLAN_LINES"`、`ls 2>&$PLAN_FD`。
+
+双引号中的展开保留一个参数，包括空字符串。单引号与转义的 `$` 保留文字。
+未加引号的展开按 Bash 启动时的空格、Tab 和换行分词；空值消失。
+普通未设置变量视为空值。空引号与非空展开相邻时，遵守 Bash 的空参数移除规则。
+例如变量值为 ` a b ` 时，`cat pre${PLAN_VALUE}post` 有四个文件参数：`pre`、`a`、`b`、`post`。
+参数拼接与最大变量名匹配遵守 Bash 规则；需要边界时请用花括号。
+变量值中的引号、反斜杠、`&&`、`|`、`$()` 等不会再次作为 Shell 源码解析。
+来自变量的数字也不会成为重定向左侧的描述符编号。
+
+未加引号的值若含 `*`、`?` 或 `[`，会因需要文件名展开而拒绝；引用后可作为文字参数。
+重定向目标展开为零个或多个参数时，整次调用在执行前拒绝。
+动态或由 Bash 管理的变量（如 `PWD`、`SHLVL`、`IFS`、`RANDOM`、`_`、`BASH*`、`COMP_*`）拒绝展开；
+未设置且可能由 Bash 初始化的 `HOME`、`PATH`、`TERM` 也拒绝展开。读取当前目录请用 `pwd`。
+默认值、赋值、间接引用、数组、长度、替换等 `${...}` 表达式和特殊、位置参数不在支持范围。
+检查过程不运行原始脚本求值；全部通过后，Bash 只接收已检查并重新引用的参数和目标。
 
 普通文件的 `>`、`>>`、`>|`、`<>`、`&>`、`&>>` 及 `>&filename` 均拒绝，包括前置和中间位置。
 未知或方向不符的描述符、描述符移动、here document 和 here string 也拒绝。
@@ -65,8 +88,8 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
 这些规则限制已知入口，不提供 OS sandbox；宿主的可执行文件和文件系统仍是可信运行环境。
 命令仍独占工具执行位置，沿用原有超时、进程组回收、输出限制和会话日志。
 
-`||`、`|&`、变量展开、命令替换、glob、brace expansion、循环和其他未知 Shell 形式当前会被拒绝。
-可确定的变量展开由 ch04 的 07 票交付，正式 Plan 识别由 08 票交付。
+`||`、`|&`、命令替换、glob、brace expansion、循环和其他未知 Shell 形式当前会被拒绝。
+正式 Plan 识别由 ch04 的 08 票交付。
 测试、构建、安装和项目脚本需要切回 Work Mode 后另行提交任务。
 
 ## 参数规则依据
@@ -75,6 +98,11 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
   [pipelines](https://www.gnu.org/software/bash/manual/html_node/Pipelines.html)、
   [redirections](https://www.gnu.org/software/bash/manual/html_node/Redirections.html)、
   [AND lists](https://www.gnu.org/software/bash/manual/html_node/Lists.html)、
+  [parameter expansion](https://www.gnu.org/software/bash/manual/html_node/Shell-Parameter-Expansion.html)、
+  [word splitting](https://www.gnu.org/software/bash/manual/html_node/Word-Splitting.html)、
+  [filename expansion](https://www.gnu.org/software/bash/manual/html_node/Filename-Expansion.html)、
+  [environment](https://www.gnu.org/software/bash/manual/html_node/Environment.html)、
+  [Bash variables](https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html)、
   [`set -p`](https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html)。
 - [GNU Coreutils](https://www.gnu.org/software/coreutils/manual/html_node/index.html) 的各命令选项，
   并核对本机 `/usr/share/man/man1/{ls,cat,head,tail,wc}.1` 的 BSD 实现。
@@ -91,4 +119,6 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
 
 规则通过两种协议的 Agent 集成测试验证，包含真实命令、拒绝前未启动 Bash 的探针、
 输入目标与描述符顺序、管道末段状态、受控 Git helper、index 内容与时间戳检查，
-以及下一次模型请求中的真实工具结果。TUI 验证包含拒绝后继续探索及真实管道输出。
+以及下一次模型请求中的真实工具结果。变量测试还覆盖真实可执行程序收到的参数、
+空值和转义、展开后的 find/Git 规则，以及配置预检查期间环境改变后仍使用同一快照。
+TUI 验证包含变量组合、拒绝后继续探索及真实管道输出。

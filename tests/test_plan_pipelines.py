@@ -188,7 +188,7 @@ async def test_plan_uses_the_last_pipeline_status_for_and_short_circuiting(
     "cat < /dev/stdout",
     "cat <$(touch written.txt)",
     'cat <"$(touch written.txt)"',
-    'cat <"$PLAN_FIXTURE"',
+    'cat <"${PLAN_FIXTURE:-notes.txt}"',
     "cat <<notes.txt",
     "cat <<<notes.txt",
     "cat <<-notes.txt",

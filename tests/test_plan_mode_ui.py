@@ -17,14 +17,19 @@ from tests.tui_support import screen_text
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_tui_plan_shows_real_pipelines_redirected_input_and_descriptor_results_after_denial(
+async def test_tui_plan_shows_expanded_pipelines_input_and_descriptor_results_after_denial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PLAN_FIXTURE", "notes with spaces.txt")
+    monkeypatch.setenv("PLAN_GREP", "grep")
+    monkeypatch.setenv("PLAN_PATTERN", "TODO && literal")
+    monkeypatch.setenv("PLAN_OUTPUT", "written.txt")
+    monkeypatch.setenv("PLAN_DESCRIPTOR", "1")
     (tmp_path / "notes with spaces.txt").write_text("TODO && literal\nlast\n", encoding="utf-8")
-    denied = "pwd && cat <'notes with spaces.txt' | grep TODO >written.txt"
-    pipeline = "cat <'notes with spaces.txt' | grep -nF 'TODO && literal' | head -n 1"
-    merge = "ls missing.txt 2>&1 | grep -F missing.txt"
+    denied = 'pwd && cat <"$PLAN_FIXTURE" | grep TODO >"$PLAN_OUTPUT"'
+    pipeline = 'cat <"$PLAN_FIXTURE" | "$PLAN_GREP" -nF "${PLAN_PATTERN}" | head -n 1'
+    merge = 'ls missing.txt 2>&$PLAN_DESCRIPTOR | grep -F missing.txt'
     question = "Which file should the plan cover?"
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (command_call("denied", denied),))),

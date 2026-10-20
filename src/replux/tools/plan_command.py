@@ -1,14 +1,14 @@
 """Check a deliberately small Bash language before any part of a Plan call runs.
 
-Literal words, pipelines, read-only redirections, and AND lists are supported here.
+Environment references, pipelines, read-only redirections, and AND lists are supported here.
 Re-quoting parsed words keeps checked argument boundaries identical to execution.
 Command rules follow the Bash, coreutils, grep, ripgrep, find, and Git manuals;
 see PLAN_MODE.md for sources and the supported subset.
 """
 
 import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-import os
 from pathlib import Path
 import re
 import shlex
@@ -30,10 +30,11 @@ class _Command:
 
 
 async def checked_plan_command(
-    command: str, *, cwd: Path, timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
+    command: str, *, cwd: Path, env: Mapping[str, str],
+    timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
 ) -> str:
     """Check every pipeline and AND list before returning literal Bash commands."""
-    commands = _literal_commands(command)
+    commands = _literal_commands(command, env)
     checked = [
         (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.connector == "|"))
         for item in commands
@@ -43,7 +44,7 @@ async def checked_plan_command(
         if words[0] == "git" and cwd.is_dir():
             prefix, subcommand, _ = _git_parts(words[1:])
             if subcommand in {"status", "diff", "ls-files"}:
-                await _check_git_filters(prefix, cwd, min(timeout_seconds, FILE_OPERATION_TIMEOUT_SECONDS))
+                await _check_git_filters(prefix, cwd, min(timeout_seconds, FILE_OPERATION_TIMEOUT_SECONDS), env)
     return "".join(
         (f" {item.connector} " if item.connector else "") + ("GREP_OPTIONS='' " if words[0] == "grep" else "")
         + shlex.join(["command", *words]) + redirections
@@ -51,9 +52,9 @@ async def checked_plan_command(
     )
 
 
-def _literal_commands(source: str) -> list[_Command]:
+def _literal_commands(source: str, env: Mapping[str, str]) -> list[_Command]:
     commands = [_Command()]
-    word: list[str] = []
+    word: list[tuple[str, bool]] = []
     started = False
     io_number = True
     redirection: str | None = None
@@ -63,11 +64,13 @@ def _literal_commands(source: str) -> list[_Command]:
     def finish_word() -> None:
         nonlocal started, io_number, redirection
         if started:
-            value = "".join(word)
+            values = _expand_word(word)
             if redirection is None:
-                commands[-1].words.append(value)
+                commands[-1].words.extend(values)
             else:
-                commands[-1].redirections.append((redirection, value))
+                if len(values) != 1:
+                    raise PlanCommandError("A redirection target must expand to exactly one word; quote the variable.")
+                commands[-1].redirections.append((redirection, values[0]))
                 redirection = None
             word.clear()
             started = False
@@ -81,17 +84,20 @@ def _literal_commands(source: str) -> list[_Command]:
             if char == "'":
                 quote = None
             else:
-                word.append(char)
+                word.append((char, False))
         elif quote == '"':
             if char == '"':
                 quote = None
-            elif char in "$`":
-                raise PlanCommandError("Expansion and command substitution are not supported in Plan Mode yet.")
+            elif char == "$":
+                value, index = _parameter(source, index, env)
+                word.append((value, False))
+            elif char == "`":
+                raise PlanCommandError("Command substitution is not supported in Plan Mode.")
             elif char == "\\" and index + 1 < len(source) and source[index + 1] in '$`"\\':
                 index += 1
-                word.append(source[index])
+                word.append((source[index], False))
             else:
-                word.append(char)
+                word.append((char, False))
         elif char in " \t":
             finish_word()
         elif source.startswith("&&", index) or char == "|":
@@ -109,17 +115,25 @@ def _literal_commands(source: str) -> list[_Command]:
             started = True
             io_number = False
             quote = char
+            word.append(("", False))
         elif char == "\\":
             index += 1
             if index == len(source) or ord(source[index]) < 32:
                 raise PlanCommandError("Incomplete escapes and line continuations are not supported in Plan Mode.")
             started = True
             io_number = False
-            word.append(source[index])
+            word.append((source[index], False))
+        elif char == "$":
+            started = True
+            io_number = False
+            value, index = _parameter(source, index, env)
+            if any(char in value for char in "*?["):
+                raise PlanCommandError("Unquoted variable expansion requiring filename expansion is not supported; quote it.")
+            word.append((value, True))
         elif char in "<>":
             descriptor = ""
             if started and io_number:
-                descriptor = "".join(word)
+                descriptor = "".join(value for value, _ in word)
                 word.clear()
                 started = False
             else:
@@ -134,14 +148,14 @@ def _literal_commands(source: str) -> list[_Command]:
             index += len(operator) - 1
         elif char in "&;()":
             raise PlanCommandError(f"Shell operator {char!r} is not supported in Plan Mode.")
-        elif char in "$`*?[]{}~#!":
+        elif char in "`*?[]{}~#!":
             raise PlanCommandError(
                 f"Unquoted shell syntax {char!r} is not supported in Plan Mode yet. Quote literal arguments."
             )
         else:
             started = True
             io_number = io_number and char in "0123456789"
-            word.append(char)
+            word.append((char, False))
         index += 1
     if quote is not None:
         raise PlanCommandError("The command has an unclosed quote.")
@@ -151,6 +165,56 @@ def _literal_commands(source: str) -> list[_Command]:
     if not commands[-1].words:
         raise PlanCommandError("Expected a command, including after && or |.")
     return commands
+
+
+def _expand_word(parts: list[tuple[str, bool]]) -> list[str]:
+    """Split only unquoted expansion text on Bash's initial IFS whitespace."""
+    if not any(text for text, _ in parts):
+        return [""] if any(not split for _, split in parts) else []
+    fields: list[str] = []
+    current: list[str] = []
+    for text, split in parts:
+        if not split:
+            if text:
+                current.append(text)
+            continue
+        for char in text:
+            if char in " \t\n":
+                if current:
+                    fields.append("".join(current))
+                    current.clear()
+            else:
+                current.append(char)
+    if current:
+        fields.append("".join(current))
+    return fields
+
+
+_BASH_PARAMETERS = set((
+    "_ BASHOPTS BASHPID COPROC DIRSTACK EPOCHREALTIME EPOCHSECONDS EUID FUNCNAME GROUPS HISTCMD "
+    "HISTFILE HISTFILESIZE HISTSIZE HOSTNAME HOSTTYPE IFS LINENO MACHTYPE MAILCHECK OLDPWD OPTARG "
+    "OPTERR OPTIND OSTYPE PIPESTATUS PPID PS0 PS1 PS2 PS3 PS4 PWD RANDOM SECONDS SHELL SHELLOPTS SHLVL SRANDOM UID"
+).split())
+
+
+def _parameter(source: str, index: int, env: Mapping[str, str]) -> tuple[str, int]:
+    start = index + 1
+    if start < len(source) and source[start] == "{":
+        end = source.find("}", start + 1)
+        name = source[start + 1:end] if end != -1 else ""
+        if re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]*", name) is None:
+            raise PlanCommandError("Only $NAME and ${NAME} environment references are supported in Plan Mode.")
+    else:
+        match = re.match(r"[a-zA-Z_][a-zA-Z_0-9]*", source[start:])
+        if match is None:
+            raise PlanCommandError("Only $NAME and ${NAME} environment references are supported in Plan Mode.")
+        name = match.group()
+        end = start + len(name) - 1
+    if name.startswith(("BASH", "COMP_")) or name in _BASH_PARAMETERS:
+        raise PlanCommandError(f"Bash-managed variable {name!r} cannot be confirmed from the environment.")
+    if name not in env and name in {"HOME", "PATH", "TERM"}:
+        raise PlanCommandError(f"Bash may initialize {name!r}; its value cannot be confirmed from the environment.")
+    return env.get(name, ""), end
 
 
 def _check_redirections(redirections: list[tuple[str, str]], *, piped_input: bool) -> str:
@@ -411,10 +475,10 @@ def _check_git(arguments: list[str]) -> list[str]:
     return [*_GIT_GUARDS, *prefix, subcommand, *options, *remaining]
 
 
-async def _check_git_filters(prefix: list[str], cwd: Path, timeout_seconds: float) -> None:
+async def _check_git_filters(prefix: list[str], cwd: Path, timeout_seconds: float, env: Mapping[str, str]) -> None:
     """Git worktree comparisons can run clean/process drivers, even without textconv."""
     output = bytearray()
-    environment = dict(os.environ)
+    environment = dict(env)
     # GIT_CONFIG acts as --file only for `git config`; other Git commands ignore it.
     environment.pop("GIT_CONFIG", None)
 

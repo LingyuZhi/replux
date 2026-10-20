@@ -2,6 +2,7 @@
 
 from collections.abc import Awaitable, Callable
 from functools import partial
+import os
 from pathlib import Path
 import shutil
 from typing import BinaryIO
@@ -75,18 +76,22 @@ class RunCommandTool(Tool[RunCommandParams]):
         self.log_limit = log_limit
 
     async def prepare_plan(self, params: RunCommandParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        environment = dict(os.environ)
         try:
             command = await checked_plan_command(
-                params.command, cwd=_resolve_cwd(self._root, params.cwd), timeout_seconds=float(params.timeout_seconds),
+                params.command, cwd=_resolve_cwd(self._root, params.cwd), env=environment,
+                timeout_seconds=float(params.timeout_seconds),
             )
         except PlanCommandError as error:
             return error_result(
                 "plan_mode_denied", f"Plan Mode refused this command: {error} "
                 "Use another read tool, or switch with /work and submit a new task in Work Mode.",
             )
-        return partial(self.execute, params.model_copy(update={"command": command}), read_only=True)
+        return partial(self.execute, params.model_copy(update={"command": command}), read_only=True, env=environment)
 
-    async def execute(self, params: RunCommandParams, *, read_only: bool = False) -> ToolResult:
+    async def execute(
+        self, params: RunCommandParams, *, read_only: bool = False, env: dict[str, str] | None = None,
+    ) -> ToolResult:
         if not self._bash:
             return error_result(
                 "bash_not_found",
@@ -108,6 +113,7 @@ class RunCommandTool(Tool[RunCommandParams]):
                     # Privileged Bash ignores BASH_ENV and imported shell functions/options.
                     [self._bash, *(["-p"] if read_only else []), "-c", params.command],
                     cwd=cwd,
+                    env=env,
                     on_output=capture.add,
                     timeout_seconds=float(params.timeout_seconds),
                     grace_seconds=self.grace_seconds,

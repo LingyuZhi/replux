@@ -128,7 +128,7 @@ async def test_plan_runs_literal_read_commands_with_exact_argument_boundaries(
     "cat notes.txt; touch written.txt", "cat notes.txt || ls",
     "cat notes.txt > written.txt", "cat notes.txt >> written.txt", "cat notes.txt &",
     "cat $(touch written.txt)", 'cat "$(touch written.txt)"', 'cat "`touch written.txt`"',
-    'cat "$PLAN_FIXTURE"', "cat ${PLAN_FIXTURE}", "cat *.txt", "cat ~/notes.txt", "cat {a,b}",
+    'cat "${PLAN_FIXTURE:-notes.txt}"', "cat *.txt", "cat ~/notes.txt", "cat {a,b}",
     "for file in notes.txt; do cat notes.txt; done", "cat $'notes.txt'", "cat 'unclosed",
     "cat notes.txt\\", "cat notes.txt\nls", "&& pwd", "pwd &&", "pwd &&& ls", "pwd # comment",
 ])
@@ -689,10 +689,12 @@ async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(
     class GatedCommand(RunCommandTool):
         parallel_safe = True
 
-        async def execute(self, params: RunCommandParams, *, read_only: bool = False) -> ToolResult:
+        async def execute(
+            self, params: RunCommandParams, *, read_only: bool = False, env: dict[str, str] | None = None,
+        ) -> ToolResult:
             entered.set()
             await release.wait()
-            return await super().execute(params, read_only=read_only)
+            return await super().execute(params, read_only=read_only, env=env)
 
     entered, release = asyncio.Event(), asyncio.Event()
     for name in ("before.txt", "after.txt"):
