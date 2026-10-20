@@ -1,7 +1,8 @@
 # Replux
 
-Replux 是一个终端 AI 助手。支持通过 Anthropic Messages 或 OpenAI Responses 完成多轮流式问答。
-回复正文会随生成过程显示。后续提问会携带此前完整成功的交流，退出后不保存对话。
+Replux 是一个终端 AI 编程助手。支持 Anthropic Messages 和 OpenAI Responses。
+一次输入可以连续探索、修改文件并验证结果，Thinking、正文和工具进展随执行过程显示。
+后续提问沿用对话上下文；取消或失败后仍保留已执行的工具事实。退出后不保存对话。
 
 需要 Python 3.11+ 和 [uv](https://docs.astral.sh/uv/)。
 
@@ -80,13 +81,15 @@ uv run python -m replux --config /path/to/config.yaml
 默认使用 `Work Mode`。空闲时输入 `/plan` 进入只读探索与需求澄清，输入 `/work` 切回执行模式。
 切换保留对话上下文，不请求模型；切回后需另行提交实施指令。
 运行或清理期间，先取消并等待清理，再重新提交模式命令。
-Plan 中 Bash 当前支持受检查的单条命令、引号参数和 `&&`，具体范围见 [Plan Mode](PLAN_MODE.md)。
+Plan 可先澄清需求，再交付 Markdown 计划供审阅。交付后仍保持 Plan Mode。
+Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向和环境变量展开，详见 [Plan Mode](PLAN_MODE.md)。
 输入区使用上分隔线和 `›`，随内容扩高。运行时，上方显示当前动作、本地总经过时间和取消提示。
 `Working…` 表示等待具体活动，`Thinking…` 表示收到思考内容，`Writing reply…` 表示生成正文；
 工具运行时显示 `Reading…`、`Writing…`、`Editing…`、`Finding…`、`Searching…` 或 `Running…` 及目标。
 工具呼吸时底部动画继续运行，直至 Turn 或取消清理实际结束。
-每轮实际结束后留下灰色耗时记录：`Finished in`、`Cancelled after` 或 `Failed after`。
+每轮实际结束后留下灰色耗时记录：`Finished in`、`Stopped after`、`Cancelled after` 或 `Failed after`。
 `Finished` 表示 Turn 流程完成，工具失败仍单独保留。
+每个 Turn 最多请求模型 50 次；达到上限时保留最后一批工具结果，显示 `Step limit reached`，可另行提交后续任务。
 点击 Reply 中的 http(s) 链接可打开默认浏览器；本地路径仅显示，不提供文件跳转。
 停留在底部时跟随新内容；向上滚动查看旧记录时，Markdown 重排会保留正在阅读的内容位置，回到底部后恢复跟随。
 可用 `Tab` 切换焦点，在对话区用 `PageUp` / `PageDown` 翻页、`End` 回到底部。
