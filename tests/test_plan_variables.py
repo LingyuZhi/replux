@@ -96,6 +96,12 @@ async def test_plan_reads_a_quoted_environment_path(
 async def test_plan_refuses_expanded_writes_unknowns_and_uncertainty_before_any_bash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, command: str, value: str, reason: str,
 ) -> None:
+    await assert_plan_refused_before_bash(tmp_path, monkeypatch, protocol, command, value, reason)
+
+
+async def assert_plan_refused_before_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, command: str, value: str, reason: str,
+) -> None:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("PLAN_VALUE", value)
     (tmp_path / "notes.txt").write_text("TODO\n", encoding="utf-8")
@@ -229,6 +235,47 @@ async def test_plan_redirects_to_the_same_file_as_bash_in_the_inherited_posix_mo
     expected = "default target\n" if posix is None else "POSIX target\n"
     assert result.status == "success", result
     assert result.output == "Command finished with exit code 0.\n\n" + expected
+    assert result_pairs(protocol, transport.requests[1])[-1][1]["output"] == result.output
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("target", ['$PLAN_VALUE', '${PLAN_VALUE}${PLAN_VALUE}'])
+@pytest.mark.parametrize("posix", ["", "1"])
+async def test_plan_refuses_an_implicit_empty_posix_redirect_before_any_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, target: str, posix: str,
+) -> None:
+    monkeypatch.setenv("POSIXLY_CORRECT", posix)
+    await assert_plan_refused_before_bash(
+        tmp_path, monkeypatch, protocol, 'cat <' + target, '', 'exactly one word',
+    )
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("word", ['$PLAN_VALUE""', "''$PLAN_VALUE", '"prefix"$PLAN_VALUE', '$PLAN_VALUE"$PLAN_VALUE"'])
+async def test_plan_refuses_unquoted_variable_and_quoted_fragments_in_posix_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, word: str,
+) -> None:
+    monkeypatch.setenv("POSIXLY_CORRECT", "1")
+    await assert_plan_refused_before_bash(
+        tmp_path, monkeypatch, protocol, 'cat ' + word, 'notes.txt ', 'Quote the whole word',
+    )
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("posix", ["", "1"])
+async def test_plan_keeps_quoted_and_separate_unquoted_environment_references_usable_in_posix_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, posix: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("POSIXLY_CORRECT", posix)
+    monkeypatch.setenv("PLAN_COMMAND", "cat")
+    monkeypatch.setenv("PLAN_VALUE", "notes with spaces.txt")
+    monkeypatch.setenv("PLAN_FLAGS", "-n -F")
+    (tmp_path / "notes with spaces.txt").write_text("TODO\nlast\n", encoding="utf-8")
+    events, transport = await plan_command(protocol, '$PLAN_COMMAND "$PLAN_VALUE" | grep $PLAN_FLAGS TODO')
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    assert result.status == "success", result
+    assert result.output == "Command finished with exit code 0.\n\n1:TODO\n"
     assert result_pairs(protocol, transport.requests[1])[-1][1]["output"] == result.output
 
 

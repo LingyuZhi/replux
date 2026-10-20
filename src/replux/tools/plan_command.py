@@ -64,11 +64,18 @@ def _literal_commands(source: str, env: Mapping[str, str]) -> list[_Command]:
     def finish_word() -> None:
         nonlocal started, io_number, redirection
         if started:
-            # Non-interactive POSIX Bash does not split redirection operands.
-            values = (
-                ["".join(value for value, _ in word)]
-                if redirection is not None and "POSIXLY_CORRECT" in env else _expand_word(word)
-            )
+            values = _expand_word(word)
+            if "POSIXLY_CORRECT" in env:
+                quoted = any(not value and not split for value, split in word)
+                if redirection is not None:
+                    # POSIX redirects skip splitting but still remove implicit nulls.
+                    if quoted or any(value for value, _ in word):
+                        values = ["".join(value for value, _ in word)]
+                elif quoted and any(split for _, split in word):
+                    raise PlanCommandError(
+                        "Mixed quoted and unquoted variable fragments are not supported in POSIX mode. "
+                        "Quote the whole word."
+                    )
             if redirection is None:
                 commands[-1].words.extend(values)
             else:
