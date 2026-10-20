@@ -252,6 +252,19 @@ async def test_complete_native_plan_is_delivered_even_without_text_deltas(protoc
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_formal_plan_preserves_markdown_indentation_and_hard_line_breaks(protocol: str) -> None:
+    markdown = "    retained_code_indent()\n\nParagraph with a hard line break.  "
+    text = f"<plan>\n{markdown}\n</plan>"
+    transport = RecordingTransport(ControlledSSE(reply_events(protocol, text=text)))
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        agent.switch_mode("plan")
+        received = [event async for event in agent.stream_reply("plan with a code example")]
+    [plan] = [event for event in received if isinstance(event, PlanCompleted)]
+    assert plan.text == markdown
+    assert plan.response_text == text
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["request_error", "truncated", "close_error", "cancelled"])
 @pytest.mark.parametrize("text", [PLAN_RESPONSE, "<plan>Unfinished proposal."])
 async def test_interrupted_plan_is_not_delivered_or_treated_as_format_fallback(

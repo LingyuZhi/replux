@@ -18,7 +18,7 @@ def parse_plan(text: str) -> PlanDelivery:
     if not markers:
         return PlanDelivery()
     if [marker.group() for marker in markers] == list(PLAN_MARKERS):
-        body = text[markers[0].end():markers[1].start()].strip()
-        if body:
-            return PlanDelivery(text=body)
+        body = text[markers[0].end():markers[1].start()]
+        if body.strip():
+            return PlanDelivery(text=body.strip("\r\n"))
     return PlanDelivery(notice="No formal Plan was produced. Use one complete, non-empty plan block.")
