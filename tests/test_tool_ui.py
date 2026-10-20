@@ -280,7 +280,10 @@ async def test_a_failed_batch_shows_each_result_and_finishes_after_the_summary(
     (tmp_path / "ok.txt").write_text("alpha\n", encoding="utf-8")
     (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
-    calls = (read_call("call_ok", "ok.txt"), read_call("call_missing", "missing.txt"), read_call("call_later", "later.txt"))
+    calls = (
+        read_call("call_ok", "ok.txt"), read_call("call_missing", "missing.txt"),
+        ("call_later", "write_file", ('{"path":"later.txt","content":"no"}',)),
+    )
     summary = ControlledSSE(reply_events(protocol), gate_after=0)
     transport = RecordingTransport([ControlledSSE(batch_events(protocol, calls)), summary])
     app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)

@@ -67,6 +67,7 @@ class Tool(ABC, Generic[Params]):
     description: str
     params_model: type[Params]
     category: ToolCategory
+    parallel_safe: bool = False
 
     @abstractmethod
     async def execute(self, params: Params) -> ToolResult:
@@ -115,6 +116,11 @@ class ToolRegistry:
 
     def definitions(self) -> list[ToolDefinition]:
         return list(self._definitions)
+
+    def can_run_in_parallel(self, name: str) -> bool:
+        """Only explicitly safe reads can share an execution group."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.category == "read" and tool.parallel_safe
 
     def prepare(self, name: str, arguments: str) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         """Validate without starting work; return a runnable operation or a rejection."""

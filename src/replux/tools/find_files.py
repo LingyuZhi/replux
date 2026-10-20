@@ -49,6 +49,7 @@ class FindFilesTool(Tool[FindFilesParams]):
     )
     params_model = FindFilesParams
     category = "read"
+    parallel_safe = True
 
     def __init__(
         self,

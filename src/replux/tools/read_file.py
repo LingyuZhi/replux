@@ -35,6 +35,7 @@ class ReadFileTool(Tool[ReadFileParams]):
     )
     params_model = ReadFileParams
     category = "read"
+    parallel_safe = True
 
     def __init__(self, root: Path, *, timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS) -> None:
         self._root = root

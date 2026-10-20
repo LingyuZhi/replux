@@ -57,6 +57,7 @@ class SearchContentTool(Tool[SearchContentParams]):
     )
     params_model = SearchContentParams
     category = "read"
+    parallel_safe = True
 
     def __init__(
         self,

@@ -165,7 +165,7 @@ def text_gate(protocol: str) -> int:
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_one_batch_reads_files_in_order_and_keeps_argument_pieces_apart(
+async def test_one_batch_pairs_read_results_and_keeps_argument_pieces_apart(
     tmp_path: Path, protocol: str,
 ) -> None:
     (tmp_path / "a.txt").write_text("alpha\n", encoding="utf-8")
@@ -181,11 +181,14 @@ async def test_one_batch_reads_files_in_order_and_keeps_argument_pieces_apart(
         received = [event async for event in reply_content(client, "read both")]
         _ = [event async for event in reply_content(client, "follow-up")]
 
-    finished = [event for event in received if isinstance(event, ToolFinished)]
+    finished = sorted(
+        (event for event in received if isinstance(event, ToolFinished)), key=lambda event: event.call_id,
+    )
     assert [event.call_id for event in finished] == ["call_a", "call_b"]
     assert [event.result.output for event in finished] == ["1\talpha", "1\tbeta"]
-    positions = [index for index, event in enumerate(received) if isinstance(event, (ToolStarted, ToolFinished))]
-    assert [type(received[index]) for index in positions] == [ToolStarted, ToolFinished, ToolStarted, ToolFinished]
+    for call_id in ("call_a", "call_b"):
+        events = [event for event in received if isinstance(event, (ToolStarted, ToolFinished)) and event.call_id == call_id]
+        assert [type(event) for event in events] == [ToolStarted, ToolFinished]
     assert tool.paths == ["a.txt", "b.txt"]
     assert isinstance(received[-1], ReplyCompleted)
     pairs = result_pairs(protocol, transport.requests[1])
@@ -212,7 +215,7 @@ async def test_one_batch_reads_files_in_order_and_keeps_argument_pieces_apart(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_first_failure_skips_the_rest_without_running_them(tmp_path: Path, protocol: str) -> None:
+async def test_read_failure_keeps_the_other_reads_in_its_group(tmp_path: Path, protocol: str) -> None:
     (tmp_path / "ok.txt").write_text("alpha\n", encoding="utf-8")
     (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
     calls = (read_call("call_ok", "ok.txt"), read_call("call_missing", "missing.txt"), read_call("call_later", "later.txt"))
@@ -223,27 +226,27 @@ async def test_first_failure_skips_the_rest_without_running_them(tmp_path: Path,
     async with client:
         received = [event async for event in reply_content(client, "read three")]
 
-    finished = [event for event in received if isinstance(event, ToolFinished)]
-    assert [event.call_id for event in finished] == ["call_ok", "call_missing", "call_later"]
-    assert [event.result.status for event in finished] == ["success", "error", "skipped"]
+    by_id = {event.call_id: event for event in received if isinstance(event, ToolFinished)}
+    finished = [by_id[call_id] for call_id in ("call_ok", "call_missing", "call_later")]
+    assert [event.result.status for event in finished] == ["success", "error", "success"]
     assert finished[0].result.output == "1\talpha"
     assert finished[1].result.error_code == "file_not_found"
     assert finished[1].duration_seconds is not None
-    assert finished[2].result.output == "Not run because an earlier tool call in this batch did not succeed."
-    assert finished[2].duration_seconds is None
-    assert not any(isinstance(event, ToolStarted) and event.call_id == "call_later" for event in received)
-    assert tool.paths == ["ok.txt", "missing.txt"]
+    assert finished[2].result.output == "1\tshould-not"
+    assert finished[2].duration_seconds is not None
+    assert any(isinstance(event, ToolStarted) and event.call_id == "call_later" for event in received)
+    assert tool.paths == ["ok.txt", "missing.txt", "later.txt"]
     assert isinstance(received[-1], ReplyCompleted)
     pairs = result_pairs(protocol, transport.requests[1])
     assert [(call_id, payload["status"]) for call_id, payload in pairs] == [
-        ("call_ok", "success"), ("call_missing", "error"), ("call_later", "skipped"),
+        ("call_ok", "success"), ("call_missing", "error"), ("call_later", "success"),
     ]
-    assert "should-not" not in json.dumps(pairs)
+    assert pairs[2][1]["output"] == "1\tshould-not"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("kind", ["unknown_tool", "schema"])
-async def test_replayable_call_errors_stop_the_batch(tmp_path: Path, protocol: str, kind: str) -> None:
+async def test_replayable_call_errors_respect_read_group_boundaries(tmp_path: Path, protocol: str, kind: str) -> None:
     (tmp_path / "ok.txt").write_text("alpha\n", encoding="utf-8")
     (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
     calls: tuple[ToolRequest, ...]
@@ -266,19 +269,21 @@ async def test_replayable_call_errors_stop_the_batch(tmp_path: Path, protocol: s
         received = [event async for event in reply_content(client, "read")]
 
     finished = [event for event in received if isinstance(event, ToolFinished)]
-    assert finished[-1].call_id == "call_later"
-    assert finished[-1].result.status == "skipped"
-    assert "should-not" not in finished[-1].result.output
+    later = next(event for event in finished if event.call_id == "call_later")
+    assert later.result.status == ("skipped" if kind == "unknown_tool" else "success")
     bad = next(event for event in finished if event.call_id == "call_bad")
     assert bad.result.status == "error"
     assert bad.result.error_code == ("unknown_tool" if kind == "unknown_tool" else "invalid_arguments")
-    assert tool.paths == ([] if kind == "unknown_tool" else ["ok.txt"])
+    assert bad.duration_seconds is None
+    assert not any(isinstance(event, ToolStarted) and event.call_id == "call_bad" for event in received)
+    assert tool.paths == ([] if kind == "unknown_tool" else ["ok.txt", "later.txt"])
     assert isinstance(received[-1], ReplyCompleted)
-    assert "later.txt" not in tool.paths
+    pairs = result_pairs(protocol, transport.requests[1])
+    assert pairs[-1][1]["status"] == ("skipped" if kind == "unknown_tool" else "success")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_replayable_invalid_json_stops_the_batch_without_a_forged_call(
+async def test_replayable_invalid_json_keeps_its_read_group_without_a_forged_call(
     tmp_path: Path, protocol: str,
 ) -> None:
     (tmp_path / "later.txt").write_text("should-not\n", encoding="utf-8")
@@ -306,13 +311,13 @@ async def test_replayable_invalid_json_stops_the_batch_without_a_forged_call(
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [(event.call_id, event.result.status, event.result.error_code) for event in finished] == [
         ("call_bad", "error", "invalid_arguments"),
-        ("call_later", "skipped", None),
+        ("call_later", "success", None),
     ]
-    assert tool.paths == []
+    assert tool.paths == ["later.txt"]
     replayed = [item for item in responses_input(transport.requests[1]) if item.get("type") == "function_call"]
     assert replayed[0]["arguments"] == '{"path":'
     assert replayed[0]["call_id"] == "call_bad"
-    assert "should-not" not in json.dumps(result_pairs(protocol, transport.requests[1]))
+    assert result_pairs(protocol, transport.requests[1])[1][1]["output"] == "1\tshould-not"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

@@ -1,6 +1,7 @@
 """Conversation ownership, Turn orchestration, and application assembly."""
 
 import asyncio
+from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
 from dataclasses import replace
@@ -27,6 +28,7 @@ from replux.tools import ToolRegistry, ToolResult, create_default_registry, summ
 
 
 MAX_STEPS = 50
+MAX_PARALLEL_READS = 4
 WORK_MODE_PROMPT = (
     "You are Replux, a coding assistant in Work Mode. "
     "Use the available tools to complete the user's task, and use their results to decide the next step. "
@@ -117,29 +119,44 @@ class Agent(LLMClient, Generic[ContextItem]):
                     )
                     break
                 uncommitted.extend(response.context_items)
-                results: list[tuple[ToolCall, ToolResult]] = []
+                results: dict[str, ToolResult] = {}
                 durations: dict[str, float] = {}
-                shown = 0
+                pending: deque[ToolStarted | ToolFinished] = deque()
+                shown: set[str] = set()
                 try:
-                    batch = self._run_batch(response.tool_calls, results, durations)
+                    batch = self._run_batch(response.tool_calls, results, durations, pending)
                     async with aclosing(batch) as tool_events:
                         async for tool_event in tool_events:
                             if isinstance(tool_event, ToolFinished):
-                                shown += 1
+                                shown.add(tool_event.call_id)
                             yield replace(tool_event, turn_id=turn_id, step=step)
                 except (asyncio.CancelledError, GeneratorExit) as stop:
                     # Keep executed facts even if the consumer closes the event stream.
-                    for call in response.tool_calls[len(results):]:
-                        results.append((call, ToolResult("skipped", "Not run because the user cancelled the Turn.")))
-                    self._context.extend([*uncommitted, *self._adapter.tool_results(results)])
+                    for call in response.tool_calls:
+                        if call.id not in results:
+                            results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
+                    paired = [(call, results[call.id]) for call in response.tool_calls]
+                    self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
                     if isinstance(stop, asyncio.CancelledError):
-                        for call, result in results[shown:]:
+                        # Concurrent operations may have entered or finished while
+                        # delivery was blocked. Preserve those events after joining them.
+                        while pending:
+                            tool_event = pending.popleft()
+                            if isinstance(tool_event, ToolFinished):
+                                shown.add(tool_event.call_id)
+                            yield replace(tool_event, turn_id=turn_id, step=step)
+                        calls = {call.id: call for call in response.tool_calls}
+                        for call_id, result in results.items():
+                            if call_id in shown:
+                                continue
+                            call = calls[call_id]
                             yield ToolFinished(
                                 call.id, call.name, summarize_arguments(call.arguments), result, durations.get(call.id),
                                 call.arguments, turn_id=turn_id, step=step,
                             )
                     raise
-                self._context.extend([*uncommitted, *self._adapter.tool_results(results)])
+                paired = [(call, results[call.id]) for call in response.tool_calls]
+                self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
                 uncommitted = []
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
@@ -149,61 +166,81 @@ class Agent(LLMClient, Generic[ContextItem]):
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
-        results: list[tuple[ToolCall, ToolResult]],
+        results: dict[str, ToolResult],
         durations: dict[str, float],
+        pending: deque[ToolStarted | ToolFinished],
     ) -> AsyncGenerator[AgentEvent, None]:
-        """Run calls in order, appending each result; stop after the first unsuccessful one."""
-        for call in calls:
+        """Run adjacent safe reads together, with exclusive barriers between groups."""
+        ready = asyncio.Event()
+
+        async def run(call: ToolCall) -> None:
             summary = summarize_arguments(call.arguments)
-            if results and results[-1][1].status != "success":
-                result = ToolResult("skipped", "Not run because an earlier tool call in this batch did not succeed.")
-                results.append((call, result))
-                yield ToolFinished(call.id, call.name, summary, result, None, call.arguments)
-                continue
             operation = self._tools.prepare(call.name, call.arguments)
             if isinstance(operation, ToolResult):
-                results.append((call, operation))
-                yield ToolFinished(call.id, call.name, summary, operation, None, call.arguments)
-                continue
-            entered = asyncio.Event()
+                result = operation
+            else:
+                started = time.monotonic()
+                pending.append(ToolStarted(call.id, call.name, summary, call.arguments))
+                ready.set()
+                try:
+                    result = await operation()
+                except asyncio.CancelledError:
+                    result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
+                durations[call.id] = time.monotonic() - started
+            # Record the real outcome before delivery can block on queue space.
+            results[call.id] = result
+            pending.append(ToolFinished(call.id, call.name, summary, result, durations.get(call.id), call.arguments))
+            ready.set()
 
-            async def run() -> ToolResult:
-                entered.set()
-                assert not isinstance(operation, ToolResult)
-                return await operation()
-
-            started = time.monotonic()
-            running = asyncio.create_task(run())
+        offset = 0
+        failed = False
+        while offset < len(calls):
+            if failed:
+                for call in calls[offset:]:
+                    result = ToolResult("skipped", "Not run because an earlier tool call in this batch did not succeed.")
+                    results[call.id] = result
+                    yield ToolFinished(call.id, call.name, summarize_arguments(call.arguments), result, None, call.arguments)
+                return
+            end = offset + 1
+            parallel = self._tools.can_run_in_parallel(calls[offset].name)
+            if parallel:
+                while end < len(calls) and self._tools.can_run_in_parallel(calls[end].name):
+                    end += 1
+            limit = MAX_PARALLEL_READS if parallel else 1
+            next_call = offset
+            running: set[asyncio.Task[None]] = set()
             try:
-                await entered.wait()
-                yield ToolStarted(call.id, call.name, summary, call.arguments)
-                result = await asyncio.shield(running)
-            except (asyncio.CancelledError, GeneratorExit):
-                # The start event is only visible after execute entered. Closing a
-                # paused stream must still stop and join that real operation.
-                if not running.done():
-                    running.cancel()
-                while not running.done():
+                while running or next_call < end:
+                    while next_call < end and len(running) < limit:
+                        task = asyncio.create_task(run(calls[next_call]))
+                        task.add_done_callback(lambda _: ready.set())
+                        running.add(task)
+                        next_call += 1
+                    await ready.wait()
+                    ready.clear()
+                    done = {task for task in running if task.done()}
+                    for task in done:
+                        task.result()
+                    running.difference_update(done)
+                    while pending:
+                        yield pending.popleft()
+            finally:
+                # Stop and join every operation, even when delivery is paused or
+                # a sibling raised a defect. Repeated cancellation cannot cut cleanup short.
+                for task in running:
+                    if not task.done():
+                        task.cancel()
+                finishing = asyncio.gather(*running, return_exceptions=True)
+                while not finishing.done():
                     try:
-                        await asyncio.shield(running)
+                        await asyncio.shield(finishing)
                     except asyncio.CancelledError:
                         pass
-                if entered.is_set():
-                    durations[call.id] = time.monotonic() - started
-                result = (
-                    ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
-                    if running.cancelled() else running.result()
-                )
-                results.append((call, result))
-                raise
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
-                # The tool returned its real result after cancellation was requested.
-                durations[call.id] = time.monotonic() - started
-                results.append((call, result))
-                raise asyncio.CancelledError
-            results.append((call, result))
-            yield ToolFinished(call.id, call.name, summary, result, time.monotonic() - started, call.arguments)
+                for outcome in finishing.result():
+                    if isinstance(outcome, BaseException):
+                        raise outcome
+            failed = any(results[call.id].status != "success" for call in calls[offset:end])
+            offset = end
 
     async def aclose(self) -> None:
         self._closed = True
