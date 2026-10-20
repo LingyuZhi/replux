@@ -41,6 +41,7 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
 并覆盖可能触发签名验证的默认 pretty format。Git 需支持 `--no-lazy-fetch`；旧版本会返回命令错误。
 `status`、`diff` 和 `ls-files` 在执行前读取同一作用目录和环境的 Git 配置，包含 include。
 若存在有效的非空 clean/process filter，或无法完整读取配置，则拒绝调用，避免读取过程执行过滤程序。
+预检查移除仅对 `git config` 生效的 `GIT_CONFIG`，保留其他 Git 配置来源，并遵守较短的命令超时。
 检查可被取消；清理完成前仍不能开始工具主体或新的 Turn。可改用文件读取工具及 `log`、`show`。
 这些规则限制已知入口，不提供 OS sandbox；宿主的可执行文件和文件系统仍是可信运行环境。
 命令仍独占工具执行位置，沿用原有超时、进程组回收、输出限制和会话日志。

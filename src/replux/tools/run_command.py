@@ -76,7 +76,9 @@ class RunCommandTool(Tool[RunCommandParams]):
 
     async def prepare_plan(self, params: RunCommandParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         try:
-            command = await checked_plan_command(params.command, cwd=_resolve_cwd(self._root, params.cwd))
+            command = await checked_plan_command(
+                params.command, cwd=_resolve_cwd(self._root, params.cwd), timeout_seconds=float(params.timeout_seconds),
+            )
         except PlanCommandError as error:
             return error_result(
                 "plan_mode_denied", f"Plan Mode refused this command: {error} "

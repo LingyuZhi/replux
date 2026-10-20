@@ -7,6 +7,7 @@ see PLAN_MODE.md for sources and the supported subset.
 """
 
 import asyncio
+import os
 from pathlib import Path
 import re
 import shlex
@@ -19,7 +20,9 @@ class PlanCommandError(ValueError):
     """The command cannot be confirmed as a supported read-only operation."""
 
 
-async def checked_plan_command(command: str, *, cwd: Path) -> str:
+async def checked_plan_command(
+    command: str, *, cwd: Path, timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
+) -> str:
     """Check the whole AND list, then return Bash with literal argument boundaries."""
     commands = _literal_commands(command)
     checked = [_check_command(words) for words in commands]
@@ -27,7 +30,7 @@ async def checked_plan_command(command: str, *, cwd: Path) -> str:
         if words[0] == "git" and cwd.is_dir():
             prefix, subcommand, _ = _git_parts(words[1:])
             if subcommand in {"status", "diff", "ls-files"}:
-                await _check_git_filters(prefix, cwd)
+                await _check_git_filters(prefix, cwd, min(timeout_seconds, FILE_OPERATION_TIMEOUT_SECONDS))
     return " && ".join(
         ("GREP_OPTIONS='' " if words[0] == "grep" else "") + shlex.join(["command", *words])
         for words in checked
@@ -328,9 +331,12 @@ def _check_git(arguments: list[str]) -> list[str]:
     return [*_GIT_GUARDS, *prefix, subcommand, *options, *remaining]
 
 
-async def _check_git_filters(prefix: list[str], cwd: Path) -> None:
+async def _check_git_filters(prefix: list[str], cwd: Path, timeout_seconds: float) -> None:
     """Git worktree comparisons can run clean/process drivers, even without textconv."""
     output = bytearray()
+    environment = dict(os.environ)
+    # GIT_CONFIG acts as --file only for `git config`; other Git commands ignore it.
+    environment.pop("GIT_CONFIG", None)
 
     def capture(chunk: bytes) -> bool:
         if len(output) + len(chunk) > OUTPUT_LIMIT_BYTES:
@@ -341,7 +347,7 @@ async def _check_git_filters(prefix: list[str], cwd: Path) -> None:
     try:
         outcome = await run_process_group(
             [*_GIT_GUARDS, *prefix, "config", "--includes", "--null", "--get-regexp", r"^filter\..*\.(clean|process)$"],
-            cwd=cwd, on_output=capture, timeout_seconds=FILE_OPERATION_TIMEOUT_SECONDS,
+            cwd=cwd, on_output=capture, timeout_seconds=timeout_seconds, env=environment,
         )
     except OSError as error:
         raise PlanCommandError(f"Cannot check Git filters: {error.strerror}.") from error

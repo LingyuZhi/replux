@@ -487,6 +487,55 @@ async def test_plan_git_filter_preflight_includes_environment_configuration(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_plan_git_filter_preflight_uses_the_worktree_commands_configuration_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git_fixture(tmp_path)
+    helper = tmp_path / "filter-helper"
+    helper.write_text("#!/bin/sh\ntouch filter-started.txt\ncat\n", encoding="utf-8")
+    helper.chmod(0o755)
+    (tmp_path / ".gitattributes").write_text("*.txt filter=plan\n", encoding="utf-8")
+    with (tmp_path / ".git" / "config").open("a", encoding="utf-8") as config:
+        config.write(f'\n[filter "plan"]\n\tclean = {helper}\n')
+    empty = tmp_path / "empty-config"
+    empty.write_text("", encoding="utf-8")
+    # GIT_CONFIG selects a file only for git config; git diff ignores it.
+    monkeypatch.setenv("GIT_CONFIG", str(empty))
+    events, _ = await plan_command(protocol, "git diff -- notes.txt")
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    assert result.error_code == "plan_mode_denied", result
+    assert not any(isinstance(event, ToolStarted) for event in events)
+    assert not (tmp_path / "filter-started.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_plan_git_filter_preflight_respects_a_shorter_command_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    git = tmp_path / "git"
+    git.write_text(
+        f"#!{sys.executable}\nimport sys, time\nfrom pathlib import Path\n"
+        'if "config" in sys.argv:\n    time.sleep(1.5)\n    raise SystemExit(1)\n'
+        'Path("command-started.txt").write_text("started")\n', encoding="utf-8",
+    )
+    git.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    transport = RecordingTransport([
+        ControlledSSE(batch_events(protocol, (command_call("command", "git diff", timeout_seconds=1),))),
+        ControlledSSE(reply_events(protocol)),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        agent.switch_mode("plan")
+        events = [event async for event in agent.stream_reply("explore")]
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    assert result.error_code == "plan_mode_denied" and "timed out" in result.output, result
+    assert not any(isinstance(event, ToolStarted) for event in events)
+    assert not (tmp_path / "command-started.txt").exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize(
     "code,output", [(0, b""), (1, b"unexpected"), (0, b"malformed\0"), (2, b"error"), (0, b"x" * (51 * 1024))],
     ids=["empty", "not-found-with-output", "malformed", "failure", "too-large"],

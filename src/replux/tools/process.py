@@ -74,6 +74,7 @@ async def run_process_group(
     on_output: Callable[[bytes], bool],
     timeout_seconds: float,
     grace_seconds: float = PROCESS_TERMINATION_GRACE_SECONDS,
+    env: dict[str, str] | None = None,
 ) -> ProcessOutcome:
     """Run argv in its own session. stdin is closed. stdout and stderr are merged.
 
@@ -84,6 +85,7 @@ async def run_process_group(
     creating = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=os.fspath(cwd),
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
