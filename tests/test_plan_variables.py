@@ -212,6 +212,27 @@ async def test_plan_combines_expanded_commands_options_pipelines_and_input_targe
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("posix", [None, "", "1"])
+async def test_plan_redirects_to_the_same_file_as_bash_in_the_inherited_posix_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, posix: str | None,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    if posix is None:
+        monkeypatch.delenv("POSIXLY_CORRECT", raising=False)
+    else:
+        monkeypatch.setenv("POSIXLY_CORRECT", posix)
+    monkeypatch.setenv("PLAN_FIXTURE", " notes.txt ")
+    (tmp_path / " notes.txt ").write_text("POSIX target\n", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("default target\n", encoding="utf-8")
+    events, transport = await plan_command(protocol, 'cat <$PLAN_FIXTURE')
+    [result] = [event.result for event in events if isinstance(event, ToolFinished)]
+    expected = "default target\n" if posix is None else "POSIX target\n"
+    assert result.status == "success", result
+    assert result.output == "Command finished with exit code 0.\n\n" + expected
+    assert result_pairs(protocol, transport.requests[1])[-1][1]["output"] == result.output
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("command,expected", [
     ("$PLAN_COMMAND $PLAN_FILES", "one\ntwo\n"),
     ("${PLAN_COMMAND} ${PLAN_FILES}", "one\ntwo\n"),

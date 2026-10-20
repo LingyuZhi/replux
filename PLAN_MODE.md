@@ -47,8 +47,10 @@ Plan Mode 允许 `read_file`、`find_files`、`search_content` 和受检查的 `
 变量值中的引号、反斜杠、`&&`、`|`、`$()` 等不会再次作为 Shell 源码解析。
 来自变量的数字也不会成为重定向左侧的描述符编号。
 
-未加引号的值若含 `*`、`?` 或 `[`，会因需要文件名展开而拒绝；引用后可作为文字参数。
+未加引号的值若含 `*`、`?` 或 `[`，会因未支持的文件名展开字符而拒绝；引用后可作为文字参数。
 重定向目标展开为零个或多个参数时，整次调用在执行前拒绝。
+宿主环境含 `POSIXLY_CORRECT`（包括空值）时，沿用 Bash 的 POSIX 模式：
+非交互重定向目标不分词，目标中的空格保留；命令参数仍按正常分词规则处理。
 动态或由 Bash 管理的变量（如 `PWD`、`SHLVL`、`IFS`、`RANDOM`、`_`、`BASH*`、`COMP_*`）拒绝展开；
 未设置且可能由 Bash 初始化的 `HOME`、`PATH`、`TERM` 也拒绝展开。读取当前目录请用 `pwd`。
 默认值、赋值、间接引用、数组、长度、替换等 `${...}` 表达式和特殊、位置参数不在支持范围。
@@ -103,6 +105,7 @@ Git 禁用 pager、可选锁、自动获取缺失对象、fsmonitor、untracked 
   [filename expansion](https://www.gnu.org/software/bash/manual/html_node/Filename-Expansion.html)、
   [environment](https://www.gnu.org/software/bash/manual/html_node/Environment.html)、
   [Bash variables](https://www.gnu.org/software/bash/manual/html_node/Bash-Variables.html)、
+  [POSIX mode](https://www.gnu.org/software/bash/manual/html_node/Bash-POSIX-Mode.html)、
   [`set -p`](https://www.gnu.org/software/bash/manual/html_node/The-Set-Builtin.html)。
 - [GNU Coreutils](https://www.gnu.org/software/coreutils/manual/html_node/index.html) 的各命令选项，
   并核对本机 `/usr/share/man/man1/{ls,cat,head,tail,wc}.1` 的 BSD 实现。

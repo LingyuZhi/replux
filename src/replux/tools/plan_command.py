@@ -64,7 +64,11 @@ def _literal_commands(source: str, env: Mapping[str, str]) -> list[_Command]:
     def finish_word() -> None:
         nonlocal started, io_number, redirection
         if started:
-            values = _expand_word(word)
+            # Non-interactive POSIX Bash does not split redirection operands.
+            values = (
+                ["".join(value for value, _ in word)]
+                if redirection is not None and "POSIXLY_CORRECT" in env else _expand_word(word)
+            )
             if redirection is None:
                 commands[-1].words.extend(values)
             else:
@@ -128,7 +132,7 @@ def _literal_commands(source: str, env: Mapping[str, str]) -> list[_Command]:
             io_number = False
             value, index = _parameter(source, index, env)
             if any(char in value for char in "*?["):
-                raise PlanCommandError("Unquoted variable expansion requiring filename expansion is not supported; quote it.")
+                raise PlanCommandError("Unquoted variable filename expansion characters are not supported; quote it.")
             word.append((value, True))
         elif char in "<>":
             descriptor = ""
