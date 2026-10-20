@@ -64,6 +64,22 @@ class ReplyCompleted(EventLocation):
 
 
 @dataclass(frozen=True)
+class PlanCompleted(EventLocation):
+    """One formal Markdown Plan, associated with its complete streamed response."""
+
+    stop_reason: str
+    input_tokens: int | None
+    output_tokens: int | None
+    text: str
+    response_text: str
+
+
+@dataclass(frozen=True)
+class AgentNotification(EventLocation):
+    message: str
+
+
+@dataclass(frozen=True)
 class AgentFailed(EventLocation):
     error: "LLMError"
 
@@ -77,5 +93,5 @@ class TurnFinished(EventLocation):
 
 AgentEvent = (
     UserMessageAccepted | TextDelta | ThinkingDelta | ToolStarted | ToolFinished
-    | ReplyCompleted | AgentFailed | TurnFinished
+    | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )

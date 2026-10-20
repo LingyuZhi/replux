@@ -1,4 +1,4 @@
-"""Reply-only Markdown presentation; source text remains owned by the Turn."""
+"""Reply and Plan Markdown presentation; source text remains owned by the Turn."""
 
 import asyncio
 from urllib.parse import urlsplit
@@ -17,7 +17,19 @@ from textual.widgets import Markdown, Static
 from textual.widgets._markdown import MarkdownBullet, MarkdownTable, MarkdownTableContent
 from textual.widgets.markdown import MarkdownBlock, MarkdownFence
 
+from replux.plan import PLAN_MARKERS
 from replux.transcript import ThinScrollBarRender
+
+
+def plan_display_text(text: str, *, complete: bool) -> str:
+    """Hide delivery markers and hold a possible marker suffix until it is known."""
+    for marker in PLAN_MARKERS:
+        text = text.replace(marker, "")
+    if not complete:
+        for size in range(min(len(text), max(map(len, PLAN_MARKERS)) - 1), 0, -1):
+            if any(marker.startswith(text[-size:]) for marker in PLAN_MARKERS):
+                return text[:-size]
+    return text
 
 
 class ReplyCodeTheme(HighlightTheme):
@@ -231,7 +243,7 @@ class ReplyMarkdown(Markdown):
 
 
 class ReplyMessage(Horizontal):
-    """Keep the role marker separate from the rendered Reply body."""
+    """Keep the Reply or formal Plan label separate from its rendered body."""
 
     def __init__(self) -> None:
         super().__init__(classes="message reply-message")
@@ -244,3 +256,7 @@ class ReplyMessage(Horizontal):
     async def update(self, text: str) -> None:
         # Parse the real source, including incomplete syntax and reference links.
         await self.body.update_reply(text)
+
+    def mark_plan(self) -> None:
+        self.add_class("plan-message")
+        self.query_one(".message-marker", Static).update("Plan")

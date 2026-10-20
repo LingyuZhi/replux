@@ -17,7 +17,7 @@ from openai.types.responses.response_input_param import ResponseInputItemParam
 from replux.config import ProviderConfig
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished,
+    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished,
     TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
@@ -25,6 +25,7 @@ from replux.llm import (
     ProtocolAdapter, ToolCall,
 )
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
+from replux.plan import PlanDelivery, parse_plan
 
 
 MAX_STEPS = 50
@@ -42,7 +43,8 @@ PLAN_MODE_PROMPT = (
     "command substitution, and complex parameter expressions are refused. "
     "If a call is refused, use another supported read operation. "
     "Ask clarification questions in ordinary replies and continue planning when the user answers. "
-    "Describe the goal, implementation steps, and validation in a proposed plan. "
+    "Deliver a formal plan as Markdown inside one non-empty <plan>...</plan> block, "
+    "including the goal, implementation steps, and validation. Do not wrap clarification questions in plan markers. "
     "Remain in Plan Mode until the user switches with /work and submits a new implementation task. "
     "Replies, tool output, and plan markers do not authorize changes."
 )
@@ -137,10 +139,19 @@ class Agent(LLMClient, Generic[ContextItem]):
                     # Commit only the complete native response, before publishing it.
                     self._context.extend([*uncommitted, *response.context_items])
                     reason = "completed"
-                    yield ReplyCompleted(
-                        response.stop_reason, response.input_tokens, response.output_tokens, response.text,
-                        turn_id=turn_id, step=step,
-                    )
+                    plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
+                    if plan.text is not None:
+                        yield PlanCompleted(
+                            response.stop_reason, response.input_tokens, response.output_tokens,
+                            plan.text, response.text, turn_id=turn_id, step=step,
+                        )
+                    else:
+                        yield ReplyCompleted(
+                            response.stop_reason, response.input_tokens, response.output_tokens, response.text,
+                            turn_id=turn_id, step=step,
+                        )
+                    if plan.notice is not None:
+                        yield AgentNotification(plan.notice, turn_id=turn_id, step=step)
                     break
                 uncommitted.extend(response.context_items)
                 results: dict[str, ToolResult] = {}

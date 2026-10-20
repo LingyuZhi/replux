@@ -20,11 +20,12 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, ReplyCompleted, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
+    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, TextDelta, ThinkingDelta,
+    ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.tools import ToolResult
-from replux.reply import ReplyMessage
+from replux.reply import ReplyMessage, plan_display_text
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
 
 
@@ -334,6 +335,7 @@ class RepluxApp(App[None]):
     #startup-model, #startup-directory { color: $text-muted; }
     .message { height: auto; margin-top: 1; color: $foreground; }
     .message-marker { width: 2; height: 1; }
+    .plan-message > .message-marker { width: 6; color: #c6b8eb; }
     .user-message { background: $foreground 7%; }
     .user, .reply { width: 1fr; }
     .thinking {
@@ -469,6 +471,7 @@ class RepluxApp(App[None]):
         user = UserMessage(user_input)
         reply: ReplyMessage | None = None
         text = ""
+        displayed_text = ""
         thinking_text = ""
         thinking: Static | None = None
         thinking_control: Collapsible | None = None
@@ -477,11 +480,25 @@ class RepluxApp(App[None]):
         tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
         outcome: str | None = None
         terminal_reason: TurnReason | None = None
+        plan_mode = self._agent.mode == "plan"
+
+        async def update_reply(*, complete: bool) -> None:
+            nonlocal reply, displayed_text
+            display_text = plan_display_text(text, complete=complete) if plan_mode else text
+            if reply is None:
+                if not display_text.strip():
+                    return
+                reply = ReplyMessage()
+                await transcript.mount(reply)
+            elif display_text == displayed_text:
+                return
+            await reply.update(display_text)
+            displayed_text = display_text
 
         async def show(event: AgentEvent) -> None:
             if not self.is_running:
                 return
-            if isinstance(event, (TextDelta, ReplyCompleted)):
+            if isinstance(event, (TextDelta, ReplyCompleted, PlanCompleted)):
                 # Finish displaying the returned text before forwarding cancellation.
                 rendering = asyncio.create_task(render_event(event))
                 try:
@@ -500,6 +517,7 @@ class RepluxApp(App[None]):
             nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome, terminal_reason
             self._follow_transcript()
             if event.step is not None and event.step != current_step:
+                await update_reply(complete=True)
                 current_step = event.step
                 reply, text = None, ""
                 thinking, thinking_text, thinking_control = None, "", None
@@ -507,12 +525,7 @@ class RepluxApp(App[None]):
                 text += event.text
                 if event.text.strip():
                     self._show_activity("Writing reply…")
-                if reply is None:
-                    if not text.strip():
-                        return
-                    reply = ReplyMessage()
-                    await transcript.mount(reply)
-                await reply.update(text)
+                await update_reply(complete=False)
             elif isinstance(event, ThinkingDelta) and event.text:
                 thinking_text += event.text
                 if event.text.strip():
@@ -532,6 +545,7 @@ class RepluxApp(App[None]):
                 else:
                     thinking.update(thinking_text)
             elif isinstance(event, ToolStarted):
+                await update_reply(complete=True)
                 view = ToolCallView(event.name, event.arguments)
                 tools[event.turn_id, event.step, event.call_id] = view
                 await transcript.mount(view)
@@ -539,6 +553,7 @@ class RepluxApp(App[None]):
                 reply = None
                 text = ""
             elif isinstance(event, ToolFinished):
+                await update_reply(complete=True)
                 key = (event.turn_id, event.step, event.call_id)
                 finished = tools.get(key)
                 if finished is None:
@@ -549,18 +564,23 @@ class RepluxApp(App[None]):
                 self._show_activity("Working…")
                 reply = None
                 text = ""
-            elif isinstance(event, ReplyCompleted) and event.text:
-                if reply is None:
-                    reply = ReplyMessage()
-                    await transcript.mount(reply)
-                if event.text != text:
+            elif isinstance(event, (ReplyCompleted, PlanCompleted)):
+                if isinstance(event, PlanCompleted):
+                    text = event.response_text
+                elif event.text:
                     text = event.text
-                    await reply.update(text)
+                await update_reply(complete=True)
+                if isinstance(event, PlanCompleted):
+                    assert reply is not None
+                    reply.mark_plan()
+            elif isinstance(event, AgentNotification):
+                await transcript.mount(Static(event.message, classes="turn-status", markup=False))
             elif isinstance(event, AgentFailed):
                 outcome = "Failed after"
                 message = str(event.error) if isinstance(event.error, IncompleteReplyError) else f"Request failed: {event.error}"
                 await transcript.mount(Static(message, classes="turn-status", markup=False))
             elif isinstance(event, TurnFinished):
+                await update_reply(complete=True)
                 terminal_reason = event.reason
                 outcome = {
                     "completed": "Finished in", "step_limit": "Stopped after",

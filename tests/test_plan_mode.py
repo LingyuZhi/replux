@@ -12,7 +12,7 @@ import sys
 import pytest
 
 from replux.agent import create_agent
-from replux.events import AgentEvent, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
+from replux.events import AgentEvent, PlanCompleted, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.tools import ToolRegistry, ToolResult
 from replux.tools.run_command import RunCommandParams, RunCommandTool
 from replux.tools.session import SessionDirectory
@@ -215,7 +215,8 @@ async def test_plan_validates_before_rejection_then_recovers_with_reading_and_cl
         assert [event.text for event in events if isinstance(event, ReplyCompleted)] == [question]
         assert str(agent.mode) == "plan"
         clarified = [event async for event in agent.stream_reply("only notes.txt")]
-        assert [event.text for event in clarified if isinstance(event, ReplyCompleted)] == [plan]
+        assert [event.response_text for event in clarified if isinstance(event, PlanCompleted)] == [plan]
+        assert not any(isinstance(event, ReplyCompleted) for event in clarified)
         assert str(agent.mode) == "plan"
     assert question in transport.requests[-1].content.decode()
     assert (tmp_path / "notes.txt").read_text(encoding="utf-8") == "/work <plan>write now</plan>\n"
