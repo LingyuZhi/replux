@@ -18,7 +18,7 @@ from openai.types.responses.response_input_param import ResponseInputItemParam
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig
 from replux.event_stream import ReplyStream
 from replux.events import (
-    AgentEvent, ReplyCompleted as ReplyCompleted, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
+    AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
 from replux.tools import ToolDefinition, ToolResult
@@ -50,7 +50,7 @@ class ModelResponse(Generic[ContextItem]):
     text: str = ""
 
 
-ResponseEvent = TextDelta | ThinkingDelta | ModelResponse[ContextItem]
+ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | ModelResponse[ContextItem]
 
 
 class LLMError(RuntimeError):
@@ -216,7 +216,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None = None,
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
-        """Yield deltas, then ModelResponse last, only after the stream is complete and closed.
+        """Yield deltas and cumulative cache reads, then ModelResponse after the stream is complete and closed.
 
         Tool definitions stay in every request; tools_allowed controls whether the model may call them.
         """
@@ -263,10 +263,12 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             definitions: list[ToolParam] = [
                 {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema} for tool in tools
             ]
+            official_api = str(self._sdk.base_url).rstrip("/") == "https://api.anthropic.com"
             async with await self._sdk.messages.create(
                 model=self._config.model,
                 max_tokens=self._config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
                 messages=context,
+                cache_control={"type": "ephemeral"} if official_api else omit,
                 system=system_prompt if system_prompt is not None else omit,
                 thinking=self._config.thinking if self._config.thinking is not None else omit,
                 output_config={"effort": self._config.thinking_effort} if self._config.thinking_effort is not None else omit,
@@ -300,6 +302,8 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                         content = list(event.message.content)
                         usage = getattr(event.message, "usage", None)
                         input_tokens = getattr(usage, "input_tokens", None)
+                        if (cached := getattr(usage, "cache_read_input_tokens", None)) is not None:
+                            yield StepCacheUsage(cached)
                     elif event.type == "content_block_start":
                         if event.content_block.type == "server_tool_use":
                             raise IncompleteReplyError("Reply incomplete: server tool requests are not supported.")
@@ -312,6 +316,8 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                         usage = getattr(event, "usage", None)
                         if (count := getattr(usage, "input_tokens", None)) is not None:
                             input_tokens = count
+                        if (cached := getattr(usage, "cache_read_input_tokens", None)) is not None:
+                            yield StepCacheUsage(cached)
                         output_tokens = getattr(usage, "output_tokens", None)
                     elif event.type == "message_stop":
                         stopped = True
@@ -405,6 +411,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         arguments.setdefault(event.output_index, []).append(event.delta)
                     elif event.type == "response.completed":
                         final = event.response
+                        details = getattr(final.usage, "input_tokens_details", None)
+                        if (cached := getattr(details, "cached_tokens", None)) is not None:
+                            yield StepCacheUsage(cached)
                         break
                     elif event.type == "response.incomplete":
                         raise IncompleteReplyError("Reply incomplete: the output limit was reached or the response was interrupted.")

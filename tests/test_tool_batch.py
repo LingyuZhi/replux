@@ -11,6 +11,7 @@ import pytest
 import httpx2 as httpx
 
 from replux.agent import Agent, create_agent
+from replux.events import StepCacheUsage
 from replux.llm import (
     AnthropicAdapter, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted,
@@ -657,11 +658,16 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
     registry = ToolRegistry()
     registry.register(tool)
     calls = (read_call("call_boom", "ok.txt"), read_call("call_later", "later.txt"))
-    stream = ControlledSSE(batch_events(protocol, calls))
+    response = batch_events(protocol, calls)
+    if protocol == "anthropic":
+        response[0]["message"]["usage"]["cache_read_input_tokens"] = 7
+    else:
+        response[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"] = 7
+    stream = ControlledSSE(response)
     transport = RecordingTransport([stream, ControlledSSE(reply_events(protocol))])
     received: list[StreamEvent] = []
     async with open_client(protocol, transport, registry) as client:
-        reply = reply_content(client, "read")
+        reply = client.stream_reply("read")
 
         async def consume() -> None:
             async for event in reply:
@@ -675,6 +681,7 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
         with pytest.raises(TypeError, match="injected defect"):
             await asyncio.wait_for(consuming, timeout=2)
         assert tool.runs == 1
+        assert [event for event in received if isinstance(event, StepCacheUsage)] == [StepCacheUsage(7, turn_id=1, step=1)]
         assert not any(isinstance(event, ToolFinished) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"

@@ -34,6 +34,13 @@ class ThinkingDelta(EventLocation):
 
 
 @dataclass(frozen=True)
+class StepCacheUsage(EventLocation):
+    """Input tokens read from cache for one request, or None if unreported."""
+
+    cache_read_input_tokens: int | None
+
+
+@dataclass(frozen=True)
 class ToolStarted(EventLocation):
     call_id: str
     name: str
@@ -92,6 +99,6 @@ class TurnFinished(EventLocation):
 
 
 AgentEvent = (
-    UserMessageAccepted | TextDelta | ThinkingDelta | ToolStarted | ToolFinished
+    UserMessageAccepted | TextDelta | ThinkingDelta | StepCacheUsage | ToolStarted | ToolFinished
     | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )

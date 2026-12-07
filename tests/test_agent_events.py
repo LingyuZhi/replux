@@ -13,7 +13,9 @@ from typing import Any
 import pytest
 
 from replux.agent import Agent, create_agent
-from replux.events import AgentFailed, ReplyCompleted, TextDelta, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted
+from replux.events import (
+    AgentFailed, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted,
+)
 from replux.llm import AnthropicAdapter, IncompleteReplyError, LLMError, OpenAIAdapter, ProtocolAdapter, ResponseEvent
 from replux.tools import ToolDefinition, ToolRegistry, create_default_registry
 from replux.tools.commit import CommitHold
@@ -158,10 +160,13 @@ async def test_cancellation_during_process_creation_keeps_its_real_result_and_jo
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("delta_count", [254, 255], ids=["failure_queued", "failure_waits"])
 async def test_cancelling_full_queue_delivery_preserves_an_already_determined_request_failure(
-    protocol: str, monkeypatch: pytest.MonkeyPatch,
+    protocol: str, delta_count: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    pending = BurstSSE(protocol, count=255)
+    pending = BurstSSE(protocol, count=delta_count)
+    if protocol == "anthropic":
+        pending.events[0]["message"]["usage"]["cache_read_input_tokens"] = 5
     pending.events.pop()
     transport = RecordingTransport(pending)
     adapter: ProtocolAdapter[Any] = (
@@ -191,7 +196,7 @@ async def test_cancelling_full_queue_delivery_preserves_an_already_determined_re
         events = agent.stream_reply("hello")
         try:
             await asyncio.wait_for(request_failed.wait(), timeout=2)
-            assert pending.closed and not agent.is_idle
+            assert pending.closed and agent.is_idle == (delta_count == 254)
             agent.cancel()
             await asyncio.wait_for(agent.wait_idle(), timeout=2)
             received = [event async for event in events]
@@ -199,8 +204,28 @@ async def test_cancelling_full_queue_delivery_preserves_an_already_determined_re
             await events.aclose()
     [failure] = [event for event in received if isinstance(event, AgentFailed)]
     assert isinstance(failure.error, IncompleteReplyError)
+    assert [event for event in received if isinstance(event, StepCacheUsage)] == [
+        StepCacheUsage(5 if protocol == "anthropic" else None, turn_id=1, step=1),
+    ]
     [terminal] = [event for event in received if isinstance(event, TurnFinished)]
     assert terminal is received[-1] and terminal.reason == "failed"
+
+
+async def test_cancelling_after_the_last_tool_result_keeps_usage_and_the_step_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("replux.agent.MAX_STEPS", 1)
+    monkeypatch.setattr("replux.event_stream.EVENT_QUEUE_CAPACITY", 1)
+    stream = ControlledSSE(batch_events("anthropic", (("missing", "unknown", ("{}",)),)))
+    async with create_agent(provider_config(), transport=RecordingTransport(stream)) as agent:
+        events = agent.stream_reply("try the tool")
+        received = []
+        async for event in events:
+            received.append(event)
+            if isinstance(event, ToolFinished):
+                agent.cancel()
+    assert [event for event in received if isinstance(event, StepCacheUsage)] == [StepCacheUsage(None, turn_id=1, step=1)]
+    assert received[-1] == TurnFinished("step_limit", turn_id=1, step=1)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -372,6 +397,7 @@ async def test_full_queue_cancellation_joins_real_file_work_and_replays_its_actu
     async with open_client(protocol, transport, registry) as agent:
         events = agent.stream_reply("read and save")
         try:
+            assert isinstance(await anext(events), UserMessageAccepted)
             assert await asyncio.to_thread(hold.entered.wait, 3)
             agent.cancel()
             waiting_started = asyncio.Event()
@@ -450,7 +476,12 @@ async def test_a_background_cleanup_defect_reaches_the_caller_even_with_a_full_q
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_one_turn_rejects_competing_consumers(protocol: str) -> None:
-    pending = ControlledSSE(reply_events(protocol), gate_after=0)
+    response = reply_events(protocol)
+    if protocol == "anthropic":
+        response[0]["message"]["usage"]["cache_read_input_tokens"] = 6
+    else:
+        response[0]["response"]["usage"] = {"input_tokens_details": {"cached_tokens": 6}}
+    pending = ControlledSSE(response, gate_after=0)
     transport = RecordingTransport(pending)
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         events = agent.stream_reply("hello")
@@ -468,7 +499,10 @@ async def test_one_turn_rejects_competing_consumers(protocol: str) -> None:
             with pytest.raises(RuntimeError, match="one consumer"):
                 await anext(events)
             agent.cancel()
-            ended = await asyncio.wait_for(receiving, timeout=2)
+            assert await asyncio.wait_for(receiving, timeout=2) == StepCacheUsage(
+                6 if protocol == "anthropic" else None, turn_id=1, step=1,
+            )
+            ended = await anext(events)
             assert isinstance(ended, TurnFinished) and ended.reason == "cancelled"
             assert [event async for event in events] == []
         finally:

@@ -17,8 +17,8 @@ from openai.types.responses.response_input_param import ResponseInputItemParam
 from replux.config import ProviderConfig
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished,
-    TurnReason, UserMessageAccepted,
+    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished,
+    ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
@@ -77,7 +77,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._turn is not None:
             self._turn.raise_if_failed()
         self._turn_id += 1
-        self._turn = TurnEvents(self._reply_events(user_input, self._turn_id))
+        final_events: deque[AgentEvent] = deque()
+        self._turn = TurnEvents(self._reply_events(user_input, self._turn_id, final_events), final_events=final_events)
         self._streams.add(self._turn)
         return self._turn
 
@@ -89,9 +90,12 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._turn is not None:
             await self._turn.wait()
 
-    async def _reply_events(self, user_input: str, turn_id: int) -> AsyncGenerator[AgentEvent, None]:
+    async def _reply_events(
+        self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
+    ) -> AsyncGenerator[AgentEvent, None]:
         step = 0
         reason: TurnReason = "step_limit"
+        pending_usage: StepCacheUsage | None = None
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
             uncommitted = [
@@ -103,11 +107,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                 try:
                     payload = assembleAPIPayload(self._mode, self._tools, self._context, uncommitted)
                     request = self._adapter.stream_response(**payload)
+                    pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
                         async for event in events:
                             assert response is None
                             if isinstance(event, ModelResponse):
                                 response = event
+                            elif isinstance(event, StepCacheUsage):
+                                pending_usage = replace(event, turn_id=turn_id, step=step)
                             else:
                                 yield replace(event, turn_id=turn_id, step=step)
                     assert response is not None
@@ -116,7 +123,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                         raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
                 except LLMError as error:
                     reason = "failed"
-                    yield AgentFailed(error, turn_id=turn_id, step=step)
+                    try:
+                        if pending_usage is not None:
+                            yield pending_usage
+                    finally:
+                        pending_usage = None
+                        final_events.append(AgentFailed(error, turn_id=turn_id, step=step))
                     break
                 if not response.tool_calls:
                     # Commit only the complete native response, before publishing it.
@@ -136,6 +148,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if plan.notice is not None:
                         yield AgentNotification(plan.notice, turn_id=turn_id, step=step)
                     break
+                usage, pending_usage = pending_usage, None
+                yield usage
                 uncommitted.extend(response.context_items)
                 results: dict[str, ToolResult] = {}
                 durations: dict[str, float] = {}
@@ -179,6 +193,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
+        finally:
+            if pending_usage is not None:
+                final_events.append(pending_usage)
         yield TurnFinished(reason, turn_id=turn_id, step=step)
 
     async def _run_batch(

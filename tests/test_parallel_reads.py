@@ -8,7 +8,7 @@ import threading
 
 import pytest
 
-from replux.events import AgentEvent, ToolFinished, ToolStarted, TurnFinished
+from replux.events import AgentEvent, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted
 from replux.tools import Tool, ToolRegistry, ToolResult, create_default_registry, run_file_operation
 from replux.tools.commit import CommitHold
 from replux.tools.read_file import ReadFileParams, ReadFileTool
@@ -271,6 +271,7 @@ async def test_full_queue_cancellation_joins_four_reads_and_preserves_each_start
     async with open_client(protocol, transport, registry) as agent:
         events = agent.stream_reply("read then cancel")
         try:
+            assert isinstance(await anext(events), UserMessageAccepted)
             for path in paths[:4]:
                 assert await asyncio.to_thread(reader.entered[path].wait, 2)
             agent.cancel()

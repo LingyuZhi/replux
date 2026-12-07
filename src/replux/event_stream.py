@@ -1,7 +1,8 @@
 """One Turn task, bounded delivery, and a separate cancellation path."""
 
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections import deque
+from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from typing import Protocol
 
@@ -22,13 +23,14 @@ class ReplyStream(Protocol):
 class TurnEvents:
     """Run independently; closing or cancelling a receiver joins actual cleanup.
 
-    Normal events use the bounded queue. After cancellation, the task returns
-    its remaining cleanup records instead of waiting for queue space. The
-    receiver drains those records only after the task has finished. This is
-    bounded delivery, not a bound on the Turn's tool results or native context.
+    Normal events use the bounded queue. The producer can append final records
+    during cleanup without waiting for queue space. The receiver drains them
+    after the task stops, then observes any error raised by the task.
     """
 
-    def __init__(self, source: AsyncGenerator[AgentEvent, None]) -> None:
+    def __init__(
+        self, source: AsyncGenerator[AgentEvent, None], *, final_events: deque[AgentEvent] | None = None,
+    ) -> None:
         self._source = source
         self._queue: asyncio.Queue[AgentEvent] = asyncio.Queue(EVENT_QUEUE_CAPACITY)
         self._ready = asyncio.Event()
@@ -38,7 +40,7 @@ class TurnEvents:
         self._cancel_requested = False
         self._signalled = False
         self._error_reported = False
-        self._final: Iterator[AgentEvent] | None = None
+        self._final: deque[AgentEvent] = deque() if final_events is None else final_events
         self._task = asyncio.create_task(self._run(), name="agent-turn")
         self._task.add_done_callback(lambda _: self._ready.set())
 
@@ -55,19 +57,18 @@ class TurnEvents:
             self._signalled = True
             self._task.cancel()
 
-    async def _run(self) -> list[AgentEvent]:
+    async def _run(self) -> None:
         self._started = True
-        final: list[AgentEvent] = []
         stop_paused = False
         async with aclosing(self._source) as source:
             while True:
                 try:
                     event = await source.athrow(asyncio.CancelledError()) if stop_paused else await anext(source)
                 except StopAsyncIteration:
-                    return final
+                    return
                 stop_paused = False
                 if self._cancel_requested or isinstance(event, TurnFinished):
-                    final.append(event)
+                    self._final.append(event)
                     # A task cancelled before its first entry still needs to
                     # enter the producer before asking it to clean up.
                     if self._cancel_requested and not self._signalled:
@@ -80,7 +81,7 @@ class TurnEvents:
                 except asyncio.CancelledError:
                     # The yielded event was not queued. Preserve it and resume
                     # the producer's own cancellation and result-commit path.
-                    final.append(event)
+                    self._final.append(event)
                     stop_paused = True
 
     def __aiter__(self) -> "TurnEvents":
@@ -96,11 +97,9 @@ class TurnEvents:
                 if not self._queue.empty():
                     return self._queue.get_nowait()
                 if self.done:
-                    if self._final is None:
-                        self._final = iter(self._result())
-                    event = next(self._final, None)
-                    if event is not None:
-                        return event
+                    if self._final:
+                        return self._final.popleft()
+                    self._result()
                     self._closed = True
                     break
                 await self._ready.wait()
@@ -112,9 +111,9 @@ class TurnEvents:
         finally:
             self._reading = False
 
-    def _result(self) -> list[AgentEvent]:
+    def _result(self) -> None:
         try:
-            return self._task.result()
+            self._task.result()
         except BaseException:
             self._error_reported = True
             raise
@@ -148,5 +147,6 @@ class TurnEvents:
         try:
             await self.wait()
         finally:
+            self._final.clear()
             while not self._queue.empty():
                 self._queue.get_nowait()

@@ -20,7 +20,7 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, TextDelta, ThinkingDelta,
+    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta,
     ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
@@ -496,7 +496,7 @@ class RepluxApp(App[None]):
             displayed_text = display_text
 
         async def show(event: AgentEvent) -> None:
-            if not self.is_running:
+            if not self.is_running or isinstance(event, StepCacheUsage):
                 return
             if isinstance(event, (TextDelta, ReplyCompleted, PlanCompleted)):
                 # Finish displaying the returned text before forwarding cancellation.

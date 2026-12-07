@@ -11,7 +11,7 @@ from typing import Any
 import httpx2 as httpx
 
 from replux.config import ProviderConfig
-from replux.events import AgentEvent, AgentFailed, ReplyCompleted, TurnFinished, UserMessageAccepted
+from replux.events import AgentEvent, AgentFailed, ReplyCompleted, StepCacheUsage, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
 from replux.prompt import mode_reminder
 
@@ -28,7 +28,7 @@ async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[Ag
                 event = await anext(events)
             except StopAsyncIteration:
                 return
-            if isinstance(event, UserMessageAccepted):
+            if isinstance(event, (UserMessageAccepted, StepCacheUsage)):
                 continue
             if isinstance(event, AgentFailed):
                 raise event.error
