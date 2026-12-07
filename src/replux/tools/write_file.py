@@ -22,7 +22,8 @@ class WriteFileTool(Tool[WriteFileParams]):
     name = "write_file"
     description = (
         "Create a file or replace its entire contents with the given text. "
-        "Before replacing an existing file, read the relevant text with read_file. Use edit_file for local replacements. "
+        "Before replacing an existing file, read the relevant text, normally with read_file. "
+        "Use edit_file for local replacements. "
         "Missing parent directories are created. The text is written as UTF-8 exactly as given, "
         "and is not truncated to the read output limit. Relative paths start at the Replux startup directory."
     )

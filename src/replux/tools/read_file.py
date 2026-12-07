@@ -28,10 +28,11 @@ class ReadFileParams(ToolParams):
 class ReadFileTool(Tool[ReadFileParams]):
     name = "read_file"
     description = (
-        "Read a UTF-8 text file. Before changing an existing file, read the relevant lines with this tool. "
+        "Read a UTF-8 text file. Start here to inspect the relevant lines before changing an existing file. "
         "Each output line is '<line number>\\t<content>', numbered from 1. "
-        "Use offset and limit to read part of a long file. Output stops at 2000 lines or 50 KiB, "
-        "whichever comes first, and then gives the offset to continue from. "
+        "Use offset and limit to read part of a long file. Output stops at 2000 lines or 50 KiB. "
+        "Continue at the returned offset. If a single line is too large to return, inspect the relevant part "
+        "with a read-only command permitted in the current mode. "
         "Binary files and other encodings are not supported."
     )
     params_model = ReadFileParams

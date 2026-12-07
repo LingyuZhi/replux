@@ -69,6 +69,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
     assert "glob" in descriptions["find_files"] and "search_content" in descriptions["find_files"]
     assert "matching lines" in descriptions["search_content"] and "run_command" in descriptions["search_content"]
     assert "before changing" in descriptions["read_file"]
+    assert "read-only command" in descriptions["read_file"]
     assert "read_file" in descriptions["edit_file"] and "local replacements" in descriptions["edit_file"]
     assert "read_file" in descriptions["write_file"] and "entire contents" in descriptions["write_file"]
     command = descriptions["run_command"]
