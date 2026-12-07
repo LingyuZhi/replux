@@ -27,7 +27,7 @@ SYSTEM_PROMPT = assemble_sections([
         "Behavior", 20,
         "Use the application context that Replux supplies to address the user's goal directly. "
         "Use each tool result to decide the next step. Ask for clarification when a missing detail "
-        "would change how you approach the task.",
+        "would change how you approach the task. Report the outcome to the user.",
     ),
     Section(
         "ToolUsage", 30,
@@ -64,8 +64,7 @@ SYSTEM_PROMPT = assemble_sections([
 _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
     "work": (
         "Work Mode is active. Use the available tools to complete the user's task, including requested changes. "
-        "When asked to implement a reviewed plan, follow the plan in the conversation. "
-        "Use tool results to decide the next step. Ask for clarification when needed and report the outcome."
+        "When asked to implement a reviewed plan, follow the plan in the conversation."
     ),
     "plan": (
         "Plan Mode is active. Explore read-only and do not implement changes. Use read tools and checked run_command "
