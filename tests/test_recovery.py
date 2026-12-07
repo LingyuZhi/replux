@@ -11,7 +11,7 @@ from textual.widgets import Static, TextArea
 from replux.agent import create_agent
 from replux.llm import AuthenticationError, LLMError, NetworkError, RateLimitError, StreamEvent, TextDelta
 from replux.tui import RepluxApp
-from tests.support import reply_content, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, turn_input
 from tests.tui_support import screen_lines, screen_text
 
 
@@ -61,7 +61,7 @@ async def test_stream_error_codes_keep_their_category_and_actual_http_status(
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 2
-    assert json.loads(transport.requests[-1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[-1].content)[field] == turn_input("follow-up")
     assert transport.closed
 
 
@@ -119,8 +119,8 @@ async def test_request_errors_keep_cause_and_status_without_retry_or_history_cha
     field = "messages" if protocol == "anthropic" else "input"
     assert len(requests) == 3
     assert json.loads(requests[-1].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert all(json.loads(request.content)["model"] == config.model for request in requests)
     assert all(request.headers["x-stainless-retry-count"] == "0" for request in requests)
@@ -174,8 +174,8 @@ async def test_cancel_closes_stream_and_discards_late_events_and_unfinished_turn
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[-1].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
     assert transport.closed
@@ -239,8 +239,8 @@ async def test_partial_failure_keeps_visible_text_and_draft_then_uses_only_compl
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[-1].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     if protocol == "anthropic":
         assert all(json.loads(request.content)["max_tokens"] == 128000 for request in transport.requests)
@@ -297,5 +297,5 @@ async def test_cancel_during_stream_cleanup_waits_before_releasing_client(protoc
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 2
-    assert json.loads(transport.requests[-1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[-1].content)[field] == turn_input("follow-up")
     assert transport.closed

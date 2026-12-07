@@ -16,7 +16,7 @@ from replux.tui import RepluxApp, ToolCallView
 from tests.support import (
     ScriptedAgent,
     ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
-    provider_config, reply_events, tool_use_events,
+    provider_config, reply_events, tool_use_events, turn_input,
 )
 from tests.test_config import VALID_YAML
 from tests.test_tool_batch import (
@@ -240,9 +240,9 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
         assert first["tools"][0]["input_schema"]["properties"]["path"]["minLength"] == 1
         assert "tool_choice" not in first
         assert "tool_choice" not in summary_request
-        assert messages(transport.requests[1])[1] == native_tool_use({"path": "notes.txt"})
+        assert messages(transport.requests[1])[-2] == native_tool_use({"path": "notes.txt"})
         assert messages(transport.requests[2]) == [
-            *messages(transport.requests[1]), *native_reply(protocol), {"role": "user", "content": "follow-up"},
+            *messages(transport.requests[1]), *native_reply(protocol), *turn_input("follow-up"),
         ]
         call_id = "toolu_read"
     else:
@@ -252,9 +252,9 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
         assert "tool_choice" not in first
         assert "tool_choice" not in summary_request
         assert summary_request["store"] is False
-        assert summary_request["input"][1:-1] == tool_events[-1]["response"]["output"]
+        assert summary_request["input"][:-1] == [*first["input"], *tool_events[-1]["response"]["output"]]
         assert responses_input(transport.requests[2]) == [
-            *responses_input(transport.requests[1]), *native_reply(protocol), {"role": "user", "content": "follow-up"},
+            *responses_input(transport.requests[1]), *native_reply(protocol), *turn_input("follow-up"),
         ]
         call_id = "call_notes"
     assert result_pairs(protocol, transport.requests[2]) == [(call_id, json.loads(ToolResult(
@@ -338,7 +338,7 @@ async def test_unpairable_tool_calls_report_an_error_and_accept_another_turn(
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -367,7 +367,7 @@ async def test_cleanup_failure_shows_an_error_and_accepts_another_turn(
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     assert broken.closed
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

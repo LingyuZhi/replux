@@ -28,6 +28,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("scope\n", encoding="utf-8")
+    plan_input = "<system-reminder>Work Mode</system-reminder>\nExplore and ask me a question."
     write = ("write", "write_file", ('{"path":"saved.txt","content":"implemented"}',))
     transport = RecordingTransport([
         ControlledSSE(reply_events(protocol)),
@@ -43,7 +44,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
         _ = [event async for event in agent.stream_reply("remember the scope")]
         agent.switch_mode("plan")
         assert agent.mode == "plan" and len(transport.requests) == 1
-        events = [event async for event in agent.stream_reply("explore and ask me a question")]
+        events = [event async for event in agent.stream_reply(plan_input)]
         assert agent.mode == "plan"
         results = [event for event in events if isinstance(event, ToolFinished)]
         assert results[0].result.output == "1\tscope"
@@ -61,16 +62,39 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
         _ = [event async for event in agent.stream_reply("implement the plan")]
         assert (tmp_path / "saved.txt").read_text(encoding="utf-8") == "implemented"
 
-    for index, request in enumerate(transport.requests):
-        body = json.loads(request.content)
-        prompt = body["system" if protocol == "anthropic" else "instructions"]
+    bodies = [json.loads(request.content) for request in transport.requests]
+    contexts = [body["messages" if protocol == "anthropic" else "input"] for body in bodies]
+    work_reminder, first_input = contexts[0]
+    plan_reminder, tagged_input = contexts[1][-2:]
+    assert first_input == {"role": "user", "content": "remember the scope"}
+    assert tagged_input == {"role": "user", "content": plan_input}
+    for reminder, mode in ((work_reminder, "Work Mode"), (plan_reminder, "Plan Mode")):
+        assert reminder["role"] == "user"
+        assert reminder["content"].startswith("<system-reminder>") and reminder["content"].endswith("</system-reminder>")
+        assert mode in reminder["content"]
+    assert "read-only" in plan_reminder["content"] and "reviewed plan" in work_reminder["content"]
+    for index, call_id in ((2, "read"), (3, "write")):
+        before, after = contexts[index - 1], contexts[index]
+        assert after[:len(before)] == before
+        assert after.count(plan_reminder) == after.count(tagged_input) == 1
+        call, result = after[-2:]
+        if protocol == "anthropic":
+            assert call["content"][-1]["id"] == result["content"][0]["tool_use_id"] == call_id
+        else:
+            assert (call["type"], result["type"]) == ("function_call", "function_call_output")
+            assert call["call_id"] == result["call_id"] == call_id
+    assert contexts[4][-2:] == [plan_reminder, {"role": "user", "content": "keep the existing behavior"}]
+    assert contexts[5][-2:] == [work_reminder, {"role": "user", "content": "implement the plan"}]
+    prompts = {body["system" if protocol == "anthropic" else "instructions"] for body in bodies}
+    [prompt] = prompts
+    assert "<system-reminder>" in prompt and "Work Mode" not in prompt and "Plan Mode" not in prompt
+    for index, body in enumerate(bodies):
         names = {tool["name"] for tool in body["tools"]}
         if 1 <= index <= 4:
-            assert "Plan Mode" in prompt and "read-only" in prompt
             assert names == {"read_file", "find_files", "search_content", "run_command"}
         else:
-            assert "Work Mode" in prompt and {"write_file", "edit_file"} <= names
-        assert "remember the scope" in request.content.decode()
+            assert {"write_file", "edit_file"} <= names
+        assert contexts[index].count(first_input) == 1
     assert result_pairs(protocol, transport.requests[3])[-1][1]["error_code"] == "plan_mode_denied"
     assert result_pairs(protocol, transport.requests[5])[-1][1]["error_code"] == "plan_mode_denied"
 

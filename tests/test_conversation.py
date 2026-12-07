@@ -7,7 +7,10 @@ import httpx2 as httpx
 
 from replux.agent import create_agent
 from replux.llm import IncompleteReplyError, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta
-from tests.support import reply_content, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
+from tests.support import (
+    ControlledSSE, RecordingTransport, native_reply, provider_config, reply_content, reply_events, thinking_events,
+    turn_input, unfinished_events,
+)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -20,7 +23,7 @@ async def test_next_request_replays_each_completed_turn(protocol: str, refusal: 
         assert client.mode == "work"
         for user_input in ["  第一问  ", "为什么？", "再说明一次"]:
             received = [event async for event in reply_content(client, user_input)]
-            expected.append({"role": "user", "content": user_input})
+            expected.extend(turn_input(user_input))
             field = "messages" if protocol == "anthropic" else "input"
             request = json.loads(transport.requests[-1].content)
             assert request[field] == expected
@@ -28,7 +31,7 @@ async def test_next_request_replays_each_completed_turn(protocol: str, refusal: 
                 {"model", "messages", "max_tokens", "tools", "stream", "system"} if protocol == "anthropic"
                 else {"model", "input", "tools", "stream", "store", "instructions"}
             )
-            assert "Work Mode" in request["system" if protocol == "anthropic" else "instructions"]
+            assert "<system-reminder>" in request["system" if protocol == "anthropic" else "instructions"]
             stop_reason = ("refusal" if refusal else "end_turn") if protocol == "anthropic" else "completed"
             chunks = ["抱歉，", "无法回答。\n"] if refusal else ["你好", "，世界\n"]
             assert received == [TextDelta(chunks[0]), TextDelta(chunks[1]), ReplyCompleted(stop_reason, 11, 5)]
@@ -84,10 +87,10 @@ async def test_turn_commit_requires_final_success_and_finished_cleanup(
         completions = [event for event in received if isinstance(event, ReplyCompleted)]
         assert len(completions) == (0 if cleanup_failure else 1)
         _ = [event async for event in reply_content(client, "after cleanup")]
-    expected = [{"role": "user", "content": "first"}, *native_reply(protocol)]
+    expected = [*turn_input("first"), *native_reply(protocol)]
     if not cleanup_failure:
-        expected.extend([{"role": "user", "content": "pending"}, *native_reply(protocol)])
-    expected.append({"role": "user", "content": "after cleanup"})
+        expected.extend([*turn_input("pending"), *native_reply(protocol)])
+    expected.extend(turn_input("after cleanup"))
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[2].content)[field] == expected
     assert transport.closed
@@ -100,17 +103,19 @@ async def test_abandoned_reply_closes_stream_and_stays_out_of_next_request(proto
     transport = RecordingTransport([ControlledSSE(reply_events(protocol)), abandoned, ControlledSSE(reply_events(protocol))])
     async with create_agent(provider_config(protocol), transport=transport) as client:
         _ = [event async for event in reply_content(client, "first")]
+        client.switch_mode("plan")
         reply = reply_content(client, "abandoned")
         assert await anext(reply) == TextDelta("你好")
         assert await anext(reply) == TextDelta("，世界\n")
         await asyncio.wait_for(reply.aclose(), timeout=2)
         assert abandoned.closed
         assert [event async for event in reply] == []
+        client.switch_mode("work")
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[2].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert transport.closed
 
@@ -128,6 +133,7 @@ async def test_unfinished_turn_preserves_previously_completed_history(protocol: 
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(protocol), transport=transport) as client:
         _ = [event async for event in reply_content(client, "first")]
+        client.switch_mode("plan")
         received: list[StreamEvent] = []
         with pytest.raises(IncompleteReplyError) as caught:
             async for event in reply_content(client, "unfinished"):
@@ -139,12 +145,13 @@ async def test_unfinished_turn_preserves_previously_completed_history(protocol: 
         elif ending == "tool_terminal":
             assert "tool request is unfinished" in str(caught.value)
         assert received == [TextDelta("你好"), TextDelta("，世界\n")]
+        client.switch_mode("work")
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[2].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
     assert transport.closed
@@ -167,13 +174,13 @@ async def test_anthropic_replays_native_thinking_signature_redacted_and_citation
         ]
         _ = [event async for event in reply_content(client, "follow-up")]
     assert json.loads(transport.requests[1].content)["messages"] == [
-        {"role": "user", "content": "first"},
+        *turn_input("first"),
         {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "先分析\n再回答", "signature": "opaque-signature+/="},
             {"type": "redacted_thinking", "data": "opaque-redacted+/="},
             {"type": "text", "text": "你好，世界\n", "citations": [citation]},
         ]},
-        {"role": "user", "content": "follow-up"},
+        *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
     assert transport.closed

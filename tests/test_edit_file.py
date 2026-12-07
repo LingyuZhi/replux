@@ -18,7 +18,7 @@ from replux.tools import FILE_OPERATION_TIMEOUT_SECONDS, ToolRegistry, ToolResul
 from replux.tools.commit import CommitHold
 from replux.tools.edit_file import EditFileTool
 from replux.tui import RepluxApp
-from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input
 from tests.test_tool_batch import batch_events, open_client, result_pairs, text_gate
 from tests.test_tool_ui import provider_file, statuses
 from tests.test_write_file import write_call
@@ -582,7 +582,7 @@ async def test_an_unfinished_edit_response_leaves_the_file_unchanged(
     assert (tmp_path / "a.txt").read_bytes() == b"old"
     assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

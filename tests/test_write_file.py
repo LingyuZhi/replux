@@ -20,7 +20,7 @@ from replux.tools import (
 from replux.tools.commit import CommitHold
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
-from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input
 from tests.test_config import VALID_YAML
 from tests.test_tool_batch import batch_events, open_client, result_pairs, text_gate
 from tests.test_tool_ui import statuses
@@ -471,7 +471,7 @@ async def test_an_unfinished_write_response_leaves_every_target_unchanged(
     assert not (tmp_path / "pkg").exists()
     assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -531,9 +531,13 @@ async def test_a_failed_summary_keeps_the_written_file_and_its_result(
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(consuming, timeout=2)
         assert not any(isinstance(event, ReplyCompleted) for event in received)
+        client.switch_mode("plan")
         _ = [event async for event in reply_content(client, "follow-up")]
 
     assert (tmp_path / "a.txt").read_bytes() == b"kept"
+    history = json.loads(requests[-1].content)["messages" if protocol == "anthropic" else "input"]
+    assert history[:2] == turn_input("write it")
+    assert history[-2:] == turn_input("follow-up", "plan")
     pairs = result_pairs(protocol, requests[-1])
     assert [(call_id, payload["status"], payload["details"]["bytes"]) for call_id, payload in pairs] == [
         ("call_ok", "success", 4),

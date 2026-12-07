@@ -17,7 +17,10 @@ from replux.cli import create_app
 from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta, create_client
 from replux.events import AgentFailed, TurnFinished
 from replux.tui import RepluxApp
-from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events, unfinished_events
+from tests.support import (
+    ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events,
+    turn_input, unfinished_events,
+)
 from tests.test_config import VALID_YAML
 from tests.tui_support import screen_text
 
@@ -288,13 +291,13 @@ async def test_yaml_to_streaming_thinking_keeps_toggles_local_and_native_blocks_
         key: value for key, value in first_request.items() if key != "messages"
     }
     assert second_request["messages"] == [
-        {"role": "user", "content": "first"},
+        *turn_input("first"),
         {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "先分析\n再回答", "signature": "opaque-signature+/="},
             {"type": "redacted_thinking", "data": "opaque-redacted+/="},
             {"type": "text", "text": "你好，世界\n"},
         ]},
-        {"role": "user", "content": "follow-up"},
+        *turn_input("follow-up"),
     ]
     assert stream.closed
     assert transport.closed
@@ -544,8 +547,8 @@ async def test_request_error_preserves_transcript_and_draft_without_rendering_cr
     field = "messages" if protocol == "anthropic" else "input"
     assert len(requests) == 3
     assert json.loads(requests[-1].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
     assert app.return_code == 0
@@ -610,8 +613,8 @@ async def test_ctrl_c_waits_for_stream_cleanup_then_allows_follow_up(protocol: s
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[-1].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
     assert transport.closed
@@ -744,8 +747,8 @@ async def test_incomplete_turn_stays_visible_and_out_of_next_request(
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[2].content)[field] == [
-        {"role": "user", "content": "first"}, *native_reply(protocol),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("first"), *native_reply(protocol),
+        *turn_input("follow-up"),
     ]
     assert transport.closed
 
@@ -766,7 +769,7 @@ async def test_recreated_app_starts_with_empty_conversation(tmp_path: Path, prot
                 app.query_one("#prompt", TextArea).text = question
                 await pilot.press("enter")
                 await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
-                expected.append({"role": "user", "content": question})
+                expected.extend(turn_input(question))
                 assert json.loads(transport.requests[-1].content)[field] == expected
                 expected.extend(native_reply(protocol))
             assert len(app.query(".reply")) == len(questions)

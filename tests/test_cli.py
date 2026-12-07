@@ -33,7 +33,7 @@ import json
 import os
 import replux.cli as cli
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import ControlledSSE, RecordingTransport, reply_events, turn_input
 
 protocol = os.environ["REPLUX_TEST_PROTOCOL"]
 scenario = os.environ["REPLUX_TEST_SCENARIO"]
@@ -55,9 +55,7 @@ app = cli.create_app(transport=transport)
 app.run()
 if transport.requests:
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[0].content)[field] == [
-        {"role": "user", "content": "中文问题\n  code()\n\tlast\n\n  "},
-    ]
+    assert json.loads(transport.requests[0].content)[field] == turn_input("中文问题\n  code()\n\tlast\n\n  ")
 print(f"REPLUX_RESOURCES:{stream.closed}:{transport.closed}:{len(transport.requests)}", flush=True)
 raise SystemExit(app.return_code)
 """]

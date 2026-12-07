@@ -13,6 +13,7 @@ import httpx2 as httpx
 from replux.config import ProviderConfig
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
+from replux.prompt import mode_reminder
 
 
 async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[AgentEvent, None]:
@@ -117,6 +118,14 @@ def provider_config(protocol: str = "anthropic") -> ProviderConfig:
         base_url="https://gateway.example/anthropic/v2",
         api_key="${LITERAL_KEY}",
     )
+
+
+def turn_input(user_input: str, mode: AgentMode = "work") -> list[dict[str, str]]:
+    """Expected native user-role messages for one Turn."""
+    return [
+        {"role": "user", "content": mode_reminder(mode)},
+        {"role": "user", "content": user_input},
+    ]
 
 
 def native_reply(protocol: str, *, refusal: bool = False) -> list[dict[str, Any]]:

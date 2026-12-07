@@ -13,7 +13,7 @@ from replux.llm import (
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry
 from tests.support import (
     ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use, provider_config, reply_content,
-    reply_events, tool_use_events,
+    reply_events, tool_use_events, turn_input,
 )
 
 
@@ -86,16 +86,16 @@ async def test_anthropic_reads_a_real_file_and_keeps_tools_available(
     first, summary, follow_up = (json.loads(request.content) for request in transport.requests)
     assert first["tools"] == anthropic_tools(tmp_path)
     assert "tool_choice" not in first
-    assert first["messages"] == [{"role": "user", "content": "读一下 notes.txt"}]
+    assert first["messages"] == turn_input("读一下 notes.txt")
     assert summary["tools"] == first["tools"]
     assert "tool_choice" not in summary
     committed = [
-        {"role": "user", "content": "读一下 notes.txt"},
+        *turn_input("读一下 notes.txt"),
         native_tool_use({"path": "notes.txt"}),
         tool_result_message("toolu_read", json.loads(result.to_json())),
     ]
     assert messages(transport.requests[1]) == committed
-    assert messages(transport.requests[2]) == [*committed, *native_reply("anthropic"), {"role": "user", "content": "follow-up"}]
+    assert messages(transport.requests[2]) == [*committed, *native_reply("anthropic"), *turn_input("follow-up")]
     assert "tool_choice" not in follow_up
     assert all(stream.closed for stream in streams)
 
@@ -151,7 +151,7 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
     assert str(transport.requests[0].url).endswith("/responses")
     assert first["tools"] == responses_tools(tmp_path)
     assert "tool_choice" not in first
-    assert first["input"] == [{"role": "user", "content": "读一下 notes.txt"}]
+    assert first["input"] == turn_input("读一下 notes.txt")
     assert first["store"] is False
     assert summary["tools"] == first["tools"]
     assert "tool_choice" not in summary
@@ -168,7 +168,7 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
         "content": [{"type": "output_text", "text": "我先读文件。", "annotations": [], "logprobs": []}],
     }
     committed = [
-        {"role": "user", "content": "读一下 notes.txt"},
+        *turn_input("读一下 notes.txt"),
         reasoning,
         message,
         {
@@ -183,7 +183,7 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
         {"type": "function_call_output", "call_id": "call_other", "output": json.loads(other.to_json())},
     ]
     assert responses_input(transport.requests[1]) == committed
-    assert responses_input(transport.requests[2]) == [*committed, *native_reply("openai"), {"role": "user", "content": "follow-up"}]
+    assert responses_input(transport.requests[2]) == [*committed, *native_reply("openai"), *turn_input("follow-up")]
     assert all(stream.closed for stream in streams)
 
 
@@ -249,7 +249,7 @@ async def test_unfinished_responses_tool_call_executes_nothing_and_stays_out_of_
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     assert unfinished.closed
-    assert responses_input(transport.requests[1]) == [{"role": "user", "content": "follow-up"}]
+    assert responses_input(transport.requests[1]) == turn_input("follow-up")
 
 
 async def test_incomplete_responses_summary_is_not_committed_but_tool_results_are(
@@ -271,16 +271,17 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
         assert not any(isinstance(event, ReplyCompleted) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = responses_input(transport.requests[2])
-    assert history[0] == {"role": "user", "content": "read it"}
-    assert history[3]["type"] == "function_call" and history[3]["call_id"] == "call_notes"
-    assert history[3]["id"] == "fc_notes"
-    assert history[4] == {
+    assert history[:2] == turn_input("read it")
+    call, result = history[4:-2]
+    assert call["type"] == "function_call" and call["call_id"] == "call_notes"
+    assert call["id"] == "fc_notes"
+    assert result == {
         "type": "function_call_output", "call_id": "call_notes",
         "output": json.loads(ToolResult("success", "1\tcontent", details={
             "path": str(tmp_path / "notes.txt"), "start_line": 1, "end_line": 1,
         }).to_json()),
     }
-    assert history[5:] == [{"role": "user", "content": "follow-up"}]
+    assert history[-2:] == turn_input("follow-up")
     assert "你好" not in json.dumps(history, ensure_ascii=False)
 
 
@@ -383,7 +384,7 @@ async def test_unfinished_tool_response_executes_nothing_and_stays_out_of_contex
         assert len(transport.requests) == 1
         _ = [event async for event in reply_content(client, "follow-up")]
     assert unfinished.closed
-    assert messages(transport.requests[1]) == [{"role": "user", "content": "follow-up"}]
+    assert messages(transport.requests[1]) == turn_input("follow-up")
 
 
 @pytest.mark.parametrize("call_id", ["", "duplicate"])
@@ -455,10 +456,10 @@ async def test_ended_tool_batch_commits_its_real_results_without_a_summary(endin
         "close_after_start": ("cancelled", "Cancelled by the user before the tool call finished."),
     }[ending]
     assert messages(transport.requests[1]) == [
-        {"role": "user", "content": "read it"},
+        *turn_input("read it"),
         native_tool_use({"path": "notes.txt"}),
         tool_result_message("toolu_read", {"status": status, "output": output}, is_error=True),
-        {"role": "user", "content": "follow-up"},
+        *turn_input("follow-up"),
     ]
 
 
@@ -479,7 +480,9 @@ async def test_another_tool_step_continues_and_keeps_earlier_results(
         assert isinstance(received[-1], ReplyCompleted)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = messages(transport.requests[3])
-    assert history[:2] == [{"role": "user", "content": "read it"}, native_tool_use({"path": "notes.txt"})]
-    assert history[2]["content"][0]["tool_use_id"] == "toolu_read"
-    assert history[4]["content"][0]["tool_use_id"] == "toolu_again"
-    assert history[5:] == [*native_reply("anthropic"), {"role": "user", "content": "follow-up"}]
+    assert history[:2] == turn_input("read it")
+    for offset, call_id in ((2, "toolu_read"), (4, "toolu_again")):
+        call, result = history[offset:offset + 2]
+        assert call == native_tool_use({"path": "notes.txt"}, call_id=call_id)
+        assert result["content"][0]["tool_use_id"] == call_id
+    assert history[6:] == [*native_reply("anthropic"), *turn_input("follow-up")]

@@ -101,8 +101,8 @@ async def test_clarification_then_one_formal_plan_preserves_native_context(proto
     assert context.count({"role": "user", "content": "only notes.txt"}) == 1
     assert json.dumps(context, ensure_ascii=False).count(PLAN_RESPONSE.replace("\n", "\\n")) == 1
     assert question in transport.requests[2].content.decode()
-    prompt = body["system" if protocol == "anthropic" else "instructions"]
-    assert "<plan>" in prompt and "</plan>" in prompt and "Markdown" in prompt
+    reminder = context[-2]["content"]
+    assert "<plan>" in reminder and "</plan>" in reminder and "Markdown" in reminder
     assert {tool["name"] for tool in body["tools"]} == {"read_file", "find_files", "search_content", "run_command"}
 
 

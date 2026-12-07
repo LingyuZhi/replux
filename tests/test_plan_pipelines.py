@@ -56,8 +56,8 @@ async def test_plan_runs_every_stage_of_a_literal_read_pipeline(
     assert isinstance(events[-1], TurnFinished) and events[-1].reason == "completed"
     assert result_pairs(protocol, transport.requests[1])[-1][1]["output"] == result.output
     body = json.loads(transport.requests[0].content)
-    prompt = body["system" if protocol == "anthropic" else "instructions"]
-    assert "pipelines" in prompt and "read-only redirections" in prompt
+    reminder = body["messages" if protocol == "anthropic" else "input"][-2]["content"]
+    assert "pipelines" in reminder and "read-only redirections" in reminder
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

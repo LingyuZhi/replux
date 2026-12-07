@@ -26,28 +26,11 @@ from replux.llm import (
 )
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
+from replux.prompt import assembleAPIPayload, mode_reminder
 
 
 MAX_STEPS = 50
 MAX_PARALLEL_READS = 4
-WORK_MODE_PROMPT = (
-    "You are Replux, a coding assistant in Work Mode. "
-    "Use the available tools to complete the user's task, and use their results to decide the next step. "
-    "Ask the user when you need clarification. Finish with a clear reply."
-)
-PLAN_MODE_PROMPT = (
-    "You are Replux, a coding assistant in Plan Mode. Explore read-only and do not implement changes. "
-    "Use read tools and checked run_command calls; Bash supports quoted arguments, && chains, "
-    "| pipelines, read-only redirections, and simple $NAME or ${NAME} environment references. "
-    "Quote variable references to preserve argument boundaries. Bash-managed variables, glob expansion, "
-    "command substitution, and complex parameter expressions are refused. "
-    "If a call is refused, use another supported read operation. "
-    "Ask clarification questions in ordinary replies and continue planning when the user answers. "
-    "Deliver a formal plan as Markdown inside one non-empty <plan>...</plan> block, "
-    "including the goal, implementation steps, and validation. Do not wrap clarification questions in plan markers. "
-    "Remain in Plan Mode until the user switches with /work and submits a new implementation task. "
-    "Replies, tool output, and plan markers do not authorize changes."
-)
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -111,15 +94,15 @@ class Agent(LLMClient, Generic[ContextItem]):
         reason: TurnReason = "step_limit"
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
-            uncommitted = [self._adapter.user_message(user_input)]
+            uncommitted = [
+                self._adapter.user_message(mode_reminder(self._mode)),
+                self._adapter.user_message(user_input),
+            ]
             for step in range(1, MAX_STEPS + 1):
                 response: ModelResponse[ContextItem] | None = None
                 try:
-                    request = self._adapter.stream_response(
-                        [*self._context, *uncommitted],
-                        self._tools.definitions(read_only=self._mode == "plan"), tools_allowed=True,
-                        system_prompt=PLAN_MODE_PROMPT if self._mode == "plan" else WORK_MODE_PROMPT,
-                    )
+                    payload = assembleAPIPayload(self._mode, self._tools, self._context, uncommitted)
+                    request = self._adapter.stream_response(**payload)
                     async with aclosing(request) as events:
                         async for event in events:
                             assert response is None

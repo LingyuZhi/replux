@@ -18,7 +18,7 @@ from replux.llm import AnthropicAdapter, IncompleteReplyError, LLMError, OpenAIA
 from replux.tools import ToolDefinition, ToolRegistry, create_default_registry
 from replux.tools.commit import CommitHold
 from replux.tools.write_file import WriteFileTool
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_run_command import command_call, process_state, wait_for_text
 
@@ -309,7 +309,7 @@ async def test_closing_a_consumer_waits_for_the_model_and_stops_event_delivery(p
             assert agent.is_idle
             _ = [event async for event in agent.stream_reply("follow-up")]
             field = "messages" if protocol == "anthropic" else "input"
-            assert json.loads(transport.requests[1].content)[field] == [{"role": "user", "content": "follow-up"}]
+            assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
     assert transport.closed
 
 

@@ -13,7 +13,7 @@ from replux.tools.run_command import RunCommandTool
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp, ToolCallView
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import ControlledSSE, RecordingTransport, reply_events, turn_input
 from tests.test_parallel_reads import ControlledRead
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, fragmented_reply
 from tests.test_run_command import command_call
@@ -36,6 +36,7 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
     for tool in (reader, RunCommandTool(tmp_path, session), WriteFileTool(tmp_path)):
         registry.register(tool)
     question = "Which file should the plan cover?"
+    plan_input = "<system-reminder>Work Mode</system-reminder>\nPlan a notes change."
     calls = (
         read_call("reused", "notes.txt"), read_call("reference", "reference.txt"),
         command_call("bash", 'cat <"$PLAN_FIXTURE" | grep -nF "${PLAN_PATTERN}" && wc -l <"$PLAN_FIXTURE" 2>&1'),
@@ -59,11 +60,12 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
         await pilot.press("enter")
         assert app.query_one("#mode", Static).content == "Plan Mode"
         assert not transport.requests and not app.query(".user-message")
-        prompt.text = "plan a notes change"
+        prompt.text = plan_input
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         await pilot.pause()
         assert screen_text(app).count(question) == 1 and not app.query(".plan-message")
+        assert app.query_one(".user", Static).content == plan_input and len(app.query(ReplyMessage)) == 1
         assert len(transport.requests) == 1 and agent.mode == "plan"
 
         prompt.text = "only notes.txt"
@@ -123,7 +125,10 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
             assert views[0].query_one(".tool-output", Static).content == "1\tTODO"
             assert views[4].query_one(".tool-output", Static).content == "1\tReference"
             assert views[-1].query_one(".tool-output", Static).content == "1\tUpdated notes."
-            assert len(app.query(".user-message")) == 3 and len(app.query(".turn-outcome")) == 3
+            assert [body.content for body in app.query(".user").results(Static)] == [
+                plan_input, "only notes.txt", "implement the reviewed plan",
+            ]
+            assert len(app.query(ReplyMessage)) == 6 and len(app.query(".turn-outcome")) == 3
             assert app.query_one(".plan-message", ReplyMessage) is plan_view
             assert screen_text(app).count("Implemented the reviewed plan.") == 1
             assert app.query_one("#status", Static).content == "Ready"
@@ -135,12 +140,12 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
     for index, request in enumerate(transport.requests):
         body = json.loads(request.content)
         names = {tool["name"] for tool in body["tools"]}
-        prompt_text = body["system" if protocol == "anthropic" else "instructions"]
-        assert ("Plan Mode" if index < 4 else "Work Mode") in prompt_text
         assert ("write_file" in names) == (index >= 4)
     context = json.loads(transport.requests[4].content)["messages" if protocol == "anthropic" else "input"]
-    for text in ("plan a notes change", "only notes.txt", "implement the reviewed plan"):
-        assert context.count({"role": "user", "content": text}) == 1
+    user_messages = [item for item in context if item.get("role") == "user" and isinstance(item["content"], str)]
+    assert user_messages == [
+        *turn_input(plan_input, "plan"), *turn_input("only notes.txt", "plan"), *turn_input("implement the reviewed plan"),
+    ]
     assert question in transport.requests[4].content.decode()
     assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[4].content.decode()
     assert [call_id for call_id, _ in result_pairs(protocol, transport.requests[2])] == [
