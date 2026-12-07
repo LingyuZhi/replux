@@ -88,12 +88,12 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     prompts = {body["system" if protocol == "anthropic" else "instructions"] for body in bodies}
     [prompt] = prompts
     assert "<system-reminder>" in prompt and "Work Mode" not in prompt and "Plan Mode" not in prompt
+    work_tools = bodies[0]["tools"]
+    plan_tools = bodies[1]["tools"]
+    assert {tool["name"] for tool in plan_tools} == {"read_file", "find_files", "search_content", "run_command"}
+    assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
     for index, body in enumerate(bodies):
-        names = {tool["name"] for tool in body["tools"]}
-        if 1 <= index <= 4:
-            assert names == {"read_file", "find_files", "search_content", "run_command"}
-        else:
-            assert {"write_file", "edit_file"} <= names
+        assert body["tools"] == (plan_tools if 1 <= index <= 4 else work_tools)
         assert contexts[index].count(first_input) == 1
     assert result_pairs(protocol, transport.requests[3])[-1][1]["error_code"] == "plan_mode_denied"
     assert result_pairs(protocol, transport.requests[5])[-1][1]["error_code"] == "plan_mode_denied"
