@@ -29,7 +29,8 @@ class EditFileParams(ToolParams):
 class EditFileTool(Tool[EditFileParams]):
     name = "edit_file"
     description = (
-        "Replace unique text in one existing UTF-8 file. "
+        "Make local replacements in one existing UTF-8 file. First use read_file to get the exact text for "
+        "old_text, omitting the line-number prefixes in the output. "
         "edits is a non-empty list of old_text and new_text. old_text must match exactly once, "
         "and overlapping positions count. A later edit sees text produced by earlier edits. "
         "An empty new_text deletes the match. Every edit is checked before the file is written once. "

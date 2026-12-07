@@ -38,7 +38,7 @@ class FindFilesParams(ToolParams):
 class FindFilesTool(Tool[FindFilesParams]):
     name = "find_files"
     description = (
-        "Find files whose paths relative to a directory match a glob. "
+        "Find files whose paths relative to a directory match a glob. Use search_content to find text inside files. "
         "path must be a directory and defaults to the Replux startup directory; relative paths start there. "
         "Results are file paths relative to that directory, in lexicographic order. "
         "The search uses ripgrep. It respects .gitignore, .ignore, and .rgignore, skips hidden files, "

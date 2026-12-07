@@ -41,7 +41,8 @@ class SearchContentParams(ToolParams):
 class SearchContentTool(Tool[SearchContentParams]):
     name = "search_content"
     description = (
-        "Search the contents of a directory or one explicit file. "
+        "Find matching lines in a directory or one explicit file when the user asks to locate text. "
+        "In Work Mode, use run_command if the user explicitly asks to run a particular search command. "
         "path defaults to the Replux startup directory; relative paths start there. "
         "The pattern is a case-sensitive regular expression unless literal is true. "
         "The search uses ripgrep. It respects .gitignore, .ignore, and .rgignore, skips hidden files, "

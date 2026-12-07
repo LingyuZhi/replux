@@ -31,8 +31,12 @@ SYSTEM_PROMPT = assemble_sections([
     ),
     Section(
         "ToolUsage", 30,
-        "Choose from the tools available in the current request. Select the tool whose description "
-        "matches the task and supply the arguments its schema requires.",
+        "Choose from the available tools and use the arguments their schemas require. When the user gives "
+        "only a goal, prefer the dedicated tool for that goal. Use find_files to match file paths by glob, "
+        "search_content to find matching lines in files, and read_file to inspect text at a known path. "
+        "Before changing an existing file, read the relevant lines with read_file. Use edit_file for local "
+        "replacements and write_file to create a file or replace its entire contents. When the user explicitly "
+        "asks to run a command and the current mode permits it, pass the command unchanged to run_command.",
     ),
     Section(
         "CodeQuality", 40,

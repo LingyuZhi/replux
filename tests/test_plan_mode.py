@@ -94,6 +94,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     plan_tools = bodies[1]["tools"]
     assert {tool["name"] for tool in plan_tools} == {"read_file", "find_files", "search_content", "run_command"}
     assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
+    assert plan_tools == [tool for tool in work_tools if tool["name"] not in {"write_file", "edit_file"}]
     for index, body in enumerate(bodies):
         assert body["tools"] == (plan_tools if 1 <= index <= 4 else work_tools)
         assert contexts[index][0] == environment and contexts[index].count(environment) == 1

@@ -40,7 +40,10 @@ class RunCommandParams(ToolParams):
 class RunCommandTool(Tool[RunCommandParams]):
     name = "run_command"
     description = (
-        "Run a short Bash command. Each call starts a new non-login, non-interactive Bash process "
+        "Run a short Bash command. In Work Mode, if the user asks to run a specific command, pass it unchanged. "
+        "When the user gives only a goal, prefer a dedicated tool if one fits. "
+        "In Plan Mode, use only commands that pass the read-only checks. "
+        "Each call starts a new non-login, non-interactive Bash process "
         "with stdin closed, inherits the current environment, and combines stdout and stderr. "
         "cd and export in the command affect only that process. "
         "cwd defaults to the Replux startup directory; a relative cwd starts there. "
