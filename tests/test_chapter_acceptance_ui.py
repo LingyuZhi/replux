@@ -13,7 +13,7 @@ from replux.tools.run_command import RunCommandTool
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp, ToolCallView
-from tests.support import ControlledSSE, RecordingTransport, reply_events, turn_input
+from tests.support import SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, reply_events, turn_input
 from tests.test_parallel_reads import ControlledRead
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, fragmented_reply
 from tests.test_run_command import command_call
@@ -144,7 +144,8 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
     context = json.loads(transport.requests[4].content)["messages" if protocol == "anthropic" else "input"]
     user_messages = [item for item in context if item.get("role") == "user" and isinstance(item["content"], str)]
     assert user_messages == [
-        *turn_input(plan_input, "plan"), *turn_input("only notes.txt", "plan"), *turn_input("implement the reviewed plan"),
+        SESSION_ENVIRONMENT, *turn_input(plan_input, "plan"), *turn_input("only notes.txt", "plan"),
+        *turn_input("implement the reviewed plan"),
     ]
     assert question in transport.requests[4].content.decode()
     assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[4].content.decode()

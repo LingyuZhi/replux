@@ -15,6 +15,7 @@ import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import ProviderConfig
+from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished,
@@ -47,7 +48,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
         self._mode: AgentMode = "work"
-        self._context: list[ContextItem] = []
+        self._context: list[ContextItem] = [adapter.user_message(session_environment(Path.cwd()))]
         self._turn_id = 0
 
     @property

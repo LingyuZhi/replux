@@ -398,7 +398,6 @@ async def test_plan_uses_one_environment_snapshot_for_expansion_every_preflight_
         'print(json.dumps(snapshot))\n', encoding='utf-8',
     )
     executable.chmod(0o755)
-    monkeypatch.setenv('PATH', f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (command_call(
             'command', 'git status && git diff && cat "$PLAN_FIXTURE"',
@@ -406,6 +405,7 @@ async def test_plan_uses_one_environment_snapshot_for_expansion_every_preflight_
         ControlledSSE(reply_events(protocol)),
     ])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
+        monkeypatch.setenv('PATH', f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
         agent.switch_mode('plan')
         events = agent.stream_reply('explore')
         try:

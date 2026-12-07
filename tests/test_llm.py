@@ -13,7 +13,9 @@ import openai
 
 from replux.llm import LLMClient, LLMError, ReplyCompleted, TextDelta, create_client
 from replux.tools import create_default_registry
-from tests.support import reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input
+from tests.support import (
+    SESSION_ENVIRONMENT, reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input,
+)
 
 
 @pytest.mark.parametrize(
@@ -119,7 +121,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
         assert "authorization" not in request.headers
         assert body == {
             "model": "custom-model-20261001", "max_tokens": 128000,
-            "messages": turn_input("  你好，Replux  "), "stream": True,
+            "messages": [SESSION_ENVIRONMENT, *turn_input("  你好，Replux  ")], "stream": True,
             "tools": [
                 {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
                 for tool in create_default_registry(Path.cwd()).definitions()
@@ -130,7 +132,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
         assert request.headers["authorization"] == "Bearer ${LITERAL_KEY}"
         assert body == {
             "model": "custom-model-20261001",
-            "input": turn_input("  你好，Replux  "),
+            "input": [SESSION_ENVIRONMENT, *turn_input("  你好，Replux  ")],
             "stream": True, "store": False,
             "tools": [
                 {
@@ -318,7 +320,7 @@ async def test_openai_replays_complete_output_without_displaying_reasoning() -> 
     assert received == [TextDelta("你好"), TextDelta("，世界\n"), ReplyCompleted("completed", 11, 5)]
     request = json.loads(transport.requests[1].content)
     assert request["input"] == [
-        *turn_input("hello"),
+        SESSION_ENVIRONMENT, *turn_input("hello"),
         *events[-1]["response"]["output"],
         *turn_input("follow-up"),
     ]

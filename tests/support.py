@@ -7,6 +7,7 @@ from contextlib import aclosing
 from dataclasses import replace
 import json
 from typing import Any
+from unittest.mock import ANY
 
 import httpx2 as httpx
 
@@ -14,6 +15,9 @@ from replux.config import ProviderConfig
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, StepCacheUsage, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
 from replux.prompt import mode_reminder
+
+
+SESSION_ENVIRONMENT: dict[str, Any] = {"role": "user", "content": ANY}
 
 
 async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[AgentEvent, None]:

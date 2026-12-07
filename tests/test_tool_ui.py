@@ -14,7 +14,7 @@ from replux.llm import ReplyCompleted, StreamEvent, TextDelta, ToolFinished, Too
 from replux.tools import ToolRegistry, ToolResult
 from replux.tui import RepluxApp, ToolCallView
 from tests.support import (
-    ScriptedAgent,
+    SESSION_ENVIRONMENT, ScriptedAgent,
     ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
     provider_config, reply_events, tool_use_events, turn_input,
 )
@@ -338,7 +338,7 @@ async def test_unpairable_tool_calls_report_an_error_and_accept_another_turn(
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
+    assert json.loads(transport.requests[1].content)[field] == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -367,7 +367,7 @@ async def test_cleanup_failure_shows_an_error_and_accepts_another_turn(
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     assert broken.closed
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
+    assert json.loads(transport.requests[1].content)[field] == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

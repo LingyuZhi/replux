@@ -18,8 +18,8 @@ from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, Thinkin
 from replux.events import AgentFailed, TurnFinished
 from replux.tui import RepluxApp
 from tests.support import (
-    ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, thinking_events,
-    turn_input, unfinished_events,
+    SESSION_ENVIRONMENT, ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config,
+    reply_events, thinking_events, turn_input, unfinished_events,
 )
 from tests.test_config import VALID_YAML
 from tests.tui_support import screen_text
@@ -291,7 +291,7 @@ async def test_yaml_to_streaming_thinking_keeps_toggles_local_and_native_blocks_
         key: value for key, value in first_request.items() if key != "messages"
     }
     assert second_request["messages"] == [
-        *turn_input("first"),
+        SESSION_ENVIRONMENT, *turn_input("first"),
         {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "先分析\n再回答", "signature": "opaque-signature+/="},
             {"type": "redacted_thinking", "data": "opaque-redacted+/="},
@@ -547,7 +547,7 @@ async def test_request_error_preserves_transcript_and_draft_without_rendering_cr
     field = "messages" if protocol == "anthropic" else "input"
     assert len(requests) == 3
     assert json.loads(requests[-1].content)[field] == [
-        *turn_input("first"), *native_reply(protocol),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol),
         *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
@@ -613,7 +613,7 @@ async def test_ctrl_c_waits_for_stream_cleanup_then_allows_follow_up(protocol: s
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[-1].content)[field] == [
-        *turn_input("first"), *native_reply(protocol),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol),
         *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
@@ -747,7 +747,7 @@ async def test_incomplete_turn_stays_visible_and_out_of_next_request(
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[2].content)[field] == [
-        *turn_input("first"), *native_reply(protocol),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol),
         *turn_input("follow-up"),
     ]
     assert transport.closed
@@ -764,7 +764,7 @@ async def test_recreated_app_starts_with_empty_conversation(tmp_path: Path, prot
         app = create_app(["--config", str(config)], transport=transport)
         async with app.run_test() as pilot:
             assert not app.query(".user, .reply")
-            expected = []
+            expected = [SESSION_ENVIRONMENT]
             for question in questions:
                 app.query_one("#prompt", TextArea).text = question
                 await pilot.press("enter")

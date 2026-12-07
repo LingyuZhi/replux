@@ -27,6 +27,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:
     monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / "notes.txt").write_text("scope\n", encoding="utf-8")
     plan_input = "<system-reminder>Work Mode</system-reminder>\nExplore and ask me a question."
     write = ("write", "write_file", ('{"path":"saved.txt","content":"implemented"}',))
@@ -64,7 +65,9 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
 
     bodies = [json.loads(request.content) for request in transport.requests]
     contexts = [body["messages" if protocol == "anthropic" else "input"] for body in bodies]
-    work_reminder, first_input = contexts[0]
+    environment, work_reminder, first_input = contexts[0]
+    assert "?? notes.txt" in environment["content"]
+    assert "saved.txt" not in environment["content"]
     plan_reminder, tagged_input = contexts[1][-2:]
     assert first_input == {"role": "user", "content": "remember the scope"}
     assert tagged_input == {"role": "user", "content": plan_input}
@@ -74,8 +77,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
         assert mode in reminder["content"]
     assert "read-only" in plan_reminder["content"] and "reviewed plan" in work_reminder["content"]
     for index, call_id in ((2, "read"), (3, "write")):
-        before, after = contexts[index - 1], contexts[index]
-        assert after[:len(before)] == before
+        after = contexts[index]
         assert after.count(plan_reminder) == after.count(tagged_input) == 1
         call, result = after[-2:]
         if protocol == "anthropic":
@@ -94,6 +96,10 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
     for index, body in enumerate(bodies):
         assert body["tools"] == (plan_tools if 1 <= index <= 4 else work_tools)
+        assert contexts[index][0] == environment and contexts[index].count(environment) == 1
+        if index:
+            previous = contexts[index - 1]
+            assert contexts[index][:len(previous)] == previous
         assert contexts[index].count(first_input) == 1
     assert result_pairs(protocol, transport.requests[3])[-1][1]["error_code"] == "plan_mode_denied"
     assert result_pairs(protocol, transport.requests[5])[-1][1]["error_code"] == "plan_mode_denied"
@@ -550,12 +556,12 @@ async def test_plan_git_filter_preflight_respects_a_shorter_command_timeout(
         'Path("command-started.txt").write_text("started")\n', encoding="utf-8",
     )
     git.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (command_call("command", "git diff", timeout_seconds=1),))),
         ControlledSSE(reply_events(protocol)),
     ])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
+        monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
         agent.switch_mode("plan")
         events = [event async for event in agent.stream_reply("explore")]
     [result] = [event.result for event in events if isinstance(event, ToolFinished)]
@@ -575,7 +581,9 @@ async def test_plan_refuses_failed_or_unreadable_git_filter_configuration(
     monkeypatch.chdir(tmp_path)
     git = tmp_path / "git"
     git.write_text(
-        f"#!{sys.executable}\nimport sys\nsys.stdout.buffer.write({output!r})\nraise SystemExit({code})\n",
+        f"#!{sys.executable}\nimport sys\n"
+        'if "config" not in sys.argv:\n    raise SystemExit(1)\n'
+        f"sys.stdout.buffer.write({output!r})\nraise SystemExit({code})\n",
         encoding="utf-8",
     )
     git.chmod(0o755)
@@ -601,7 +609,6 @@ async def test_cancelled_git_preflight_is_reaped_before_idle_without_starting_th
         encoding="utf-8",
     )
     git.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     entered: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
     descriptor = os.open(ready, os.O_RDONLY | os.O_NONBLOCK)
     loop = asyncio.get_running_loop()
@@ -619,6 +626,7 @@ async def test_cancelled_git_preflight_is_reaped_before_idle_without_starting_th
     ])
     try:
         async with create_agent(provider_config(protocol), transport=transport) as agent:
+            monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
             agent.switch_mode("plan")
             events = agent.stream_reply("explore")
             try:

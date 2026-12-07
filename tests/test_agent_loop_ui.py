@@ -19,7 +19,10 @@ from replux.tui import RepluxApp, ToolCallView
 from replux.tools import create_default_registry
 from replux.tools.commit import CommitHold
 from replux.tools.write_file import WriteFileTool
-from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_events, turn_input
+from tests.support import (
+    SESSION_ENVIRONMENT, ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config,
+    reply_events, turn_input,
+)
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_tool_ui import visible_text
 
@@ -156,7 +159,7 @@ async def test_cancelling_while_rendering_a_complete_reply_preserves_the_agents_
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[1].content)[field] == [
-        *turn_input("first"), *native_reply(protocol), *turn_input("follow-up"),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol), *turn_input("follow-up"),
     ]
     assert transport.closed
 

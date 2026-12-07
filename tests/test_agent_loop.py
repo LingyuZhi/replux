@@ -12,7 +12,9 @@ from replux.agent import create_agent
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted
 from replux.llm import LLMError
 from replux.tools import Tool, ToolParams, ToolResult, create_default_registry
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input
+from tests.support import (
+    SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input,
+)
 from tests.test_tool_batch import GatedRead, batch_events, open_client, read_call, result_pairs
 
 
@@ -43,7 +45,7 @@ async def test_turn_corrects_a_missing_path_and_replays_each_step_once(
     field = "messages" if protocol == "anthropic" else "input"
     for request in transport.requests:
         body = json.loads(request.content)
-        assert body[field][:2] == turn_input("find the notes")
+        assert body[field][:3] == [SESSION_ENVIRONMENT, *turn_input("find the notes")]
         assert body[field].count({"role": "user", "content": "find the notes"}) == 1
         assert "tool_choice" not in body
     assert all(stream.closed for stream in streams)

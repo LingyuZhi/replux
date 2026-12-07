@@ -8,8 +8,8 @@ import httpx2 as httpx
 from replux.agent import create_agent
 from replux.llm import IncompleteReplyError, LLMError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta
 from tests.support import (
-    ControlledSSE, RecordingTransport, native_reply, provider_config, reply_content, reply_events, thinking_events,
-    turn_input, unfinished_events,
+    SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, native_reply, provider_config, reply_content,
+    reply_events, thinking_events, turn_input, unfinished_events,
 )
 
 
@@ -18,7 +18,7 @@ from tests.support import (
 async def test_next_request_replays_each_completed_turn(protocol: str, refusal: bool) -> None:
     streams = [ControlledSSE(reply_events(protocol, refusal=refusal)) for _ in range(3)]
     transport = RecordingTransport(streams)
-    expected: list[dict[str, Any]] = []
+    expected: list[dict[str, Any]] = [SESSION_ENVIRONMENT]
     async with create_agent(provider_config(protocol), transport=transport) as client:
         assert client.mode == "work"
         for user_input in ["  第一问  ", "为什么？", "再说明一次"]:
@@ -87,7 +87,7 @@ async def test_turn_commit_requires_final_success_and_finished_cleanup(
         completions = [event for event in received if isinstance(event, ReplyCompleted)]
         assert len(completions) == (0 if cleanup_failure else 1)
         _ = [event async for event in reply_content(client, "after cleanup")]
-    expected = [*turn_input("first"), *native_reply(protocol)]
+    expected = [SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol)]
     if not cleanup_failure:
         expected.extend([*turn_input("pending"), *native_reply(protocol)])
     expected.extend(turn_input("after cleanup"))
@@ -114,7 +114,7 @@ async def test_abandoned_reply_closes_stream_and_stays_out_of_next_request(proto
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[2].content)[field] == [
-        *turn_input("first"), *native_reply(protocol),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol),
         *turn_input("follow-up"),
     ]
     assert transport.closed
@@ -150,7 +150,7 @@ async def test_unfinished_turn_preserves_previously_completed_history(protocol: 
     field = "messages" if protocol == "anthropic" else "input"
     assert len(transport.requests) == 3
     assert json.loads(transport.requests[2].content)[field] == [
-        *turn_input("first"), *native_reply(protocol),
+        SESSION_ENVIRONMENT, *turn_input("first"), *native_reply(protocol),
         *turn_input("follow-up"),
     ]
     assert all(stream.closed for stream in streams)
@@ -174,7 +174,7 @@ async def test_anthropic_replays_native_thinking_signature_redacted_and_citation
         ]
         _ = [event async for event in reply_content(client, "follow-up")]
     assert json.loads(transport.requests[1].content)["messages"] == [
-        *turn_input("first"),
+        SESSION_ENVIRONMENT, *turn_input("first"),
         {"role": "assistant", "content": [
             {"type": "thinking", "thinking": "先分析\n再回答", "signature": "opaque-signature+/="},
             {"type": "redacted_thinking", "data": "opaque-redacted+/="},

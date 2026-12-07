@@ -14,7 +14,9 @@ from replux.llm import LLMError, ReplyCompleted, StreamEvent, TextDelta, Thinkin
 from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
-from tests.support import ScriptedAgent, ControlledSSE, RecordingTransport, reply_events, turn_input
+from tests.support import (
+    SESSION_ENVIRONMENT, ScriptedAgent, ControlledSSE, RecordingTransport, reply_events, turn_input,
+)
 from tests.test_config import VALID_YAML
 from tests.tui_support import screen_lines, screen_text, text_position
 
@@ -433,7 +435,7 @@ async def test_markdown_display_preserves_the_original_reply_in_the_next_model_r
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
     field = "messages" if protocol == "anthropic" else "input"
     assert json.loads(transport.requests[1].content)[field] == [
-        *turn_input("first"), *native,
+        SESSION_ENVIRONMENT, *turn_input("first"), *native,
         *turn_input("follow-up"),
     ]
     assert transport.closed

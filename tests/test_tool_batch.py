@@ -19,8 +19,8 @@ from replux.llm import (
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry, run_file_operation
 from replux.tools.read_file import ReadFileParams, ReadFileTool
 from tests.support import (
-    ControlledSSE, RecordingTransport, function_call_events, provider_config, reply_content, reply_events, tool_batch_events,
-    turn_input,
+    SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, function_call_events, provider_config, reply_content,
+    reply_events, tool_batch_events, turn_input,
 )
 from tests.test_tool_turn import messages, responses_input
 
@@ -308,7 +308,7 @@ async def test_replayable_invalid_json_keeps_its_read_group_without_a_forged_cal
             assert tool.paths == []
             assert not any(isinstance(event, (ToolStarted, ToolFinished)) for event in received)
             _ = [event async for event in reply_content(client, "follow-up")]
-            assert messages(transport.requests[1]) == turn_input("follow-up")
+            assert messages(transport.requests[1]) == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
             return
         received = [event async for event in reply_content(client, "read")]
     finished = [event for event in received if isinstance(event, ToolFinished)]
@@ -345,7 +345,7 @@ async def test_unpairable_ids_execute_nothing_even_when_an_earlier_call_is_valid
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
+    assert json.loads(transport.requests[1].content)[field] == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
     assert len(transport.requests) == 2
 
 
@@ -378,7 +378,7 @@ async def test_a_broken_response_executes_nothing_after_arguments_are_complete(
         assert not any(isinstance(event, (ToolStarted, ToolFinished, ReplyCompleted)) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
+    assert json.loads(transport.requests[1].content)[field] == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
     assert stream.closed
 
 
@@ -553,7 +553,7 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
 
     field = "messages" if protocol == "anthropic" else "input"
     history = json.loads(requests[-1].content)[field]
-    assert history[:2] == turn_input("read it")
+    assert history[:3] == [SESSION_ENVIRONMENT, *turn_input("read it")]
     assert history[-2:] == turn_input("follow-up")
     pairs = result_pairs(protocol, requests[-1])
     assert pairs == [("call_ok", json.loads(ToolResult(
@@ -685,6 +685,6 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
         assert not any(isinstance(event, ToolFinished) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"
-    assert json.loads(transport.requests[1].content)[field] == turn_input("follow-up")
+    assert json.loads(transport.requests[1].content)[field] == [SESSION_ENVIRONMENT, *turn_input("follow-up")]
     assert stream.closed
     assert len(transport.requests) == 2
