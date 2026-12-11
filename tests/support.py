@@ -2,6 +2,7 @@
 
 import asyncio
 from abc import abstractmethod
+from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from dataclasses import replace
@@ -477,17 +478,21 @@ class RecordingTransport(httpx.MockTransport):
     def __init__(self, stream: ControlledSSE | list[ControlledSSE], status_code: int = 200) -> None:
         self.requests: list[httpx.Request] = []
         self.closed = False
-        streams = iter(stream if isinstance(stream, list) else [stream])
+        self._streams = deque(stream if isinstance(stream, list) else [stream])
 
         def respond(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
             return httpx.Response(
                 status_code,
                 headers={"content-type": "text/event-stream"},
-                stream=next(streams),
+                stream=self._streams.popleft(),
             )
 
         super().__init__(respond)
+
+    def enqueue(self, *streams: ControlledSSE) -> None:
+        """Script later responses once an earlier Turn has produced its results."""
+        self._streams.extend(streams)
 
     async def aclose(self) -> None:
         self.closed = True
