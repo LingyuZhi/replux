@@ -20,6 +20,7 @@ from replux.permissions import (
 from replux.prompt import mode_reminder
 
 
+EXPECTED_STEP_LIMIT = 60
 SESSION_ENVIRONMENT: dict[str, Any] = {"role": "user", "content": ANY}
 
 

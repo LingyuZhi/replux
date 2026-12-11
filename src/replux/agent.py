@@ -37,7 +37,7 @@ from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import assembleAPIPayload, mode_reminder
 
 
-MAX_STEPS = 50
+MAX_STEPS = 60
 MAX_PARALLEL_READS = 4
 
 

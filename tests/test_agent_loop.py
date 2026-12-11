@@ -13,7 +13,8 @@ from replux.events import AgentEvent, AgentFailed, ReplyCompleted, ToolFinished,
 from replux.llm import LLMError
 from replux.tools import Tool, ToolParams, ToolResult, create_default_registry
 from tests.support import (
-    SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input,
+    EXPECTED_STEP_LIMIT, SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport,
+    provider_config, reply_events, turn_input,
 )
 from tests.test_tool_batch import GatedRead, batch_events, open_client, read_call, result_pairs
 
@@ -53,35 +54,35 @@ async def test_turn_corrects_a_missing_path_and_replays_each_step_once(
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("final_tools", [False, True])
-async def test_fiftieth_response_finishes_or_keeps_its_tools_without_a_summary(
+async def test_last_response_finishes_or_keeps_its_tools_without_a_summary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, final_tools: bool,
 ) -> None:
     (tmp_path / "notes.txt").write_text("kept\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     batch = batch_events(protocol, (read_call("same_id", "notes.txt"),))
-    streams = [ControlledSSE(batch) for _ in range(49)]
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
     streams.append(ControlledSSE(batch if final_tools else reply_events(protocol)))
     streams.append(ControlledSSE(reply_events(protocol)))
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         received = [event async for event in agent.stream_reply("keep reading")]
-        assert len(transport.requests) == 50
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT
         assert isinstance(received[0], UserMessageAccepted)
         assert received[0].user_input == "keep reading"
         [ended] = [event for event in received if isinstance(event, TurnFinished)]
         assert ended is received[-1]
         assert ended.reason == ("step_limit" if final_tools else "completed")
-        assert ended.step == 50
+        assert ended.step == EXPECTED_STEP_LIMIT
         assert all(event.turn_id == ended.turn_id for event in received)
         results = [event for event in received if isinstance(event, ToolFinished)]
-        assert len(results) == (50 if final_tools else 49)
+        assert len(results) == (EXPECTED_STEP_LIMIT if final_tools else EXPECTED_STEP_LIMIT - 1)
         assert [event.step for event in results] == list(range(1, len(results) + 1))
         assert len([event for event in received if isinstance(event, ReplyCompleted)]) == (0 if final_tools else 1)
         assert not any(isinstance(event, AgentFailed) for event in received)
         follow_up = [event async for event in agent.stream_reply("what happened?")]
     assert follow_up[0].turn_id != ended.turn_id
-    assert len(result_pairs(protocol, transport.requests[50])) == len(results)
-    assert all(result["output"] == "1\tkept" for _, result in result_pairs(protocol, transport.requests[50]))
+    assert len(result_pairs(protocol, transport.requests[-1])) == len(results)
+    assert all(result["output"] == "1\tkept" for _, result in result_pairs(protocol, transport.requests[-1]))
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -113,7 +114,7 @@ async def test_rejected_calls_have_no_start_or_duration_and_skip_the_batch(
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["request_error", "incomplete", "duplicate_id"])
-async def test_failure_on_step_fifty_is_reported_once_and_preserves_earlier_facts(
+async def test_failure_on_the_last_step_is_reported_once_and_preserves_earlier_facts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, ending: str,
 ) -> None:
     (tmp_path / "notes.txt").write_text("fact\n", encoding="utf-8")
@@ -124,25 +125,26 @@ async def test_failure_on_step_fifty_is_reported_once_and_preserves_earlier_fact
     else:
         final = reply_events(protocol)[:3 if protocol == "anthropic" else 5]
     broken = ControlledSSE(final, read_error=httpx.ReadTimeout("interrupted") if ending == "request_error" else None)
-    streams = [ControlledSSE(batch) for _ in range(49)] + [broken, ControlledSSE(reply_events(protocol))]
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
+    streams.extend([broken, ControlledSSE(reply_events(protocol))])
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         received = [event async for event in agent.stream_reply("collect facts")]
-        assert len(transport.requests) == 50
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT
         assert isinstance(received[-1], TurnFinished) and received[-1].reason == "failed"
-        assert received[-1].step == 50
+        assert received[-1].step == EXPECTED_STEP_LIMIT
         [failure] = [event for event in received if isinstance(event, AgentFailed)]
-        assert failure is received[-2] and failure.step == 50
+        assert failure is received[-2] and failure.step == EXPECTED_STEP_LIMIT
         assert not any(isinstance(event, ReplyCompleted) for event in received)
-        assert len([event for event in received if isinstance(event, ToolFinished)]) == 49
+        assert len([event for event in received if isinstance(event, ToolFinished)]) == EXPECTED_STEP_LIMIT - 1
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[50])) == 49
-    assert "你好" not in transport.requests[50].content.decode()
+    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT - 1
+    assert "你好" not in transport.requests[-1].content.decode()
     assert all(stream.closed for stream in streams)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_cancelled_fiftieth_request_waits_for_cleanup_and_does_not_hit_the_limit(
+async def test_cancelled_last_request_waits_for_cleanup_and_does_not_hit_the_limit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
 ) -> None:
     (tmp_path / "notes.txt").write_text("fact\n", encoding="utf-8")
@@ -150,7 +152,8 @@ async def test_cancelled_fiftieth_request_waits_for_cleanup_and_does_not_hit_the
     batch = batch_events(protocol, (read_call("read", "notes.txt"),))
     pending = ControlledSSE(reply_events(protocol), gate_after=0)
     pending.release_close.clear()
-    transport = RecordingTransport([ControlledSSE(batch) for _ in range(49)] + [pending, ControlledSSE(reply_events(protocol))])
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
+    transport = RecordingTransport([*streams, pending, ControlledSSE(reply_events(protocol))])
     received: list[AgentEvent] = []
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         async def consume() -> None:
@@ -167,21 +170,21 @@ async def test_cancelled_fiftieth_request_waits_for_cleanup_and_does_not_hit_the
             assert not any(isinstance(event, TurnFinished) for event in received)
             with pytest.raises(RuntimeError, match="in progress"):
                 await anext(agent.stream_reply("too soon"))
-            assert len(transport.requests) == 50
+            assert len(transport.requests) == EXPECTED_STEP_LIMIT
         finally:
             pending.release.set()
             pending.release_close.set()
             await asyncio.wait_for(consuming, timeout=2)
         assert pending.closed
         assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
-        assert received[-1].step == 50
+        assert received[-1].step == EXPECTED_STEP_LIMIT
         assert not any(isinstance(event, (AgentFailed, ReplyCompleted)) for event in received)
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[50])) == 49
+    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT - 1
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_cancelled_fiftieth_tool_batch_cleans_up_and_commits_cancelled_and_skipped_results(
+async def test_cancelled_last_tool_batch_cleans_up_and_commits_cancelled_and_skipped_results(
     tmp_path: Path, protocol: str,
 ) -> None:
     (tmp_path / "notes.txt").write_text("fact\n", encoding="utf-8")
@@ -191,7 +194,8 @@ async def test_cancelled_fiftieth_tool_batch_cleans_up_and_commits_cancelled_and
     registry.register(tool)
     batch = batch_events(protocol, (read_call("read", "notes.txt"),))
     last = batch_events(protocol, (("blocked", "wait", ('{"path":"notes.txt"}',)), read_call("later", "notes.txt")))
-    transport = RecordingTransport([ControlledSSE(batch) for _ in range(49)] + [ControlledSSE(last), ControlledSSE(reply_events(protocol))])
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
+    transport = RecordingTransport([*streams, ControlledSSE(last), ControlledSSE(reply_events(protocol))])
     received: list[AgentEvent] = []
     async with open_client(protocol, transport, registry) as agent:
         async def consume() -> None:
@@ -212,13 +216,13 @@ async def test_cancelled_fiftieth_tool_batch_cleans_up_and_commits_cancelled_and
             await asyncio.wait_for(consuming, timeout=2)
         assert tool.stopped.is_set()
         assert not tool.side_effect.exists()
-        assert len(transport.requests) == 50
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT
         assert isinstance(received[-1], TurnFinished) and received[-1].reason == "cancelled"
-        last_results = [event for event in received if isinstance(event, ToolFinished) and event.step == 50]
-        assert [event.result.status for event in last_results] == ["cancelled", "skipped"]
-        assert [event.call_id for event in received if isinstance(event, ToolStarted) and event.step == 50] == ["blocked"]
+        last_step = [event for event in received if event.step == EXPECTED_STEP_LIMIT]
+        assert [event.result.status for event in last_step if isinstance(event, ToolFinished)] == ["cancelled", "skipped"]
+        assert [event.call_id for event in last_step if isinstance(event, ToolStarted)] == ["blocked"]
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert [result["status"] for _, result in result_pairs(protocol, transport.requests[50])][-2:] == ["cancelled", "skipped"]
+    assert [result["status"] for _, result in result_pairs(protocol, transport.requests[-1])][-2:] == ["cancelled", "skipped"]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -274,17 +278,18 @@ async def test_complete_reply_includes_native_text_even_without_text_deltas(prot
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_repeated_unknown_tools_use_the_full_budget_and_keep_the_last_feedback(protocol: str) -> None:
     batch = batch_events(protocol, (("same_id", "unknown", ('{}',)),))
-    transport = RecordingTransport([ControlledSSE(batch) for _ in range(50)] + [ControlledSSE(reply_events(protocol))])
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT)]
+    transport = RecordingTransport([*streams, ControlledSSE(reply_events(protocol))])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         received = [event async for event in agent.stream_reply("try a tool")]
-        assert len(transport.requests) == 50
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT
         assert isinstance(received[-1], TurnFinished) and received[-1].reason == "step_limit"
         assert not any(isinstance(event, (ToolStarted, AgentFailed, ReplyCompleted)) for event in received)
         results = [event for event in received if isinstance(event, ToolFinished)]
-        assert len(results) == 50 and results[-1].step == 50
+        assert len(results) == EXPECTED_STEP_LIMIT and results[-1].step == EXPECTED_STEP_LIMIT
         assert all(event.result.error_code == "unknown_tool" and event.duration_seconds is None for event in results)
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[50])) == 50
+    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

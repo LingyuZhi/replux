@@ -14,7 +14,9 @@ from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, TextDelta,
     ThinkingDelta, ToolFinished, TurnFinished, UserMessageAccepted,
 )
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
+from tests.support import (
+    EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events,
+)
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 
 
@@ -306,28 +308,28 @@ async def test_interrupted_plan_is_not_delivered_or_treated_as_format_fallback(
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("final_tools", [False, True])
-async def test_plan_on_step_fifty_requires_a_final_response_without_tools(
+async def test_plan_on_the_last_step_requires_a_final_response_without_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, final_tools: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("<plan>Tool result.</plan>", encoding="utf-8")
     batch = plan_tool_events(protocol)
-    streams = [ControlledSSE(batch) for _ in range(49)]
+    streams = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
     streams.append(ControlledSSE(batch if final_tools else reply_events(protocol, text=PLAN_RESPONSE)))
     streams.append(ControlledSSE(reply_events(protocol, text="Review the recorded facts.")))
     transport = RecordingTransport(streams)
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         agent.switch_mode("plan")
         received = [event async for event in agent.stream_reply("keep exploring")]
-        assert len(transport.requests) == 50 and agent.mode == "plan"
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT and agent.mode == "plan"
         plans = [event for event in received if isinstance(event, PlanCompleted)]
         assert [plan.text for plan in plans] == ([] if final_tools else [PLAN])
         assert not any(isinstance(event, (ReplyCompleted, AgentNotification)) for event in received)
         [ended] = [event for event in received if isinstance(event, TurnFinished)]
-        assert ended is received[-1] and ended.step == 50
+        assert ended is received[-1] and ended.step == EXPECTED_STEP_LIMIT
         assert ended.reason == ("step_limit" if final_tools else "completed")
-        assert all(event.step == 50 and event.turn_id == ended.turn_id for event in plans)
+        assert all(event.step == EXPECTED_STEP_LIMIT and event.turn_id == ended.turn_id for event in plans)
         _ = [event async for event in agent.stream_reply("review the exploration")]
-    results = result_pairs(protocol, transport.requests[50])
-    assert len(results) == (50 if final_tools else 49)
+    results = result_pairs(protocol, transport.requests[-1])
+    assert len(results) == (EXPECTED_STEP_LIMIT if final_tools else EXPECTED_STEP_LIMIT - 1)
     assert all(result["output"] == "1\t<plan>Tool result.</plan>" for _, result in results)

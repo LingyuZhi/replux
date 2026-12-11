@@ -96,7 +96,7 @@ Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向�
 工具呼吸时底部动画继续运行，直至 Turn 或取消清理实际结束。
 每轮实际结束后留下灰色耗时记录：`Finished in`、`Stopped after`、`Cancelled after` 或 `Failed after`。
 `Finished` 表示 Turn 流程完成，工具失败仍单独保留。
-每个 Turn 最多请求模型 50 次；达到上限时保留最后一批工具结果，显示 `Step limit reached`，可另行提交后续任务。
+每个 Turn 最多请求主模型 60 次，权限分类请求不占用此预算。第 60 次响应仍有工具调用时，Replux 完成该批工具、保留结果，并显示 `Step limit reached`。可另行提交后续任务。
 点击 Reply 中的 http(s) 链接可打开默认浏览器；本地路径仅显示，不提供文件跳转。
 停留在底部时跟随新内容；向上滚动查看旧记录时，Markdown 重排会保留正在阅读的内容位置，回到底部后恢复跟随。
 可用 `Tab` 切换焦点，在对话区用 `PageUp` / `PageDown` 翻页、`End` 回到底部。

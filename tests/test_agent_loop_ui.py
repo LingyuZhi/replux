@@ -20,8 +20,8 @@ from replux.tools import create_default_registry
 from replux.tools.commit import CommitHold
 from replux.tools.write_file import WriteFileTool
 from tests.support import (
-    SESSION_ENVIRONMENT, ScriptedAgent, ControlledSSE, RecordingTransport, native_reply, provider_config,
-    reply_events, turn_input,
+    EXPECTED_STEP_LIMIT, SESSION_ENVIRONMENT, ScriptedAgent, ControlledSSE, RecordingTransport,
+    native_reply, provider_config, reply_events, turn_input,
 )
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_tool_ui import visible_text
@@ -202,12 +202,12 @@ async def test_terminal_events_show_one_english_outcome_without_repeating_messag
     class ResultClient(ScriptedAgent):
         async def scripted_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
             yield UserMessageAccepted(user_input, turn_id=1)
-            yield TextDelta("Visible reply", turn_id=1, step=50)
+            yield TextDelta("Visible reply", turn_id=1, step=EXPECTED_STEP_LIMIT)
             if reason == "completed":
-                yield ReplyCompleted("completed", None, None, "Visible reply", turn_id=1, step=50)
+                yield ReplyCompleted("completed", None, None, "Visible reply", turn_id=1, step=EXPECTED_STEP_LIMIT)
             elif reason == "failed":
-                yield AgentFailed(LLMError("test request failed"), turn_id=1, step=50)
-            yield TurnFinished(reason, turn_id=1, step=50)
+                yield AgentFailed(LLMError("test request failed"), turn_id=1, step=EXPECTED_STEP_LIMIT)
+            yield TurnFinished(reason, turn_id=1, step=EXPECTED_STEP_LIMIT)
 
         async def aclose(self) -> None:
             pass
