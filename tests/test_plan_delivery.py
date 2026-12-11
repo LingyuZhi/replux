@@ -330,6 +330,7 @@ async def test_plan_on_the_last_step_requires_a_final_response_without_tools(
         assert ended.reason == ("step_limit" if final_tools else "completed")
         assert all(event.step == EXPECTED_STEP_LIMIT and event.turn_id == ended.turn_id for event in plans)
         _ = [event async for event in agent.stream_reply("review the exploration")]
-    results = result_pairs(protocol, transport.requests[-1])
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    results = result_pairs(protocol, follow_up_request)
     assert len(results) == (EXPECTED_STEP_LIMIT if final_tools else EXPECTED_STEP_LIMIT - 1)
     assert all(result["output"] == "1\t<plan>Tool result.</plan>" for _, result in results)

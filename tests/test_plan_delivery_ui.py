@@ -11,7 +11,7 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.reply import ReplyMessage
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, final_only_reply, fragmented_reply, plan_tool_events
 from tests.tui_support import screen_text
 
@@ -186,7 +186,7 @@ async def test_tui_plan_step_limit_preserves_process_text_without_formal_deliver
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("Only explore.", encoding="utf-8")
-    transport = RecordingTransport([ControlledSSE(plan_tool_events(protocol)) for _ in range(50)])
+    transport = RecordingTransport([ControlledSSE(plan_tool_events(protocol)) for _ in range(EXPECTED_STEP_LIMIT)])
     agent = create_agent(provider_config(protocol), transport=transport)
     agent.switch_mode("plan")
     app = RepluxApp(agent, model="test-model")
@@ -196,7 +196,7 @@ async def test_tui_plan_step_limit_preserves_process_text_without_formal_deliver
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         await pilot.pause()
         assert not app.query(".plan-message")
-        assert len(app.query(ReplyMessage)) == 50 and len(app.query(".user-message")) == 1
+        assert len(app.query(ReplyMessage)) == EXPECTED_STEP_LIMIT and len(app.query(".user-message")) == 1
         screen = screen_text(app)
         assert "Intermediate proposal." in screen
         assert "Step limit reached" in screen and "No formal Plan" not in screen
@@ -204,7 +204,7 @@ async def test_tui_plan_step_limit_preserves_process_text_without_formal_deliver
         assert str(app.query_one(".turn-outcome", Static).content).startswith("Stopped after ")
         assert app.query_one("#mode", Static).content == "Plan Mode"
         assert app.query_one("#status", Static).content == "Ready"
-        assert agent.mode == "plan" and len(transport.requests) == 50
+        assert agent.mode == "plan" and len(transport.requests) == EXPECTED_STEP_LIMIT
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

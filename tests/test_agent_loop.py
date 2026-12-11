@@ -81,8 +81,10 @@ async def test_last_response_finishes_or_keeps_its_tools_without_a_summary(
         assert not any(isinstance(event, AgentFailed) for event in received)
         follow_up = [event async for event in agent.stream_reply("what happened?")]
     assert follow_up[0].turn_id != ended.turn_id
-    assert len(result_pairs(protocol, transport.requests[-1])) == len(results)
-    assert all(result["output"] == "1\tkept" for _, result in result_pairs(protocol, transport.requests[-1]))
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    pairs = result_pairs(protocol, follow_up_request)
+    assert len(pairs) == len(results)
+    assert all(result["output"] == "1\tkept" for _, result in pairs)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -138,8 +140,9 @@ async def test_failure_on_the_last_step_is_reported_once_and_preserves_earlier_f
         assert not any(isinstance(event, ReplyCompleted) for event in received)
         assert len([event for event in received if isinstance(event, ToolFinished)]) == EXPECTED_STEP_LIMIT - 1
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT - 1
-    assert "你好" not in transport.requests[-1].content.decode()
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    assert len(result_pairs(protocol, follow_up_request)) == EXPECTED_STEP_LIMIT - 1
+    assert "你好" not in follow_up_request.content.decode()
     assert all(stream.closed for stream in streams)
 
 
@@ -180,7 +183,8 @@ async def test_cancelled_last_request_waits_for_cleanup_and_does_not_hit_the_lim
         assert received[-1].step == EXPECTED_STEP_LIMIT
         assert not any(isinstance(event, (AgentFailed, ReplyCompleted)) for event in received)
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT - 1
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    assert len(result_pairs(protocol, follow_up_request)) == EXPECTED_STEP_LIMIT - 1
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -222,7 +226,8 @@ async def test_cancelled_last_tool_batch_cleans_up_and_commits_cancelled_and_ski
         assert [event.result.status for event in last_step if isinstance(event, ToolFinished)] == ["cancelled", "skipped"]
         assert [event.call_id for event in last_step if isinstance(event, ToolStarted)] == ["blocked"]
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert [result["status"] for _, result in result_pairs(protocol, transport.requests[-1])][-2:] == ["cancelled", "skipped"]
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    assert [result["status"] for _, result in result_pairs(protocol, follow_up_request)[-2:]] == ["cancelled", "skipped"]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -289,7 +294,8 @@ async def test_repeated_unknown_tools_use_the_full_budget_and_keep_the_last_feed
         assert len(results) == EXPECTED_STEP_LIMIT and results[-1].step == EXPECTED_STEP_LIMIT
         assert all(event.result.error_code == "unknown_tool" and event.duration_seconds is None for event in results)
         _ = [event async for event in agent.stream_reply("follow-up")]
-    assert len(result_pairs(protocol, transport.requests[-1])) == EXPECTED_STEP_LIMIT
+    [follow_up_request] = transport.requests[EXPECTED_STEP_LIMIT:]
+    assert len(result_pairs(protocol, follow_up_request)) == EXPECTED_STEP_LIMIT
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
