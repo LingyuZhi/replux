@@ -25,6 +25,9 @@ from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
+from replux.permissions import (
+    DEFAULT_PERMISSION_MODE, PermissionChecker, PermissionMode, validate_permission_mode,
+)
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import assembleAPIPayload, mode_reminder
@@ -40,7 +43,13 @@ class Agent(LLMClient, Generic[ContextItem]):
     Each Turn runs in its own task, for up to 50 model requests including its final text response.
     """
 
-    def __init__(self, adapter: ProtocolAdapter[ContextItem], tools: ToolRegistry) -> None:
+    def __init__(
+        self,
+        adapter: ProtocolAdapter[ContextItem],
+        tools: ToolRegistry,
+        *,
+        permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
+    ) -> None:
         self._adapter = adapter
         self._tools = tools
         self._turn: TurnEvents | None = None
@@ -48,8 +57,18 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
         self._mode: AgentMode = "work"
+        self._permission_mode: PermissionMode = validate_permission_mode(permission_mode)
+        self._permissions = PermissionChecker()
         self._context: list[ContextItem] = [adapter.user_message(session_environment(Path.cwd()))]
         self._turn_id = 0
+
+    def _require_idle(self, busy_message: str) -> None:
+        if self._closed:
+            raise RuntimeError("The Agent is closed.")
+        if not self.is_idle:
+            raise RuntimeError(busy_message)
+        if self._turn is not None:
+            self._turn.raise_if_failed()
 
     @property
     def mode(self) -> AgentMode:
@@ -58,25 +77,24 @@ class Agent(LLMClient, Generic[ContextItem]):
     def switch_mode(self, mode: AgentMode) -> None:
         if mode not in {"work", "plan"}:
             raise ValueError(f"Unknown Agent mode: {mode!r}.")
-        if self._closed:
-            raise RuntimeError("The Agent is closed.")
-        if not self.is_idle:
-            raise RuntimeError("Cancel the active Turn and wait for cleanup before switching modes.")
-        if self._turn is not None:
-            self._turn.raise_if_failed()
+        self._require_idle("Cancel the active Turn and wait for cleanup before switching modes.")
         self._mode = mode
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self._permission_mode
+
+    def switch_permission_mode(self, mode: PermissionMode) -> None:
+        validated = validate_permission_mode(mode)
+        self._require_idle("Cancel the active Turn and wait for cleanup before switching permission modes.")
+        self._permission_mode = validated
 
     @property
     def is_idle(self) -> bool:
         return not self._closed and (self._turn is None or self._turn.done)
 
     def stream_reply(self, user_input: str) -> TurnEvents:
-        if self._closed:
-            raise RuntimeError("The Agent is closed.")
-        if not self.is_idle:
-            raise RuntimeError("A reply is already in progress.")
-        if self._turn is not None:
-            self._turn.raise_if_failed()
+        self._require_idle("A reply is already in progress.")
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
         self._turn = TurnEvents(self._reply_events(user_input, self._turn_id, final_events), final_events=final_events)
@@ -218,21 +236,39 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return
             summary = summarize_arguments(call.arguments)
             try:
-                operation = await self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
+                prepared = await self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
                 current = asyncio.current_task()
                 assert current is not None
-                if not isinstance(operation, ToolResult) and (owner.cancelling() or current.cancelling()):
+                if not isinstance(prepared, ToolResult) and (owner.cancelling() or current.cancelling()):
                     raise asyncio.CancelledError
+                if not isinstance(prepared, ToolResult):
+                    decision = await self._permissions.check(
+                        prepared.name,
+                        prepared.params,
+                        category=prepared.category,
+                        mode=self._permission_mode,
+                    )
+                    if owner.cancelling() or current.cancelling():
+                        raise asyncio.CancelledError
+                    if decision.effect == "deny":
+                        prepared = ToolResult(
+                            "error",
+                            f"Permission denied ({decision.layer}): {decision.reason}",
+                            "permission_denied",
+                            {"denied_by": decision.layer, "reason": decision.reason},
+                        )
+                    elif decision.effect != "allow":
+                        raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
             except asyncio.CancelledError:
-                operation = ToolResult("skipped", "Not run because the user cancelled before tool preparation finished.")
-            if isinstance(operation, ToolResult):
-                result = operation
+                prepared = ToolResult("skipped", "Not run because the user cancelled before tool preparation finished.")
+            if isinstance(prepared, ToolResult):
+                result = prepared
             else:
                 started = time.monotonic()
                 pending.append(ToolStarted(call.id, call.name, summary, call.arguments))
                 ready.set()
                 try:
-                    result = await operation()
+                    result = await prepared.execute()
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 durations[call.id] = time.monotonic() - started
@@ -324,11 +360,21 @@ def create_agent(
     transport: httpx.AsyncBaseTransport | None = None,
     bash: str | None = None,
     ripgrep: str | None = None,
+    permission_mode: PermissionMode | None = None,
 ) -> Agent[MessageParam] | Agent[ResponseInputItemParam]:
     """Assemble an Agent; relative tool paths start at the current (startup) directory."""
+    resolved_mode = DEFAULT_PERMISSION_MODE if permission_mode is None else validate_permission_mode(permission_mode)
     registry = create_default_registry(Path.cwd(), bash=bash, ripgrep=ripgrep)
     if config.protocol == "anthropic":
-        return Agent(AnthropicAdapter(config, transport=transport), registry)
+        return Agent(
+            AnthropicAdapter(config, transport=transport),
+            registry,
+            permission_mode=resolved_mode,
+        )
     if config.protocol == "openai":
-        return Agent(OpenAIAdapter(config, transport=transport), registry)
+        return Agent(
+            OpenAIAdapter(config, transport=transport),
+            registry,
+            permission_mode=resolved_mode,
+        )
     raise ValueError("Unsupported protocol; expected anthropic or openai.")

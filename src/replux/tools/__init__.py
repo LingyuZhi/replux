@@ -3,8 +3,8 @@
 from pathlib import Path
 
 from replux.tools.base import (
-    FILE_OPERATION_TIMEOUT_SECONDS, FileOperationTimeout, Tool, ToolCategory, ToolDefinition, ToolParams,
-    ToolRegistry, ToolResult, ToolStatus, run_file_operation, summarize_arguments,
+    FILE_OPERATION_TIMEOUT_SECONDS, FileOperationTimeout, PreparedToolCall, Tool, ToolCategory, ToolDefinition,
+    ToolParams, ToolRegistry, ToolResult, ToolStatus, run_file_operation, summarize_arguments,
 )
 from replux.tools.edit_file import EditFileTool
 from replux.tools.find_files import FindFilesTool
@@ -15,9 +15,9 @@ from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 
 __all__ = [
-    "FILE_OPERATION_TIMEOUT_SECONDS", "FileOperationTimeout", "Tool", "ToolCategory", "ToolDefinition",
-    "ToolParams", "ToolRegistry", "ToolResult", "ToolStatus", "create_default_registry", "run_file_operation",
-    "summarize_arguments",
+    "FILE_OPERATION_TIMEOUT_SECONDS", "FileOperationTimeout", "PreparedToolCall", "Tool", "ToolCategory",
+    "ToolDefinition", "ToolParams", "ToolRegistry", "ToolResult", "ToolStatus", "create_default_registry",
+    "run_file_operation", "summarize_arguments",
 ]
 
 

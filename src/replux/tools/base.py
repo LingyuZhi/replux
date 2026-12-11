@@ -73,6 +73,10 @@ class Tool(ABC, Generic[Params]):
     def plan_allowed(self) -> bool:
         return self.category == "read"
 
+    def effective_category(self, *, read_only: bool) -> ToolCategory:
+        """Category used for permission checks after Plan Mode validation."""
+        return self.category
+
     async def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
         """Check validated arguments before any execution or start event."""
         if self.category != "read":
@@ -86,6 +90,16 @@ class Tool(ABC, Generic[Params]):
     @abstractmethod
     async def execute(self, params: Params) -> ToolResult:
         """Run with validated arguments; return expected failures as error results."""
+
+
+@dataclass(frozen=True)
+class PreparedToolCall:
+    """One validated Tool Call ready for permission checks and execution."""
+
+    name: str
+    params: dict[str, Any]
+    category: ToolCategory
+    execute: Callable[[], Awaitable[ToolResult]]
 
 
 @dataclass(frozen=True)
@@ -138,8 +152,8 @@ class ToolRegistry:
 
     async def prepare(
         self, name: str, arguments: str, *, read_only: bool = False,
-    ) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
-        """Validate without starting work; return a runnable operation or a rejection."""
+    ) -> PreparedToolCall | ToolResult:
+        """Validate without starting work; return a prepared call or a rejection."""
         tool = self._tools.get(name)
         if tool is None:
             available = ", ".join(self._tools) or "none"
@@ -152,12 +166,20 @@ class ToolRegistry:
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {name}: {problems}.")
-        return await tool.prepare_plan(params) if read_only else partial(tool.execute, params)
+        operation = await tool.prepare_plan(params) if read_only else partial(tool.execute, params)
+        if isinstance(operation, ToolResult):
+            return operation
+        return PreparedToolCall(
+            name=tool.name,
+            params=params.model_dump(),
+            category=tool.effective_category(read_only=read_only),
+            execute=operation,
+        )
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""
-        operation = await self.prepare(name, arguments)
-        return operation if isinstance(operation, ToolResult) else await operation()
+        prepared = await self.prepare(name, arguments)
+        return prepared if isinstance(prepared, ToolResult) else await prepared.execute()
 
 
 def summarize_arguments(arguments: str, *, width: int = 100) -> str:

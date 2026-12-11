@@ -9,7 +9,7 @@ from typing import BinaryIO
 
 from pydantic import Field
 
-from replux.tools.base import OUTPUT_LIMIT_BYTES, Tool, ToolParams, ToolResult, ToolStatus, error_result
+from replux.tools.base import OUTPUT_LIMIT_BYTES, Tool, ToolCategory, ToolParams, ToolResult, ToolStatus, error_result
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
 from replux.tools.plan_command import PlanCommandError, checked_plan_command
 from replux.tools.session import SessionDirectory
@@ -58,6 +58,9 @@ class RunCommandTool(Tool[RunCommandParams]):
     @property
     def plan_allowed(self) -> bool:
         return True
+
+    def effective_category(self, *, read_only: bool) -> ToolCategory:
+        return "read" if read_only else self.category
 
     def __init__(
         self,

@@ -21,6 +21,7 @@ from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
+from replux.permissions import PermissionMode
 from replux.tools import ToolDefinition, ToolResult
 
 
@@ -167,6 +168,15 @@ class LLMClient(ABC):
     @abstractmethod
     def switch_mode(self, mode: AgentMode) -> None:
         """Switch only when idle, without starting a Turn or discarding context."""
+
+    @property
+    @abstractmethod
+    def permission_mode(self) -> PermissionMode:
+        """The application-controlled permission mode, orthogonal to Work/Plan Mode."""
+
+    @abstractmethod
+    def switch_permission_mode(self, mode: PermissionMode) -> None:
+        """Switch permission mode only when idle, without starting a Turn or discarding context."""
 
     @property
     @abstractmethod
@@ -479,8 +489,11 @@ def create_client(
     transport: httpx.AsyncBaseTransport | None = None,
     bash: str | None = None,
     ripgrep: str | None = None,
+    permission_mode: PermissionMode | None = None,
 ) -> LLMClient:
     """Keep the original assembly entry point forwarding to the same Agent implementation."""
     from replux.agent import create_agent
 
-    return create_agent(config, transport=transport, bash=bash, ripgrep=ripgrep)
+    return create_agent(
+        config, transport=transport, bash=bash, ripgrep=ripgrep, permission_mode=permission_mode,
+    )

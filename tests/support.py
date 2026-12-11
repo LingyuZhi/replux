@@ -14,6 +14,7 @@ import httpx2 as httpx
 from replux.config import ProviderConfig
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, StepCacheUsage, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
+from replux.permissions import DEFAULT_PERMISSION_MODE, PermissionMode, validate_permission_mode
 from replux.prompt import mode_reminder
 
 
@@ -59,6 +60,7 @@ class ScriptedAgent(LLMClient):
     _consumer: asyncio.Task[Any] | None = None
     _idle: asyncio.Event | None = None
     _mode: AgentMode = "work"
+    _permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
 
     @property
     def mode(self) -> AgentMode:
@@ -68,6 +70,16 @@ class ScriptedAgent(LLMClient):
         if not self.is_idle:
             raise RuntimeError("Cancel the active Turn and wait for cleanup before switching modes.")
         self._mode = mode
+
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self._permission_mode
+
+    def switch_permission_mode(self, mode: PermissionMode) -> None:
+        validated = validate_permission_mode(mode)
+        if not self.is_idle:
+            raise RuntimeError("Cancel the active Turn and wait for cleanup before switching permission modes.")
+        self._permission_mode = validated
 
     @property
     def is_idle(self) -> bool:

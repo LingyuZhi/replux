@@ -24,6 +24,7 @@ from replux.events import (
     ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
+from replux.permissions import DEFAULT_PERMISSION_MODE, PERMISSION_MODES, PermissionMode, validate_permission_mode
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
@@ -252,9 +253,14 @@ class Prompt(TextArea):
 class TurnActivity(Horizontal):
     """Show one local clock and animation for the whole Turn, including cleanup."""
 
-    def __init__(self, mode: AgentMode = "work") -> None:
+    def __init__(
+        self,
+        mode: AgentMode = "work",
+        permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
+    ) -> None:
         super().__init__(id="activity")
         self._mode_label = f"{mode.title()} Mode"
+        self._permission_mode: PermissionMode = permission_mode
         self._started_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
@@ -263,8 +269,20 @@ class TurnActivity(Horizontal):
         yield Static("", id="activity-dot", markup=False)
         yield Static("Ready", id="status", markup=False)
         yield Static(self._mode_label, id="mode", markup=False)
+        yield Static(
+            self._permission_mode,
+            id="permission-mode",
+            classes="warning" if self._permission_mode == "bypassPermissions" else "",
+            markup=False,
+        )
         yield Static("", id="activity-time", markup=False)
         yield Static("Ctrl+C to cancel", id="activity-hint", markup=False)
+
+    def set_permission_mode(self, mode: PermissionMode) -> None:
+        self._permission_mode = mode
+        indicator = self.query_one("#permission-mode", Static)
+        indicator.update(mode)
+        indicator.set_class(mode == "bypassPermissions", "warning")
 
     def on_mount(self) -> None:
         self.stop()
@@ -325,7 +343,8 @@ class RepluxApp(App[None]):
     #activity { height: 1; padding: 0 2; color: $text-muted; }
     #activity-dot { width: 2; color: #c6b8eb; }
     #status { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #mode, #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
+    #mode, #permission-mode, #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
+    #permission-mode.warning { color: $warning; text-style: bold; }
     #transcript { height: 1fr; padding: 1 2; }
     #transcript-content { height: auto; min-height: 100%; }
     #startup { height: 5; }
@@ -382,7 +401,7 @@ class RepluxApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="composer"):
-            yield TurnActivity(self._agent.mode)
+            yield TurnActivity(self._agent.mode, self._agent.permission_mode)
             with Horizontal(id="prompt-entry"):
                 yield Static("›", id="prompt-marker", markup=False)
                 yield Prompt(placeholder="Enter to send, Ctrl+J for a new line", id="prompt")
@@ -415,6 +434,52 @@ class RepluxApp(App[None]):
             self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
             if self._agent.mode == "work":
                 self.notify("Work Mode. Submit a new task to implement changes.")
+            return
+        parts = command.split()
+        if parts and parts[0] == "/permission":
+            if self._generating or not self._agent.is_idle:
+                self.notify(
+                    "Cancel the active Turn and wait for cleanup before switching permission modes.",
+                    severity="warning",
+                    markup=False,
+                )
+                return
+            if len(parts) == 1:
+                prompt.clear()
+                self.notify(
+                    f"Permission mode: {self._agent.permission_mode}. "
+                    f"Available modes: {', '.join(PERMISSION_MODES)}.",
+                    markup=False,
+                )
+                return
+            if len(parts) != 2:
+                self.notify(
+                    f"Usage: /permission [{'|'.join(PERMISSION_MODES)}]",
+                    severity="warning",
+                    markup=False,
+                )
+                return
+            try:
+                target = validate_permission_mode(parts[1])
+            except ValueError:
+                self.notify(
+                    f"Unknown permission mode: {parts[1]}. "
+                    f"Available modes: {', '.join(PERMISSION_MODES)}.",
+                    severity="error",
+                    markup=False,
+                )
+                return
+            self._agent.switch_permission_mode(target)
+            prompt.clear()
+            self.query_one(TurnActivity).set_permission_mode(self._agent.permission_mode)
+            if self._agent.permission_mode == "bypassPermissions":
+                self.notify(
+                    "Permission mode set to bypassPermissions. Prompts are bypassed; dangerous commands remain blocked.",
+                    severity="warning",
+                    markup=False,
+                )
+            else:
+                self.notify(f"Permission mode set to {self._agent.permission_mode}.", markup=False)
             return
         if self._generating or not self._agent.is_idle or not user_input.strip():
             return
