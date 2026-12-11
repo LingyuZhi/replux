@@ -22,7 +22,7 @@ def permission_project(tmp_path: Path, _isolate_home: Path, monkeypatch: pytest.
     user_config.mkdir()
     (user_config / "permissions.yaml").write_text("allowed_paths: [../shared]\n", encoding="utf-8")
     (project_config / "permissions.yaml").write_text(
-        "deny: [read_file(private.txt), read_file(guide.txt)]\nask: [read_file(review.txt)]\n", encoding="utf-8",
+        "deny: [read_file(private.txt), read_file(guide.txt)]\nask: [read_file(review-*.txt)]\n", encoding="utf-8",
     )
     (project_config / "permissions.local.yaml").write_text(
         "mode: strict\nallow: [read_file(guide.txt)]\n", encoding="utf-8",

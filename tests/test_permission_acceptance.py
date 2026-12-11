@@ -87,16 +87,20 @@ async def recover_from_denials(agent: LLMClient, transport: RecordingTransport, 
 
 
 async def revise_after_concurrent_reads(agent: LLMClient, transport: RecordingTransport, protocol: str, root: Path) -> None:
-    (root / "review.txt").write_text("approved changes", encoding="utf-8")
+    (root / "review-draft.txt").write_text("approved changes", encoding="utf-8")
+    (root / "review-notes.txt").write_text("review notes", encoding="utf-8")
     transport.enqueue(
         tool_response(
-            protocol, read_call("review", "review.txt"), read_call("review_again", "review.txt"),
-            read_call("free", "guide.txt"), write_call("revise", "report.txt", "revised"),
+            protocol, read_call("draft", "review-draft.txt"), read_call("draft_again", "review-draft.txt"),
+            read_call("notes", "review-notes.txt"), read_call("free", "guide.txt"),
+            write_call("revise", "report.txt", "revised"),
             command_call("verify", "cat report.txt"),
         ),
         text_response(protocol, "Revised the report."),
     )
-    decisions: dict[str, PermissionResolution] = {"review": "allow_session", "verify": "allow_once"}
+    decisions: list[tuple[str, PermissionResolution]] = [
+        ("draft", "allow_session"), ("notes", "allow_once"), ("verify", "allow_once"),
+    ]
     pending: PermissionRequested | None = None
     guide_read = False
     prompt = "Review twice, revise the report and check it."
@@ -104,18 +108,20 @@ async def revise_after_concurrent_reads(agent: LLMClient, transport: RecordingTr
         async for event in stream:
             if isinstance(event, PermissionRequested):
                 assert pending is None, "Two permission requests are outstanding"
-                assert event.call_id in decisions, event
+                assert decisions and event.call_id == decisions[0][0], event
                 pending = event
             elif isinstance(event, ToolFinished) and event.call_id == "free":
                 assert event.result.output == "1\tProject guide"
                 guide_read = True
             # An independent read can finish while its siblings wait for the first decision.
             if pending is not None and guide_read:
-                agent.resolve_permission(pending.request_id, decisions.pop(pending.call_id))
+                _, decision = decisions.pop(0)
+                agent.resolve_permission(pending.request_id, decision)
                 pending = None
     assert not decisions and isinstance(event, TurnFinished) and event.reason == "completed"
     results = dict(result_pairs(protocol, transport.requests[-1]))
-    assert results["review"]["output"] == results["review_again"]["output"] == "1\tapproved changes"
+    assert results["draft"]["output"] == results["draft_again"]["output"] == "1\tapproved changes"
+    assert results["notes"]["output"] == "1\treview notes"
     assert results["verify"]["output"].endswith("\nrevised")
 
 

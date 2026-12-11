@@ -44,11 +44,13 @@ async def test_permission_choices_and_mode_switches_in_one_app(permission_projec
             assert app.focused is prompt
 
         async def cancel_turn() -> None:
+            previous_outcomes = len(app.query(".turn-outcome"))
             await pilot.press("ctrl+c")
             with suppress(WorkerCancelled):
                 await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
             await pilot.pause()
-            assert "Cancelled after" in screen_text(app) and app.focused is prompt
+            [outcome] = list(app.query(".turn-outcome").results(Static))[previous_outcomes:]
+            assert str(outcome.content).startswith("Cancelled after ") and app.focused is prompt
 
         assert mode.content == "bypassPermissions" and mode.has_class("warning")
         assert "bypassPermissions" in screen_text(app)
