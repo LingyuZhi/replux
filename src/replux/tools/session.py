@@ -21,6 +21,11 @@ class SessionDirectory:
             self._path = Path(tempfile.mkdtemp(prefix="replux-"))
         return self._path
 
+    @property
+    def existing_path(self) -> Path | None:
+        """Return the directory path if already created, without creating one."""
+        return self._path
+
     def create_log(self) -> Path:
         descriptor, name = tempfile.mkstemp(prefix="command-", suffix=".log", dir=self.path)
         os.close(descriptor)

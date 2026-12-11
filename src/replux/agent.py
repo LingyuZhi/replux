@@ -26,7 +26,7 @@ from replux.llm import (
     ProtocolAdapter, ToolCall,
 )
 from replux.permissions import (
-    DEFAULT_PERMISSION_MODE, PermissionChecker, PermissionMode, validate_permission_mode,
+    DEFAULT_PERMISSION_MODE, PathSandbox, PermissionChecker, PermissionMode, validate_permission_mode,
 )
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
@@ -49,6 +49,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         tools: ToolRegistry,
         *,
         permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
+        permissions: PermissionChecker | None = None,
     ) -> None:
         self._adapter = adapter
         self._tools = tools
@@ -58,8 +59,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._closing: asyncio.Task[None] | None = None
         self._mode: AgentMode = "work"
         self._permission_mode: PermissionMode = validate_permission_mode(permission_mode)
-        self._permissions = PermissionChecker()
-        self._context: list[ContextItem] = [adapter.user_message(session_environment(Path.cwd()))]
+        root = tools.root if tools.root is not None else Path.cwd()
+        self._permissions = (
+            permissions
+            if permissions is not None
+            else PermissionChecker(PathSandbox(root, session=tools.session))
+        )
+        self._context: list[ContextItem] = [adapter.user_message(session_environment(root))]
         self._turn_id = 0
 
     def _require_idle(self, busy_message: str) -> None:
@@ -361,20 +367,25 @@ def create_agent(
     bash: str | None = None,
     ripgrep: str | None = None,
     permission_mode: PermissionMode | None = None,
+    allowed_paths: Sequence[Path | str] = (),
 ) -> Agent[MessageParam] | Agent[ResponseInputItemParam]:
     """Assemble an Agent; relative tool paths start at the current (startup) directory."""
+    root = Path.cwd()
     resolved_mode = DEFAULT_PERMISSION_MODE if permission_mode is None else validate_permission_mode(permission_mode)
-    registry = create_default_registry(Path.cwd(), bash=bash, ripgrep=ripgrep)
+    registry = create_default_registry(root, bash=bash, ripgrep=ripgrep)
+    checker = PermissionChecker(PathSandbox(root, allowed_paths=allowed_paths, session=registry.session))
     if config.protocol == "anthropic":
         return Agent(
             AnthropicAdapter(config, transport=transport),
             registry,
             permission_mode=resolved_mode,
+            permissions=checker,
         )
     if config.protocol == "openai":
         return Agent(
             OpenAIAdapter(config, transport=transport),
             registry,
             permission_mode=resolved_mode,
+            permissions=checker,
         )
     raise ValueError("Unsupported protocol; expected anthropic or openai.")

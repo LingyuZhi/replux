@@ -5,6 +5,7 @@ import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from dataclasses import dataclass
 import json
+from pathlib import Path
 from types import TracebackType
 from typing import Generic, Literal, Self, TypeVar, cast
 
@@ -490,10 +491,16 @@ def create_client(
     bash: str | None = None,
     ripgrep: str | None = None,
     permission_mode: PermissionMode | None = None,
+    allowed_paths: Sequence[Path | str] = (),
 ) -> LLMClient:
     """Keep the original assembly entry point forwarding to the same Agent implementation."""
     from replux.agent import create_agent
 
     return create_agent(
-        config, transport=transport, bash=bash, ripgrep=ripgrep, permission_mode=permission_mode,
+        config,
+        transport=transport,
+        bash=bash,
+        ripgrep=ripgrep,
+        permission_mode=permission_mode,
+        allowed_paths=allowed_paths,
     )

@@ -26,7 +26,7 @@ def create_default_registry(
 ) -> ToolRegistry:
     """Register the built-in tools; relative tool paths start at root."""
     session = SessionDirectory()
-    registry = ToolRegistry(session)
+    registry = ToolRegistry(session, root=root)
     registry.register(ReadFileTool(root))
     registry.register(WriteFileTool(root))
     registry.register(EditFileTool(root))

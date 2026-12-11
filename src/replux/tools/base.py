@@ -6,6 +6,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from functools import partial
 import json
+from pathlib import Path
 import re
 import threading
 from typing import Any, Generic, Literal, TypeVar, get_args
@@ -114,10 +115,11 @@ class ToolDefinition:
 class ToolRegistry:
     """Tools available to the model, registered at startup and read-only afterwards."""
 
-    def __init__(self, session: SessionDirectory | None = None) -> None:
+    def __init__(self, session: SessionDirectory | None = None, *, root: Path | None = None) -> None:
         self._tools: dict[str, Tool[Any]] = {}
         self._definitions: list[ToolDefinition] = []
         self.session = session
+        self.root = root
 
     def register(self, tool: Tool[Any]) -> None:
         if not isinstance(tool.name, str) or not _TOOL_NAME.fullmatch(tool.name):
