@@ -17,13 +17,14 @@ from textual.events import Click, Key
 from textual.message import Message
 from textual.timer import Timer
 from textual.worker import WorkerCancelled
-from textual.widgets import Collapsible, Static, TextArea
+from textual.widgets import Collapsible, OptionList, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta,
-    ToolFinished, ToolStarted, TurnFinished, TurnReason,
+    AgentEvent, AgentFailed, AgentNotification, PermissionRequested, PlanCompleted, ReplyCompleted,
+    StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
+from replux.permission_panel import PermissionPanel
 from replux.permissions import DEFAULT_PERMISSION_MODE, PERMISSION_MODES, PermissionMode, validate_permission_mode
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
@@ -398,6 +399,7 @@ class RepluxApp(App[None]):
         self._generating = False
         self._cancelling = False
         self._reply_task: asyncio.Task[None] | None = None
+        self._permission_panel: PermissionPanel | None = None
 
     def compose(self) -> ComposeResult:
         with Vertical(id="composer"):
@@ -420,6 +422,39 @@ class RepluxApp(App[None]):
     def on_mount(self) -> None:
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
+
+    def on_key(self, event: Key) -> None:
+        panel = self._permission_panel
+        if panel is None:
+            return
+        if self.focused is panel.choices and event.key == "pageup":
+            self.query_one(TranscriptScroll).scroll_page_up()
+        elif self.focused is panel.choices and event.key == "pagedown":
+            self.query_one(TranscriptScroll).scroll_page_down()
+        elif event.key == "escape" or event.key.isdecimal():
+            index = panel.request.allowed_decisions.index("deny") if event.key == "escape" else int(event.key) - 1
+            if 0 <= index < panel.choices.option_count:
+                panel.choices.highlighted = index
+                panel.choices.action_select()
+        else:
+            return
+        event.stop()
+        event.prevent_default()
+
+    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        panel = self._permission_panel
+        if panel is not None and event.option_list is panel.choices:
+            request = panel.request
+            self._agent.resolve_permission(request.request_id, request.allowed_decisions[event.option_index])
+            self._dismiss_permission()
+            self._show_activity("Working…")
+
+    def _dismiss_permission(self) -> None:
+        if self._permission_panel is not None:
+            self._permission_panel.remove()
+            self._permission_panel = None
+            self.query_one("#prompt-entry").display = True
+            self.query_one("#prompt", TextArea).focus()
 
     def action_submit_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)
@@ -495,6 +530,7 @@ class RepluxApp(App[None]):
             self._cancelling = True
             self.query_one(TurnActivity).show_action("Cancelling…")
             self._agent.cancel()
+            self._dismiss_permission()
 
     def _follow_transcript(self) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -503,7 +539,7 @@ class RepluxApp(App[None]):
             transcript.anchor()
 
     def _show_activity(self, action: str) -> None:
-        if not self._cancelling:
+        if not self._cancelling and self._permission_panel is None:
             self.query_one(TurnActivity).show_action(action)
 
     @work(name="reply", description="Stream the current reply")
@@ -529,6 +565,7 @@ class RepluxApp(App[None]):
             self._generating = False
             self._cancelling = False
             if self.is_running:
+                self._dismiss_permission()
                 self.query_one(TurnActivity).stop()
 
     async def _show_reply(self, user_input: str) -> None:
@@ -609,6 +646,14 @@ class RepluxApp(App[None]):
                     )
                 else:
                     thinking.update(thinking_text)
+            elif isinstance(event, PermissionRequested):
+                if not self._cancelling:
+                    panel = self._permission_panel = PermissionPanel(event)
+                    self.query_one("#prompt-entry").display = False
+                    self.query_one(TurnActivity).show_action("Waiting for permission…")
+                    await self.query_one("#composer").mount(panel)
+                    if self._permission_panel is panel:
+                        panel.choices.focus()
             elif isinstance(event, ToolStarted):
                 await update_reply(complete=True)
                 view = ToolCallView(event.name, event.arguments)
