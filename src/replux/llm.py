@@ -492,6 +492,9 @@ def create_client(
     ripgrep: str | None = None,
     permission_mode: PermissionMode | None = None,
     allowed_paths: Sequence[Path | str] = (),
+    user_path: Path | None = None,
+    project_path: Path | None = None,
+    local_path: Path | None = None,
 ) -> LLMClient:
     """Keep the original assembly entry point forwarding to the same Agent implementation."""
     from replux.agent import create_agent
@@ -503,4 +506,7 @@ def create_client(
         ripgrep=ripgrep,
         permission_mode=permission_mode,
         allowed_paths=allowed_paths,
+        user_path=user_path,
+        project_path=project_path,
+        local_path=local_path,
     )

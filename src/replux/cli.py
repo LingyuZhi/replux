@@ -14,7 +14,12 @@ from replux.tui import RepluxApp
 
 
 def create_app(
-    argv: Sequence[str] | None = None, *, transport: httpx.AsyncBaseTransport | None = None
+    argv: Sequence[str] | None = None,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    user_path: Path | None = None,
+    project_path: Path | None = None,
+    local_path: Path | None = None,
 ) -> RepluxApp:
     parser = argparse.ArgumentParser(prog="replux", description="Replux terminal AI assistant")
     parser.add_argument("--config", type=Path, help="Configuration file (default: ~/.replux/config.yaml)")
@@ -30,18 +35,19 @@ def create_app(
         config = load_config(args.config)
         bash = require_bash()
         ripgrep = require_ripgrep()
-    except (ConfigError, BashNotFound, RipgrepNotFound) as error:
-        parser.error(str(error))
-    return RepluxApp(
-        create_agent(
+        agent = create_agent(
             config,
             transport=transport,
             bash=bash,
             ripgrep=ripgrep,
             permission_mode=permission_mode,
-        ),
-        model=config.model,
-    )
+            user_path=user_path,
+            project_path=project_path,
+            local_path=local_path,
+        )
+    except (ConfigError, BashNotFound, RipgrepNotFound) as error:
+        parser.error(str(error))
+    return RepluxApp(agent, model=config.model)
 
 
 def main() -> None:

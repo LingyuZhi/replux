@@ -12,6 +12,48 @@ DEFAULT_PERMISSION_MODE: PermissionMode = "bypassPermissions"
 
 PermissionEffect = Literal["allow", "deny", "ask"]
 PermissionLayer = Literal["dangerous_command", "path_sandbox", "rule", "mode", "auto_classifier"]
+RuleScope = Literal["session", "local", "project", "user"]
+
+
+@dataclass(frozen=True)
+class PermissionLayerConfig:
+    """Validated permission settings loaded from one configuration layer."""
+
+    mode: PermissionMode | None = None
+    allowed_paths: tuple[str, ...] = ()
+    allow: tuple[str, ...] = ()
+    ask: tuple[str, ...] = ()
+    deny: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PermissionsConfig:
+    """Three persisted permission layers loaded at startup."""
+
+    user: PermissionLayerConfig = PermissionLayerConfig()
+    project: PermissionLayerConfig = PermissionLayerConfig()
+    local: PermissionLayerConfig = PermissionLayerConfig()
+
+    @property
+    def default_mode(self) -> PermissionMode | None:
+        if self.local.mode is not None:
+            return self.local.mode
+        if self.project.mode is not None:
+            return self.project.mode
+        return self.user.mode
+
+    @property
+    def allowed_paths(self) -> tuple[str, ...]:
+        return (*self.user.allowed_paths, *self.project.allowed_paths, *self.local.allowed_paths)
+
+
+@dataclass(frozen=True)
+class RuleMatch:
+    """Winning rule verdict produced by the four-layer RuleEngine."""
+
+    effect: PermissionEffect
+    scope: RuleScope
+    rule: str
 
 
 @dataclass(frozen=True)

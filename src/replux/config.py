@@ -1,4 +1,4 @@
-"""Read one provider configuration at startup."""
+"""Read provider and layered permissions configurations at startup."""
 
 from collections.abc import Hashable
 from dataclasses import dataclass, field
@@ -10,9 +10,18 @@ from urllib.parse import urlsplit
 from anthropic.types import ThinkingConfigParam
 import yaml
 
+from replux.permissions.rules import parse_rule
+from replux.permissions.types import (
+    PERMISSION_MODES,
+    PermissionLayerConfig,
+    PermissionMode,
+    PermissionsConfig,
+)
+
 
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 128_000
 ThinkingEffort = Literal["low", "medium", "high", "xhigh", "max"]
+_PERMISSIONS_FIELDS = frozenset({"mode", "allowed_paths", "allow", "ask", "deny"})
 
 
 class ConfigError(ValueError):
@@ -167,3 +176,131 @@ def _required_string(values: dict[str, object], name: str) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{name} must be a non-empty string.")
     return value
+
+
+def load_permissions_config(
+    root: Path | None = None,
+    *,
+    user_path: Path | None = None,
+    project_path: Path | None = None,
+    local_path: Path | None = None,
+) -> PermissionsConfig:
+    """Load and strictly validate user, project, and local YAML permission layers."""
+    base = root if root is not None else Path.cwd()
+    selected_user = user_path if user_path is not None else Path.home() / ".replux" / "permissions.yaml"
+    selected_project = project_path if project_path is not None else base / ".replux" / "permissions.yaml"
+    selected_local = local_path if local_path is not None else base / ".replux" / "permissions.local.yaml"
+    return PermissionsConfig(
+        user=_load_permission_layer(selected_user, scope="user"),
+        project=_load_permission_layer(selected_project, scope="project"),
+        local=_load_permission_layer(selected_local, scope="local"),
+    )
+
+
+def _load_permission_layer(path: Path, *, scope: Literal["user", "project", "local"]) -> PermissionLayerConfig:
+    try:
+        with path.open(encoding="utf-8") as source:
+            loader = _UniqueKeyLoader(source)
+            try:
+                node = loader.get_single_node()
+                if node is None:
+                    return PermissionLayerConfig()
+                values = loader.construct_document(node)
+            finally:
+                loader.dispose()
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ConfigError(
+                f"Cannot read the {scope} permissions configuration file. Check the path, permissions, and UTF-8 encoding."
+            ) from None
+        return PermissionLayerConfig()
+    except (OSError, UnicodeError):
+        raise ConfigError(
+            f"Cannot read the {scope} permissions configuration file. Check the path, permissions, and UTF-8 encoding."
+        ) from None
+    except ConfigError as error:
+        raise ConfigError(f"Invalid {scope} permissions configuration: {error}") from None
+    except (yaml.YAMLError, ValueError, KeyError, IndexError):
+        raise ConfigError(f"Invalid {scope} permissions configuration: not valid YAML.") from None
+
+    if not isinstance(values, dict):
+        raise ConfigError(f"Invalid {scope} permissions configuration: must be a YAML mapping.")
+    if values.keys() - _PERMISSIONS_FIELDS:
+        supported = ", ".join(sorted(_PERMISSIONS_FIELDS))
+        raise ConfigError(
+            f"Invalid {scope} permissions configuration: contains unknown fields. Supported fields: {supported}."
+        )
+
+    mode: PermissionMode | None = None
+    if "mode" in values:
+        raw_mode = values["mode"]
+        if not isinstance(raw_mode, str) or raw_mode not in PERMISSION_MODES:
+            expected = ", ".join(PERMISSION_MODES)
+            raise ConfigError(f"Invalid {scope} permissions configuration: mode must be one of: {expected}.")
+        mode = raw_mode
+
+    allowed_paths = _allowed_paths_list(values, scope=scope)
+    allow = _rule_list(values, "allow", scope=scope)
+    ask = _rule_list(values, "ask", scope=scope)
+    deny = _rule_list(values, "deny", scope=scope)
+    return PermissionLayerConfig(
+        mode=mode,
+        allowed_paths=allowed_paths,
+        allow=allow,
+        ask=ask,
+        deny=deny,
+    )
+
+
+def _raw_string_list(
+    values: dict[str, object],
+    field_name: str,
+    *,
+    scope: Literal["user", "project", "local"],
+) -> list[str]:
+    if field_name not in values:
+        return []
+    raw = values[field_name]
+    if not isinstance(raw, list):
+        raise ConfigError(f"Invalid {scope} permissions configuration: {field_name} must be a list of strings.")
+    items: list[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            raise ConfigError(f"Invalid {scope} permissions configuration: {field_name} must be a list of strings.")
+        items.append(item)
+    return items
+
+
+def _allowed_paths_list(
+    values: dict[str, object],
+    *,
+    scope: Literal["user", "project", "local"],
+) -> tuple[str, ...]:
+    items = _raw_string_list(values, "allowed_paths", scope=scope)
+    for item in items:
+        if not item.strip():
+            raise ConfigError(
+                f"Invalid {scope} permissions configuration: allowed_paths entries must be non-empty strings."
+            )
+        if "\x00" in item:
+            raise ConfigError(
+                f"Invalid {scope} permissions configuration: allowed_paths entries must not contain NUL bytes."
+            )
+    return tuple(items)
+
+
+def _rule_list(
+    values: dict[str, object],
+    field_name: str,
+    *,
+    scope: Literal["user", "project", "local"],
+) -> tuple[str, ...]:
+    items = _raw_string_list(values, field_name, scope=scope)
+    for item in items:
+        try:
+            parse_rule(item)
+        except ValueError:
+            raise ConfigError(
+                f"Invalid {scope} permissions configuration: {field_name} contains an invalid rule."
+            ) from None
+    return tuple(items)

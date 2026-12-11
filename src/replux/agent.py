@@ -14,7 +14,7 @@ from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
-from replux.config import ProviderConfig
+from replux.config import ProviderConfig, load_permissions_config
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
@@ -26,7 +26,7 @@ from replux.llm import (
     ProtocolAdapter, ToolCall,
 )
 from replux.permissions import (
-    DEFAULT_PERMISSION_MODE, PathSandbox, PermissionChecker, PermissionMode, validate_permission_mode,
+    DEFAULT_PERMISSION_MODE, PathSandbox, PermissionChecker, PermissionMode, RuleEngine, validate_permission_mode,
 )
 from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
@@ -368,12 +368,35 @@ def create_agent(
     ripgrep: str | None = None,
     permission_mode: PermissionMode | None = None,
     allowed_paths: Sequence[Path | str] = (),
+    user_path: Path | None = None,
+    project_path: Path | None = None,
+    local_path: Path | None = None,
 ) -> Agent[MessageParam] | Agent[ResponseInputItemParam]:
     """Assemble an Agent; relative tool paths start at the current (startup) directory."""
+    if isinstance(allowed_paths, (str, bytes, Path)):
+        raise TypeError("allowed_paths must be a sequence of paths, not a single string or Path.")
     root = Path.cwd()
-    resolved_mode = DEFAULT_PERMISSION_MODE if permission_mode is None else validate_permission_mode(permission_mode)
+    permissions_config = load_permissions_config(
+        root,
+        user_path=user_path,
+        project_path=project_path,
+        local_path=local_path,
+    )
+    resolved_mode = (
+        validate_permission_mode(permission_mode)
+        if permission_mode is not None
+        else permissions_config.default_mode
+        if permissions_config.default_mode is not None
+        else DEFAULT_PERMISSION_MODE
+    )
     registry = create_default_registry(root, bash=bash, ripgrep=ripgrep)
-    checker = PermissionChecker(PathSandbox(root, allowed_paths=allowed_paths, session=registry.session))
+    sandbox = PathSandbox(
+        root,
+        allowed_paths=(*permissions_config.allowed_paths, *allowed_paths),
+        session=registry.session,
+    )
+    rules = RuleEngine.from_config(root, permissions_config)
+    checker = PermissionChecker(sandbox, rules)
     if config.protocol == "anthropic":
         return Agent(
             AnthropicAdapter(config, transport=transport),
