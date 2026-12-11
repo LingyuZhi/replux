@@ -31,6 +31,7 @@ from replux.permissions import (
     PermissionDecision, PermissionMode, PermissionResolution, RuleEngine, validate_permission_mode,
     validate_permission_resolution,
 )
+from replux.permissions.classifier import AutoClassifier
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import assembleAPIPayload, mode_reminder
@@ -153,6 +154,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         step = 0
         reason: TurnReason = "step_limit"
         pending_usage: StepCacheUsage | None = None
+        classifier = AutoClassifier(user_input, self._adapter.classifier_text)
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
             uncommitted = [
@@ -213,7 +215,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
                 try:
-                    batch = self._run_batch(response.tool_calls, results, durations, pending)
+                    batch = self._run_batch(response.tool_calls, results, durations, pending, classifier)
                     async with aclosing(batch) as tool_events:
                         async for tool_event in tool_events:
                             if isinstance(tool_event, ToolFinished):
@@ -274,12 +276,15 @@ class Agent(LLMClient, Generic[ContextItem]):
             or (self._turn is not None and self._turn.cancel_requested)
         )
 
-    async def _check_permission(self, prepared: PreparedToolCall, owner: asyncio.Task[object]) -> PermissionDecision:
+    async def _check_permission(
+        self, prepared: PreparedToolCall, owner: asyncio.Task[object], classifier: AutoClassifier,
+    ) -> PermissionDecision:
         decision = await self._permissions.check(
             prepared.name,
             prepared.params,
             category=prepared.category,
             mode=self._permission_mode,
+            classifier=classifier,
         )
         if self._is_turn_cancelling(owner):
             raise asyncio.CancelledError
@@ -295,12 +300,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         ready: asyncio.Event,
         owner: asyncio.Task[object],
+        classifier: AutoClassifier,
     ) -> ToolResult | None:
         async with self._hitl_lock:
             if self._is_turn_cancelling(owner):
                 raise asyncio.CancelledError
             if self._rules_version != rules_version:
-                decision = await self._check_permission(prepared, owner)
+                decision = await self._check_permission(prepared, owner, classifier)
                 if decision.effect == "allow":
                     return None
                 if decision.effect == "deny":
@@ -359,6 +365,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         results: dict[str, ToolResult],
         durations: dict[str, float],
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
+        classifier: AutoClassifier,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         ready = asyncio.Event()
@@ -377,14 +384,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):
+                    awaiting_permission = True
                     rules_version = self._rules_version
-                    decision = await self._check_permission(prepared, owner)
+                    decision = await self._check_permission(prepared, owner, classifier)
                     if decision.effect == "deny":
                         prepared = self._permission_denied(decision.layer, decision.reason, decision.reason)
                     elif decision.effect == "ask":
-                        awaiting_permission = True
                         denied = await self._await_permission(
-                            call, prepared, summary, decision, rules_version, pending, ready, owner,
+                            call, prepared, summary, decision, rules_version, pending, ready, owner, classifier,
                         )
                         if denied is not None:
                             prepared = denied
@@ -392,7 +399,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
             except asyncio.CancelledError:
                 reason = (
-                    "Not run because the user cancelled while awaiting permission confirmation."
+                    "Not run because the user cancelled while waiting for permission."
                     if awaiting_permission
                     else "Not run because the user cancelled before tool preparation finished."
                 )

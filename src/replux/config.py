@@ -63,6 +63,7 @@ class ProviderConfig:
     thinking: ThinkingConfigParam | None = None
     thinking_effort: ThinkingEffort | None = None
     name: str | None = None
+    classifier_model: str | None = None
 
 
 def load_config(path: Path | None = None) -> ProviderConfig:
@@ -91,9 +92,8 @@ def load_config(path: Path | None = None) -> ProviderConfig:
         if not isinstance(values, dict):
             raise ConfigError("Each provider must be a YAML mapping.")
         name = _required_string(values, "name")
-    allowed = {"protocol", "model", "base_url", "api_key", "max_output_tokens", "timeout_seconds", "thinking"}
-    if name is not None:
-        allowed = {"name", "protocol", "model", "base_url", "api_key", "thinking"}
+    allowed = {"protocol", "model", "classifier_model", "base_url", "api_key", "thinking"}
+    allowed.update({"name"} if name is not None else {"max_output_tokens", "timeout_seconds"})
     if values.keys() - allowed:
         raise ConfigError(f"Configuration contains unknown fields. Supported fields: {', '.join(sorted(allowed))}.")
 
@@ -101,6 +101,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     if protocol not in {"anthropic", "openai"}:
         raise ConfigError("protocol must be anthropic or openai.")
     model = _required_string(values, "model")
+    classifier_model = _required_string(values, "classifier_model") if "classifier_model" in values else None
     base_url = _required_string(values, "base_url")
     api_key = _required_string(values, "api_key")
     if api_key != api_key.strip() or any(not 32 <= ord(char) < 127 for char in api_key):
@@ -149,7 +150,10 @@ def load_config(path: Path | None = None) -> ProviderConfig:
             if protocol == "openai":
                 raise ConfigError("OpenAI thinking must be auto, low, medium, high, xhigh, or max; Anthropic configuration mappings are not supported.")
             thinking = _thinking_config(value, max_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
-    return ProviderConfig(protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name)
+    return ProviderConfig(
+        protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
+        classifier_model=classifier_model,
+    )
 
 
 def _thinking_config(value: object, max_tokens: int) -> ThinkingConfigParam:

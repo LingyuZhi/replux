@@ -24,6 +24,22 @@ PROVIDERS_YAML = "providers:\n  - name: example\n" + "".join(
 )
 
 
+@pytest.mark.parametrize(("document", "indent"), [(VALID_YAML, ""), (PROVIDERS_YAML, "    ")], ids=["flat", "providers"])
+def test_optional_classifier_model(tmp_path: Path, document: str, indent: str) -> None:
+    path = tmp_path / "provider.yaml"
+    path.write_text(document, encoding="utf-8")
+    assert load_config(path).classifier_model is None
+
+    path.write_text(document + f"{indent}classifier_model: fast-model\n", encoding="utf-8")
+    assert load_config(path).classifier_model == "fast-model"
+
+    for invalid in ("null", "'  '", "42", "[test-secret-never-display]"):
+        path.write_text(document + f"{indent}classifier_model: {invalid}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match="classifier_model must be a non-empty string") as caught:
+            load_config(path)
+        assert "test-secret-never-display" not in str(caught.value)
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("effort", ["", "auto", "low", "medium", "high", "xhigh", "max"])
 async def test_active_provider_and_thinking_effort_reach_sdk_request(

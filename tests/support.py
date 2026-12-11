@@ -227,9 +227,9 @@ def responses_events(*, refusal: bool = False, text: str | None = None) -> list[
 
 
 def thinking_events(
-    chunks: tuple[str, ...] = ("先分析\n", "再回答"), *, redacted_only: bool = False,
+    chunks: tuple[str, ...] = ("先分析\n", "再回答"), *, redacted_only: bool = False, text: str | None = None,
 ) -> list[dict[str, Any]]:
-    events = reply_events()
+    events = reply_events(text=text)
     text_index = 1 if redacted_only else 2
     for event in events:
         if "index" in event:

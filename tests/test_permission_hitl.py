@@ -67,12 +67,12 @@ from tests.test_tool_batch import batch_events, read_call, result_pairs
         ("acceptEdits", "write", "none", "allow", "mode", False),
         ("acceptEdits", "execute", "none", "ask", "mode", True),
         ("acceptEdits", "write", "deny", "deny", "rule", False),
-        # auto adopts allow/ask rules; otherwise allows read/write and asks execute (until classifier)
+        # A standalone checker without a classifier asks for unmatched commands in auto mode.
         ("auto", "execute", "allow", "allow", "rule", False),
         ("auto", "write", "ask", "ask", "rule", True),
         ("auto", "read", "none", "allow", "mode", False),
         ("auto", "write", "none", "allow", "mode", False),
-        ("auto", "execute", "none", "ask", "mode", True),
+        ("auto", "execute", "none", "ask", "auto_classifier", True),
         ("auto", "execute", "deny", "deny", "rule", False),
     ],
 )

@@ -3,7 +3,8 @@
 from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
-from dataclasses import dataclass
+from contextlib import aclosing
+from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from types import TracebackType
@@ -16,7 +17,7 @@ import openai
 from openai.types.responses import FunctionToolParam, Response
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
-from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig
+from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
 from replux.event_stream import ReplyStream
 from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
@@ -29,6 +30,7 @@ from replux.tools import ToolDefinition, ToolResult
 StreamEvent = AgentEvent
 ContextItem = TypeVar("ContextItem")
 AgentMode = Literal["work", "plan"]
+CLASSIFIER_MAX_OUTPUT_TOKENS = 128
 
 
 @dataclass(frozen=True)
@@ -222,11 +224,12 @@ class LLMClient(ABC):
 class ProtocolAdapter(ABC, Generic[ContextItem]):
     """Make single model requests in one protocol's native context format."""
 
+    _config: ProviderConfig
+
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
         """Return the native context item for one user input."""
 
-    @abstractmethod
     def stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None = None,
@@ -235,6 +238,35 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
 
         Tool definitions stay in every request; tools_allowed controls whether the model may call them.
         """
+        return self._stream_response(context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt)
+
+    async def classifier_text(self, instructions: str, user_message: str) -> str:
+        """Return only the completed text of an isolated tool-free classification request."""
+        request = self._stream_response(
+            [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, classifier=True,
+        )
+        async with aclosing(request) as stream:
+            async for event in stream:
+                if isinstance(event, ModelResponse):
+                    if event.tool_calls or event.stop_reason == "refusal":
+                        raise IncompleteReplyError("The classifier did not return a text decision.")
+                    return event.text
+        raise IncompleteReplyError("The classifier response did not finish.")
+
+    def _request_config(self, classifier: bool) -> ProviderConfig:
+        if not classifier:
+            return self._config
+        return replace(
+            self._config, model=self._config.classifier_model or self._config.model,
+            max_output_tokens=CLASSIFIER_MAX_OUTPUT_TOKENS, thinking=None, thinking_effort=None,
+        )
+
+    @abstractmethod
+    def _stream_response(
+        self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
+        system_prompt: str | None, classifier: bool = False,
+    ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
+        """Stream one provider response using the request's generation settings."""
 
     @abstractmethod
     def tool_results(self, results: Sequence[tuple[ToolCall, ToolResult]]) -> list[ContextItem]:
@@ -263,10 +295,11 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}
 
-    async def stream_response(
+    async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None = None,
+        system_prompt: str | None, classifier: bool = False,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
+        config = self._request_config(classifier)
         try:
             content: list[ContentBlock] = []
             arguments: dict[int, list[str]] = {}
@@ -280,13 +313,13 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             ]
             official_api = str(self._sdk.base_url).rstrip("/") == "https://api.anthropic.com"
             async with await self._sdk.messages.create(
-                model=self._config.model,
-                max_tokens=self._config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
+                model=config.model,
+                max_tokens=config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
                 messages=context,
-                cache_control={"type": "ephemeral"} if official_api else omit,
+                cache_control={"type": "ephemeral"} if official_api and not classifier else omit,
                 system=system_prompt if system_prompt is not None else omit,
-                thinking=self._config.thinking if self._config.thinking is not None else omit,
-                output_config={"effort": self._config.thinking_effort} if self._config.thinking_effort is not None else omit,
+                thinking=config.thinking if config.thinking is not None else omit,
+                output_config={"effort": config.thinking_effort} if config.thinking_effort is not None else omit,
                 tools=definitions or omit,
                 tool_choice={"type": "none"} if definitions and not tools_allowed else omit,
                 stream=True,
@@ -362,7 +395,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             )
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
-            raise _request_error(error, thinking=self._config.thinking is not None or self._config.thinking_effort is not None) from error
+            raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
 
     def tool_results(self, results: Sequence[tuple[ToolCall, ToolResult]]) -> list[MessageParam]:
         # The status inside the JSON text is authoritative; is_error only marks non-success for the API.
@@ -393,10 +426,15 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
     def user_message(self, user_input: str) -> ResponseInputItemParam:
         return {"role": "user", "content": user_input}
 
-    async def stream_response(
+    async def _stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None = None,
+        system_prompt: str | None, classifier: bool = False,
     ) -> AsyncGenerator[ResponseEvent[ResponseInputItemParam], None]:
+        config = self._request_config(classifier)
+        effort: ThinkingEffort | Literal["none"] | None = config.thinking_effort
+        # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
+        if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
+            effort = "none"
         try:
             arguments: dict[int, list[str]] = {}
             final: Response | None = None
@@ -408,9 +446,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 for tool in tools
             ]
             async with await self._sdk.responses.create(
-                model=self._config.model,
-                max_output_tokens=self._config.max_output_tokens if self._config.max_output_tokens is not None else openai.omit,
-                reasoning={"effort": self._config.thinking_effort} if self._config.thinking_effort is not None else openai.omit,
+                model=config.model,
+                max_output_tokens=config.max_output_tokens if config.max_output_tokens is not None else openai.omit,
+                reasoning={"effort": effort} if effort is not None else openai.omit,
                 input=context,
                 instructions=system_prompt if system_prompt is not None else openai.omit,
                 tools=definitions or openai.omit,
@@ -459,6 +497,8 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 elif item.type == "message":
                     if item.status != "completed":
                         raise IncompleteReplyError("Reply incomplete: the reply text is unfinished.")
+                    if classifier and any(part.type == "refusal" for part in item.content):
+                        raise IncompleteReplyError("The classifier did not return a text decision.")
                 elif item.type != "reasoning":
                     raise IncompleteReplyError("Reply incomplete: tool requests are not supported.")
             usage = final.usage
@@ -476,7 +516,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             )
         except (openai.APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
-            raise _request_error(error, thinking=self._config.thinking_effort is not None) from error
+            raise _request_error(error, thinking=config.thinking_effort is not None) from error
 
     def tool_results(self, results: Sequence[tuple[ToolCall, ToolResult]]) -> list[ResponseInputItemParam]:
         return [

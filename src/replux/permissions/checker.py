@@ -2,13 +2,16 @@
 
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from replux.permissions.dangerous import DangerousCommandDetector
 from replux.permissions.rules import RuleEngine
 from replux.permissions.sandbox import PathSandbox
 from replux.permissions.types import PermissionDecision, PermissionMode, validate_permission_mode
 from replux.tools.base import ToolCategory
+
+if TYPE_CHECKING:
+    from replux.permissions.classifier import AutoClassifier
 
 
 class PermissionChecker:
@@ -38,6 +41,7 @@ class PermissionChecker:
         *,
         category: ToolCategory,
         mode: PermissionMode,
+        classifier: "AutoClassifier | None" = None,
     ) -> PermissionDecision:
         validated_mode = validate_permission_mode(mode)
         if tool_name == "run_command":
@@ -121,9 +125,16 @@ class PermissionChecker:
                 reason=f"Allowed {category} operation in {validated_mode} mode.",
                 layer="mode",
             )
+        suggested_rule = self._rules.exact_rule(tool_name, params)
+        if validated_mode == "auto" and tool_name == "run_command" and category == "execute":
+            if classifier is None:
+                return PermissionDecision(
+                    "ask", "No command classifier is available for this Turn.", "auto_classifier", suggested_rule,
+                )
+            return await classifier.classify(self._sandbox.root, tool_name, params, suggested_rule=suggested_rule)
         return PermissionDecision(
             effect="ask",
             reason=f"Confirmation required for {category} operation in {validated_mode} mode.",
             layer="mode",
-            suggested_rule=self._rules.exact_rule(tool_name, params),
+            suggested_rule=suggested_rule,
         )

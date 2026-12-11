@@ -21,6 +21,7 @@ providers:
     base_url: https://api.anthropic.com
     api_key: your-api-key
     model: claude-opus-5-5
+    classifier_model: claude-haiku-4-5-20251001
     thinking: auto
 
   # - name: openai-official
@@ -41,6 +42,12 @@ uv run replux
 `auto`（也可省略）沿用服务端默认行为；其他值只设置推理强度，不指定 token 预算。
 不同模型支持的档位与默认值可能不同。模型拒绝配置时会报错，不自动更换档位或重试。
 思考模式和可见摘要遵循服务端默认设置；配置强度不保证返回可展示的思考内容。
+
+在 `auto` 权限模式中，Replux 会评估未命中权限规则的 `run_command`。
+可在供应商配置中设置 `classifier_model` 选择同一服务商的轻量模型，省略时使用 `model`。
+分类请求最多输出 128 个 token。Anthropic 请求省略 `thinking`，需要无推理分类时请选择默认关闭推理的模型。
+OpenAI 的 GPT-4.1 和 GPT-4o 系列使用无推理请求，其他模型使用 `reasoning.effort: none`。
+模型要求确认、请求失败或返回无效决策时，Replux 会在执行前询问用户。
 
 界面记录中的用户输入使用灰色背景和 `›` 标记。多行输入与 Reply 的续行保持正文对齐；
 Reply 首行使用明亮圆点，空 Reply 不占显示空间。Reply 随生成过程排版为 Markdown，
