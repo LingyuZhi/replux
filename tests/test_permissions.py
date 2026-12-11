@@ -10,7 +10,7 @@ from typing import cast
 import pytest
 
 from replux.agent import create_agent
-from replux.events import ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
+from replux.events import AgentEvent, PermissionRequested, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.llm import create_client
 from replux.permissions import (
     DEFAULT_PERMISSION_MODE,
@@ -226,7 +226,7 @@ def test_dangerous_command_detector_allows_safe_and_repo_level_commands(command:
 async def test_permission_checker_enforces_layer1_across_all_modes_and_ignores_other_tools(
     mode: PermissionMode,
 ) -> None:
-    assert DEFAULT_PERMISSION_MODE == "bypassPermissions"
+    assert DEFAULT_PERMISSION_MODE == "default"
     assert PERMISSION_MODES == ("strict", "default", "acceptEdits", "auto", "bypassPermissions")
     checker = PermissionChecker()
 
@@ -236,17 +236,17 @@ async def test_permission_checker_enforces_layer1_across_all_modes_and_ignores_o
     assert denied.reason
 
     safe_cmd = await checker.check("run_command", {"command": "rm -rf ./dist"}, category="execute", mode=mode)
-    assert safe_cmd.effect == "allow"
+    assert safe_cmd.effect == ("allow" if mode == "bypassPermissions" else "ask")
 
     write_decision = await checker.check(
         "write_file", {"path": "script.sh", "content": "rm -rf /\n"}, category="write", mode=mode,
     )
-    assert write_decision.effect == "allow"
+    assert write_decision.effect == ("allow" if mode in ("acceptEdits", "auto", "bypassPermissions") else "ask")
 
     search_decision = await checker.check(
         "search_content", {"pattern": "rm -rf /", "path": "."}, category="read", mode=mode,
     )
-    assert search_decision.effect == "allow"
+    assert search_decision.effect == ("ask" if mode == "strict" else "allow")
 
     with pytest.raises(ValueError, match="permission mode"):
         await checker.check("read_file", {"path": "a.txt"}, category="read", mode=cast(PermissionMode, "invalid"))
@@ -267,7 +267,7 @@ async def test_agent_permission_mode_switches_orthogonally_and_preserves_context
     ])
     async with create_client(provider_config(protocol), transport=transport) as agent:
         assert str(agent.mode) == "work"
-        assert str(agent.permission_mode) == "bypassPermissions"
+        assert str(agent.permission_mode) == "default"
 
         _ = [event async for event in agent.stream_reply("remember alpha")]
 
@@ -360,7 +360,12 @@ async def test_agent_hard_denies_dangerous_command_skips_later_groups_and_contin
     async with create_agent(
         provider_config(protocol), transport=transport, bash=str(wrapper), permission_mode=mode,
     ) as agent:
-        events = [event async for event in agent.stream_reply("clean up")]
+        events: list[AgentEvent] = []
+        async for event in agent.stream_reply("clean up"):
+            events.append(event)
+            if isinstance(event, PermissionRequested):
+                assert event.call_id == "read_before"
+                agent.resolve_permission(event.request_id, "allow_once")
 
     assert not (tmp_path / "bash-started.txt").exists()
     assert not (tmp_path / "after.txt").exists()
@@ -393,7 +398,9 @@ async def test_agent_allows_safe_project_cleanup_command(
         ControlledSSE(batch_events("anthropic", (command_call("clean", "rm -rf ./dist"),))),
         ControlledSSE(reply_events("anthropic", text="Cleaned dist.")),
     ])
-    async with create_agent(provider_config("anthropic"), transport=transport) as agent:
+    async with create_agent(
+        provider_config("anthropic"), transport=transport, permission_mode="bypassPermissions",
+    ) as agent:
         events = [event async for event in agent.stream_reply("remove dist")]
 
     assert not dist.exists()

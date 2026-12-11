@@ -15,7 +15,7 @@ from textual.widgets import Static, TextArea
 from replux.agent import create_agent
 from replux.cli import create_app
 from replux.config import ConfigError, load_permissions_config
-from replux.events import ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
+from replux.events import AgentEvent, PermissionRequested, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.llm import create_client
 from replux.permissions import (
     PERMISSION_MODES,
@@ -613,8 +613,12 @@ async def test_permission_checker_orders_layer1_layer2_before_layer3_and_hard_de
         assert asked.layer == "rule"
 
     allowed = await checker.check("run_command", {"command": "pytest tests/"}, category="execute", mode=mode)
-    assert allowed.effect == "allow"
-    assert allowed.layer == "rule"
+    if mode == "strict":
+        assert allowed.effect == "ask"
+        assert allowed.layer == "mode"
+    else:
+        assert allowed.effect == "allow"
+        assert allowed.layer == "rule"
 
 
 async def test_cli_create_app_mode_precedence_and_invalid_permissions_exit_code_2(
@@ -643,8 +647,8 @@ async def test_cli_create_app_mode_precedence_and_invalid_permissions_exit_code_
             await pilot.pause()
             return str(app.query_one("#permission-mode", Static).content)
 
-    # Fallback default before HITL (bypassPermissions) when no file sets mode
-    assert await active_mode() == "bypassPermissions"
+    # Fallback default is "default" when no file sets mode
+    assert await active_mode() == "default"
 
     # User mode applies when project and local are absent
     user_perm.write_text("mode: strict\n", encoding="utf-8")
@@ -717,7 +721,12 @@ async def test_agent_hard_denies_winning_rule_skips_later_groups_and_feeds_back_
         project_path=project_perm,
         local_path=local_perm,
     ) as agent:
-        events = [event async for event in agent.stream_reply("inspect workspace")]
+        events: list[AgentEvent] = []
+        async for event in agent.stream_reply("inspect workspace"):
+            events.append(event)
+            if isinstance(event, PermissionRequested):
+                assert event.call_id == "read_ok"
+                agent.resolve_permission(event.request_id, "allow_once")
 
     assert not (project / "after.txt").exists()
     assert [event.call_id for event in events if isinstance(event, ToolStarted)] == ["read_ok"]
@@ -826,6 +835,7 @@ async def test_agent_merges_three_layer_allowed_paths_and_applies_cross_layer_ru
         provider_config("anthropic"),
         transport=transport,
         bash=str(wrapper),
+        permission_mode="bypassPermissions",
         user_path=user_perm,
         project_path=project_perm,
         local_path=local_perm,

@@ -87,7 +87,7 @@ async def test_tui_plan_explores_refuses_writes_and_continues_clarification_befo
         ControlledSSE(batch_events(protocol, (write,))),
         ControlledSSE(reply_events(protocol, text="Implemented.")),
     ])
-    agent = create_agent(provider_config(protocol), transport=transport)
+    agent = create_agent(provider_config(protocol), transport=transport, permission_mode="bypassPermissions")
     app = RepluxApp(agent, model="test-model")
     async with app.run_test(size=(90, 50)) as pilot:
         prompt = app.query_one("#prompt", TextArea)

@@ -7,11 +7,19 @@ from typing import Literal
 PermissionMode = Literal["strict", "default", "acceptEdits", "auto", "bypassPermissions"]
 PERMISSION_MODES: tuple[PermissionMode, ...] = ("strict", "default", "acceptEdits", "auto", "bypassPermissions")
 
-# Default stays bypassPermissions until HITL confirmation is enabled.
-DEFAULT_PERMISSION_MODE: PermissionMode = "bypassPermissions"
+DEFAULT_PERMISSION_MODE: PermissionMode = "default"
 
 PermissionEffect = Literal["allow", "deny", "ask"]
+PERMISSION_EFFECTS: tuple[PermissionEffect, ...] = ("allow", "ask", "deny")
 PermissionLayer = Literal["dangerous_command", "path_sandbox", "rule", "mode", "auto_classifier"]
+PermissionResolution = Literal["allow_once", "allow_session", "allow_always", "deny"]
+PERMISSION_RESOLUTIONS: tuple[PermissionResolution, ...] = (
+    "allow_once",
+    "allow_session",
+    "allow_always",
+    "deny",
+)
+STRICT_PERMISSION_RESOLUTIONS: tuple[PermissionResolution, ...] = ("allow_once", "deny")
 RuleScope = Literal["session", "local", "project", "user"]
 
 
@@ -72,3 +80,18 @@ def validate_permission_mode(mode: str) -> PermissionMode:
         expected = ", ".join(PERMISSION_MODES)
         raise ValueError(f"Unknown permission mode: {mode!r}. Expected one of: {expected}.")
     return mode
+
+
+def validate_permission_effect(effect: str) -> PermissionEffect:
+    """Validate and narrow a rule effect string, failing fast on invalid values."""
+    if effect not in PERMISSION_EFFECTS:
+        raise ValueError(f"Unknown rule effect: {effect!r}.")
+    return effect
+
+
+def validate_permission_resolution(decision: str) -> PermissionResolution:
+    """Validate and narrow an HITL permission decision string, failing fast on invalid values."""
+    if decision not in PERMISSION_RESOLUTIONS:
+        expected = ", ".join(PERMISSION_RESOLUTIONS)
+        raise ValueError(f"Unknown permission decision: {decision!r}. Expected one of: {expected}.")
+    return decision

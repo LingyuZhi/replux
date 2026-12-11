@@ -23,6 +23,14 @@ class PermissionChecker:
         self._sandbox = sandbox if sandbox is not None else PathSandbox(Path.cwd())
         self._rules = rules if rules is not None else RuleEngine(self._sandbox.root)
 
+    def allow_session(self, rule: str) -> None:
+        """Record an exact allow rule in the in-memory session layer."""
+        self._rules.add_session_rule(rule, effect="allow")
+
+    async def allow_always(self, rule: str) -> Path:
+        """Persist an exact allow rule atomically to the local YAML file and apply it immediately."""
+        return await self._rules.persist_local_rule(rule, effect="allow")
+
     async def check(
         self,
         tool_name: str,
@@ -51,20 +59,71 @@ class PermissionChecker:
                 layer="path_sandbox",
             )
         rule_match = self._rules.evaluate(tool_name, params)
-        if rule_match is not None:
-            if rule_match.effect == "ask" and validated_mode == "bypassPermissions":
+        if rule_match is not None and rule_match.effect == "deny":
+            return PermissionDecision(
+                effect="deny",
+                reason=f"Matched {rule_match.scope} deny rule {rule_match.rule!r}.",
+                layer="rule",
+            )
+        if validated_mode == "strict":
+            if rule_match is not None and rule_match.effect == "ask":
                 return PermissionDecision(
-                    effect="allow",
-                    reason="Allowed in bypassPermissions mode (overrides ask rule).",
+                    effect="ask",
+                    reason=f"Matched {rule_match.scope} ask rule {rule_match.rule!r}.",
+                    layer="rule",
+                )
+            if rule_match is not None:
+                return PermissionDecision(
+                    effect="ask",
+                    reason=(
+                        f"Confirmation required in strict mode "
+                        f"(overrides {rule_match.scope} allow rule {rule_match.rule!r})."
+                    ),
                     layer="mode",
                 )
+            return PermissionDecision(
+                effect="ask",
+                reason=f"Confirmation required for {tool_name} in strict mode.",
+                layer="mode",
+            )
+        if validated_mode == "bypassPermissions":
+            if rule_match is not None and rule_match.effect == "ask":
+                return PermissionDecision(
+                    effect="allow",
+                    reason=(
+                        f"Allowed in bypassPermissions mode "
+                        f"(overrides {rule_match.scope} ask rule {rule_match.rule!r})."
+                    ),
+                    layer="mode",
+                )
+            if rule_match is not None:
+                return PermissionDecision(
+                    effect="allow",
+                    reason=f"Matched {rule_match.scope} allow rule {rule_match.rule!r}.",
+                    layer="rule",
+                )
+            return PermissionDecision(
+                effect="allow",
+                reason="Allowed in bypassPermissions mode.",
+                layer="mode",
+            )
+        if rule_match is not None:
+            suggested = self._rules.exact_rule(tool_name, params) if rule_match.effect == "ask" else None
             return PermissionDecision(
                 effect=rule_match.effect,
                 reason=f"Matched {rule_match.scope} {rule_match.effect} rule {rule_match.rule!r}.",
                 layer="rule",
+                suggested_rule=suggested,
+            )
+        if category == "read" or (category == "write" and validated_mode in ("acceptEdits", "auto")):
+            return PermissionDecision(
+                effect="allow",
+                reason=f"Allowed {category} operation in {validated_mode} mode.",
+                layer="mode",
             )
         return PermissionDecision(
-            effect="allow",
-            reason=f"Allowed in {validated_mode} mode.",
+            effect="ask",
+            reason=f"Confirmation required for {category} operation in {validated_mode} mode.",
             layer="mode",
+            suggested_rule=self._rules.exact_rule(tool_name, params),
         )

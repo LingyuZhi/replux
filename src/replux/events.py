@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from typing import Literal, TYPE_CHECKING
 
+from replux.permissions.types import PermissionResolution
 from replux.tools import ToolResult
 
 if TYPE_CHECKING:
@@ -38,6 +39,20 @@ class StepCacheUsage(EventLocation):
     """Input tokens read from cache for one request, or None if unreported."""
 
     cache_read_input_tokens: int | None
+
+
+@dataclass(frozen=True)
+class PermissionRequested(EventLocation):
+    """A Tool Call requires user confirmation before execution can start."""
+
+    request_id: str
+    call_id: str
+    tool_name: str
+    arguments: str
+    summary: str
+    reason: str
+    suggested_rule: str | None
+    allowed_decisions: tuple[PermissionResolution, ...]
 
 
 @dataclass(frozen=True)
@@ -99,6 +114,6 @@ class TurnFinished(EventLocation):
 
 
 AgentEvent = (
-    UserMessageAccepted | TextDelta | ThinkingDelta | StepCacheUsage | ToolStarted | ToolFinished
+    UserMessageAccepted | TextDelta | ThinkingDelta | StepCacheUsage | PermissionRequested | ToolStarted | ToolFinished
     | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )

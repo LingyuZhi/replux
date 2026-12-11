@@ -497,7 +497,9 @@ async def test_both_protocols_edit_a_real_file_and_replay_the_result(
         ControlledSSE(reply_events(protocol)),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received = [event async for event in reply_content(client, "edit the file")]
         _ = [event async for event in reply_content(client, "follow-up")]
@@ -536,7 +538,9 @@ async def test_an_edit_batch_keeps_the_finished_file_and_skips_the_rest(
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
     ])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received = [event async for event in reply_content(client, "edit then write")]
     assert (tmp_path / "a.txt").read_bytes() == b"done"
@@ -568,7 +572,9 @@ async def test_an_unfinished_edit_response_leaves_the_file_unchanged(
     stream = ControlledSSE(events, close_error=httpx.ReadError("offline cleanup failure") if ending == "cleanup" else None)
     monkeypatch.chdir(tmp_path)
     transport = RecordingTransport([stream, ControlledSSE(reply_events(protocol))])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received: list[object] = []
         if ending == "eof":
@@ -617,7 +623,9 @@ async def test_a_failed_summary_keeps_the_edit_and_its_result(
             summary_started.set()
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
 
-    async with create_client(provider_config(protocol), transport=httpx.MockTransport(respond)) as client:
+    async with create_client(
+        provider_config(protocol), transport=httpx.MockTransport(respond), permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received: list[object] = []
 
@@ -719,7 +727,10 @@ async def test_the_ui_shows_a_real_edit_and_stays_busy_until_the_summary(
     calls = (edit_call("call_edit", "pkg/notes.txt", [{"old_text": "hello", "new_text": "there"}]),)
     summary = ControlledSSE(reply_events(protocol), gate_after=0)
     transport = RecordingTransport([ControlledSSE(batch_events(protocol, calls)), summary])
-    app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)
+    app = create_app(
+        ["--config", str(provider_file(tmp_path, protocol)), "--permission-mode", "bypassPermissions"],
+        transport=transport,
+    )
     async with app.run_test(size=(80, 32)) as pilot:
         app.query_one("#prompt", TextArea).text = "edit notes"
         await pilot.press("enter")
@@ -754,7 +765,10 @@ async def test_the_ui_shows_a_failed_edit_batch_without_changing_the_skipped_fil
     )
     summary = ControlledSSE(reply_events(protocol), gate_after=0)
     transport = RecordingTransport([ControlledSSE(batch_events(protocol, calls)), summary])
-    app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)
+    app = create_app(
+        ["--config", str(provider_file(tmp_path, protocol)), "--permission-mode", "bypassPermissions"],
+        transport=transport,
+    )
     async with app.run_test(size=(80, 36)) as pilot:
         app.query_one("#prompt", TextArea).text = "edit three"
         await pilot.press("enter")

@@ -14,7 +14,9 @@ import httpx2 as httpx
 from replux.config import ProviderConfig
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, StepCacheUsage, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
-from replux.permissions import DEFAULT_PERMISSION_MODE, PermissionMode, validate_permission_mode
+from replux.permissions import (
+    DEFAULT_PERMISSION_MODE, PermissionMode, PermissionResolution, validate_permission_mode,
+)
 from replux.prompt import mode_reminder
 
 
@@ -80,6 +82,9 @@ class ScriptedAgent(LLMClient):
         if not self.is_idle:
             raise RuntimeError("Cancel the active Turn and wait for cleanup before switching permission modes.")
         self._permission_mode = validated
+
+    def resolve_permission(self, request_id: str, decision: PermissionResolution) -> None:
+        raise ValueError(f"Unknown or already resolved permission request: {request_id!r}.")
 
     @property
     def is_idle(self) -> bool:

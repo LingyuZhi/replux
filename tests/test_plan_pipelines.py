@@ -335,7 +335,9 @@ async def test_work_mode_keeps_writing_pipeline_redirections(
         ))),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_agent(provider_config(protocol), transport=transport) as agent:
+    async with create_agent(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as agent:
         events = [event async for event in agent.stream_reply("implement")]
         assert agent.mode == "work"
     [result] = [event.result for event in events if isinstance(event, ToolFinished)]

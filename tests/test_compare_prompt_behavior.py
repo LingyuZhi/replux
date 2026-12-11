@@ -122,7 +122,10 @@ async def test_records_search_hits_tool_order_file_diffs_and_cache_reads(
     pending = iter(transports)
     output = tmp_path / "run"
     await record_run(
-        provider_config(protocol), "v1", output, open_agent=lambda cfg: create_agent(cfg, transport=next(pending)),
+        provider_config(protocol),
+        "v1",
+        output,
+        open_agent=lambda cfg: create_agent(cfg, transport=next(pending), permission_mode="bypassPermissions"),
     )
 
     goal = report(output, "01-search-goal.1")

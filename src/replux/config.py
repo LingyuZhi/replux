@@ -13,10 +13,13 @@ import yaml
 from replux.permissions.rules import parse_rule
 from replux.permissions.types import (
     PERMISSION_MODES,
+    PermissionEffect,
     PermissionLayerConfig,
     PermissionMode,
     PermissionsConfig,
+    validate_permission_effect,
 )
+from replux.tools.commit import commit_file
 
 
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 128_000
@@ -304,3 +307,37 @@ def _rule_list(
                 f"Invalid {scope} permissions configuration: {field_name} contains an invalid rule."
             ) from None
     return tuple(items)
+
+
+def append_local_permission_rule(
+    path: Path,
+    rule: str,
+    *,
+    effect: PermissionEffect = "allow",
+) -> None:
+    """Append one validated rule to a local permissions YAML file atomically, preserving other fields."""
+    validated_effect = validate_permission_effect(effect)
+    parse_rule(rule)
+    existing = _load_permission_layer(path, scope="local")
+    buckets: dict[PermissionEffect, list[str]] = {
+        "allow": list(existing.allow),
+        "ask": list(existing.ask),
+        "deny": list(existing.deny),
+    }
+    if rule in buckets[validated_effect] and path.exists():
+        return
+    if rule not in buckets[validated_effect]:
+        buckets[validated_effect].append(rule)
+    payload: dict[str, object] = {}
+    if existing.mode is not None:
+        payload["mode"] = existing.mode
+    if existing.allowed_paths:
+        payload["allowed_paths"] = list(existing.allowed_paths)
+    if buckets["allow"]:
+        payload["allow"] = buckets["allow"]
+    if buckets["ask"]:
+        payload["ask"] = buckets["ask"]
+    if buckets["deny"]:
+        payload["deny"] = buckets["deny"]
+    rendered = yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
+    commit_file(path, rendered.encode("utf-8"), lambda: None)

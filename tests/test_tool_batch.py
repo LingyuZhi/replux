@@ -16,6 +16,7 @@ from replux.llm import (
     AnthropicAdapter, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ReplyCompleted, StreamEvent, TextDelta, ToolFinished, ToolStarted,
 )
+from replux.permissions import PermissionMode
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry, run_file_operation
 from replux.tools.read_file import ReadFileParams, ReadFileTool
 from tests.support import (
@@ -123,14 +124,20 @@ def batch_events(
     return function_call_events(paired, completed_arguments=stored)
 
 
-def open_client(protocol: str, transport: httpx.AsyncBaseTransport, registry: ToolRegistry) -> LLMClient:
+def open_client(
+    protocol: str,
+    transport: httpx.AsyncBaseTransport,
+    registry: ToolRegistry,
+    *,
+    permission_mode: PermissionMode = "bypassPermissions",
+) -> LLMClient:
     config = provider_config(protocol)
     adapter: ProtocolAdapter[Any]
     if protocol == "anthropic":
         adapter = AnthropicAdapter(config, transport=transport)
     else:
         adapter = OpenAIAdapter(config, transport=transport)
-    return Agent[Any](adapter, registry)
+    return Agent[Any](adapter, registry, permission_mode=permission_mode)
 
 
 def recording_client(

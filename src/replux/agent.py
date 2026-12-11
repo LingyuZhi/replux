@@ -4,8 +4,9 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import aclosing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
+import secrets
 import time
 from typing import Generic
 from weakref import WeakSet
@@ -18,23 +19,31 @@ from replux.config import ProviderConfig, load_permissions_config
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished,
-    ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
+    AgentEvent, AgentFailed, AgentNotification, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage,
+    ToolFinished, ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
 from replux.permissions import (
-    DEFAULT_PERMISSION_MODE, PathSandbox, PermissionChecker, PermissionMode, RuleEngine, validate_permission_mode,
+    DEFAULT_PERMISSION_MODE, PERMISSION_RESOLUTIONS, STRICT_PERMISSION_RESOLUTIONS, PathSandbox, PermissionChecker,
+    PermissionDecision, PermissionMode, PermissionResolution, RuleEngine, validate_permission_mode,
+    validate_permission_resolution,
 )
-from replux.tools import ToolRegistry, ToolResult, create_default_registry, summarize_arguments
+from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import assembleAPIPayload, mode_reminder
 
 
 MAX_STEPS = 50
 MAX_PARALLEL_READS = 4
+
+
+@dataclass(frozen=True)
+class _PendingPermission:
+    future: asyncio.Future[PermissionResolution]
+    allowed_decisions: tuple[PermissionResolution, ...]
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -67,6 +76,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         self._context: list[ContextItem] = [adapter.user_message(session_environment(root))]
         self._turn_id = 0
+        self._hitl_lock = asyncio.Lock()
+        self._pending_permissions: dict[str, _PendingPermission] = {}
+        self._rules_version = 0
 
     def _require_idle(self, busy_message: str) -> None:
         if self._closed:
@@ -95,6 +107,25 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Cancel the active Turn and wait for cleanup before switching permission modes.")
         self._permission_mode = validated
 
+    def resolve_permission(self, request_id: str, decision: PermissionResolution) -> None:
+        if self._closed:
+            raise RuntimeError("The Agent is closed.")
+        validated = validate_permission_resolution(decision)
+        pending = self._pending_permissions.get(request_id)
+        if pending is None or pending.future.done():
+            raise ValueError(f"Unknown or already resolved permission request: {request_id!r}.")
+        if validated not in pending.allowed_decisions:
+            raise ValueError(f"Decision {validated!r} is not allowed for permission request {request_id!r}.")
+        self._pending_permissions.pop(request_id, None)
+        pending.future.set_result(validated)
+
+    def _cancel_pending_permissions(self) -> None:
+        pending = list(self._pending_permissions.values())
+        self._pending_permissions.clear()
+        for item in pending:
+            if not item.future.done():
+                item.future.cancel()
+
     @property
     def is_idle(self) -> bool:
         return not self._closed and (self._turn is None or self._turn.done)
@@ -110,6 +141,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     def cancel(self) -> None:
         if self._turn is not None:
             self._turn.cancel()
+        self._cancel_pending_permissions()
 
     async def wait_idle(self) -> None:
         if self._turn is not None:
@@ -178,7 +210,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 uncommitted.extend(response.context_items)
                 results: dict[str, ToolResult] = {}
                 durations: dict[str, float] = {}
-                pending: deque[ToolStarted | ToolFinished] = deque()
+                pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
                 try:
                     batch = self._run_batch(response.tool_calls, results, durations, pending)
@@ -199,6 +231,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                         # delivery was blocked. Preserve those events after joining them.
                         while pending:
                             tool_event = pending.popleft()
+                            if isinstance(tool_event, PermissionRequested):
+                                continue
                             if isinstance(tool_event, ToolFinished):
                                 shown.add(tool_event.call_id)
                             yield replace(tool_event, turn_id=turn_id, step=step)
@@ -223,12 +257,108 @@ class Agent(LLMClient, Generic[ContextItem]):
                 final_events.append(pending_usage)
         yield TurnFinished(reason, turn_id=turn_id, step=step)
 
+    @staticmethod
+    def _permission_denied(denied_by: str, message: str, reason: str) -> ToolResult:
+        return ToolResult(
+            "error",
+            f"Permission denied ({denied_by}): {message}",
+            "permission_denied",
+            {"denied_by": denied_by, "reason": reason},
+        )
+
+    def _is_turn_cancelling(self, owner: asyncio.Task[object]) -> bool:
+        current = asyncio.current_task()
+        return (
+            owner.cancelling() > 0
+            or (current is not None and current.cancelling() > 0)
+            or (self._turn is not None and self._turn.cancel_requested)
+        )
+
+    async def _check_permission(self, prepared: PreparedToolCall, owner: asyncio.Task[object]) -> PermissionDecision:
+        decision = await self._permissions.check(
+            prepared.name,
+            prepared.params,
+            category=prepared.category,
+            mode=self._permission_mode,
+        )
+        if self._is_turn_cancelling(owner):
+            raise asyncio.CancelledError
+        return decision
+
+    async def _await_permission(
+        self,
+        call: ToolCall,
+        prepared: PreparedToolCall,
+        summary: str,
+        decision: PermissionDecision,
+        rules_version: int,
+        pending: deque[PermissionRequested | ToolStarted | ToolFinished],
+        ready: asyncio.Event,
+        owner: asyncio.Task[object],
+    ) -> ToolResult | None:
+        async with self._hitl_lock:
+            if self._is_turn_cancelling(owner):
+                raise asyncio.CancelledError
+            if self._rules_version != rules_version:
+                decision = await self._check_permission(prepared, owner)
+                if decision.effect == "allow":
+                    return None
+                if decision.effect == "deny":
+                    return self._permission_denied(decision.layer, decision.reason, decision.reason)
+            allowed_decisions = (
+                STRICT_PERMISSION_RESOLUTIONS
+                if self._permission_mode == "strict" or decision.suggested_rule is None
+                else PERMISSION_RESOLUTIONS
+            )
+            request_id = f"perm_{secrets.token_hex(8)}"
+            future: asyncio.Future[PermissionResolution] = asyncio.get_running_loop().create_future()
+            self._pending_permissions[request_id] = _PendingPermission(future, allowed_decisions)
+            pending.append(
+                PermissionRequested(
+                    request_id=request_id,
+                    call_id=call.id,
+                    tool_name=prepared.name,
+                    arguments=call.arguments,
+                    summary=summary,
+                    reason=decision.reason,
+                    suggested_rule=decision.suggested_rule,
+                    allowed_decisions=allowed_decisions,
+                )
+            )
+            ready.set()
+            try:
+                resolution = await future
+            finally:
+                self._pending_permissions.pop(request_id, None)
+            if self._is_turn_cancelling(owner):
+                raise asyncio.CancelledError
+            if resolution == "deny":
+                return self._permission_denied(
+                    "user",
+                    f"User denied execution of {prepared.name}.",
+                    "User denied the permission request.",
+                )
+            if resolution == "allow_once":
+                return None
+            assert decision.suggested_rule is not None
+            if resolution == "allow_session":
+                self._permissions.allow_session(decision.suggested_rule)
+                self._rules_version += 1
+                return None
+            if resolution == "allow_always":
+                await self._permissions.allow_always(decision.suggested_rule)
+                self._rules_version += 1
+                if self._is_turn_cancelling(owner):
+                    raise asyncio.CancelledError
+                return None
+            raise ValueError(f"Unsupported permission decision: {resolution!r}.")
+
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
         results: dict[str, ToolResult],
         durations: dict[str, float],
-        pending: deque[ToolStarted | ToolFinished],
+        pending: deque[PermissionRequested | ToolStarted | ToolFinished],
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         ready = asyncio.Event()
@@ -238,35 +368,35 @@ class Agent(LLMClient, Generic[ContextItem]):
         async def run(call: ToolCall) -> None:
             # A sibling can complete and request cancellation before this
             # scheduled task enters. Such calls have not started executing.
-            if owner.cancelling():
+            if self._is_turn_cancelling(owner):
                 return
             summary = summarize_arguments(call.arguments)
+            awaiting_permission = False
             try:
                 prepared = await self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
-                current = asyncio.current_task()
-                assert current is not None
-                if not isinstance(prepared, ToolResult) and (owner.cancelling() or current.cancelling()):
+                if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):
-                    decision = await self._permissions.check(
-                        prepared.name,
-                        prepared.params,
-                        category=prepared.category,
-                        mode=self._permission_mode,
-                    )
-                    if owner.cancelling() or current.cancelling():
-                        raise asyncio.CancelledError
+                    rules_version = self._rules_version
+                    decision = await self._check_permission(prepared, owner)
                     if decision.effect == "deny":
-                        prepared = ToolResult(
-                            "error",
-                            f"Permission denied ({decision.layer}): {decision.reason}",
-                            "permission_denied",
-                            {"denied_by": decision.layer, "reason": decision.reason},
+                        prepared = self._permission_denied(decision.layer, decision.reason, decision.reason)
+                    elif decision.effect == "ask":
+                        awaiting_permission = True
+                        denied = await self._await_permission(
+                            call, prepared, summary, decision, rules_version, pending, ready, owner,
                         )
+                        if denied is not None:
+                            prepared = denied
                     elif decision.effect != "allow":
                         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
             except asyncio.CancelledError:
-                prepared = ToolResult("skipped", "Not run because the user cancelled before tool preparation finished.")
+                reason = (
+                    "Not run because the user cancelled while awaiting permission confirmation."
+                    if awaiting_permission
+                    else "Not run because the user cancelled before tool preparation finished."
+                )
+                prepared = ToolResult("skipped", reason)
             if isinstance(prepared, ToolResult):
                 result = prepared
             else:
@@ -395,7 +525,7 @@ def create_agent(
         allowed_paths=(*permissions_config.allowed_paths, *allowed_paths),
         session=registry.session,
     )
-    rules = RuleEngine.from_config(root, permissions_config)
+    rules = RuleEngine.from_config(root, permissions_config, local_path=local_path)
     checker = PermissionChecker(sandbox, rules)
     if config.protocol == "anthropic":
         return Agent(

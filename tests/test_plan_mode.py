@@ -40,7 +40,9 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
         ControlledSSE(batch_events(protocol, (write,))),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_agent(provider_config(protocol), transport=transport) as agent:
+    async with create_agent(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as agent:
         assert str(agent.mode) == "work"
         _ = [event async for event in agent.stream_reply("remember the scope")]
         agent.switch_mode("plan")

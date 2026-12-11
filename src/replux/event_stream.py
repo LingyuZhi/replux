@@ -48,6 +48,10 @@ class TurnEvents:
     def done(self) -> bool:
         return self._task.done()
 
+    @property
+    def cancel_requested(self) -> bool:
+        return self._cancel_requested
+
     def cancel(self) -> None:
         """Signal once, even when a producer is waiting on a full queue."""
         if self._cancel_requested or self.done:

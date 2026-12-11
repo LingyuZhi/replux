@@ -557,7 +557,9 @@ async def test_session_logs_remain_readable_and_disappear_on_exit(
     ])
     log_path: Path | None = None
     try:
-        async with create_client(provider_config(), transport=transport) as client:
+        async with create_client(
+            provider_config(), transport=transport, permission_mode="bypassPermissions",
+        ) as client:
             monkeypatch.chdir(tmp_path.parent)
             received = [event async for event in reply_content(client, "run")]
             finished = next(event for event in received if isinstance(event, ToolFinished))
@@ -636,7 +638,9 @@ async def test_both_protocols_run_a_real_command_and_replay_the_result(
         ControlledSSE(reply_events(protocol)),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received = [event async for event in reply_content(client, "run it")]
         _ = [event async for event in reply_content(client, "follow-up")]
@@ -670,7 +674,9 @@ async def test_a_nonzero_command_stops_the_batch(
         ControlledSSE(batch_events(protocol, calls)),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received = [event async for event in reply_content(client, "run two")]
     assert made.read_text(encoding="utf-8") == "partial"
@@ -703,7 +709,9 @@ async def test_cancelling_a_command_keeps_its_side_effect_and_skips_the_rest(
         ControlledSSE(batch_events(protocol, calls)),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         reply = reply_content(client, "run them")
         while not isinstance(await anext(reply), ToolStarted):
             pass
@@ -760,7 +768,9 @@ async def test_a_failed_summary_keeps_the_command_side_effect(
             summary_started.set()
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
 
-    async with create_client(provider_config(protocol), transport=httpx.MockTransport(respond)) as client:
+    async with create_client(
+        provider_config(protocol), transport=httpx.MockTransport(respond), permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received: list[object] = []
 
@@ -809,7 +819,9 @@ async def test_an_unfinished_command_response_has_no_side_effect(
     stream = ControlledSSE(events, close_error=httpx.ReadError("offline cleanup failure") if ending == "cleanup" else None)
     monkeypatch.chdir(tmp_path)
     transport = RecordingTransport([stream, ControlledSSE(reply_events(protocol))])
-    async with create_client(provider_config(protocol), transport=transport) as client:
+    async with create_client(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as client:
         monkeypatch.chdir(tmp_path.parent)
         received: list[object] = []
         if ending == "eof":
@@ -946,7 +958,10 @@ async def test_startup_with_bash_keeps_the_provider_config(
     tmp_path: Path, protocol: str, capsys: pytest.CaptureFixture[str],
 ) -> None:
     transport = RecordingTransport(ControlledSSE(reply_events(protocol)))
-    app = create_app(["--config", str(_provider_file(tmp_path, protocol))], transport=transport)
+    app = create_app(
+        ["--config", str(_provider_file(tmp_path, protocol)), "--permission-mode", "bypassPermissions"],
+        transport=transport,
+    )
     async with app.run_test(size=(80, 24)) as pilot:
         await pilot.pause()
         assert "custom-model-20261001" in str(app.query_one("#startup-model", Static).content)

@@ -51,7 +51,10 @@ async def test_raw_arguments_reach_each_call_including_skipped(
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, calls)), ControlledSSE(reply_events(protocol)),
     ])
-    app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)
+    app = create_app(
+        ["--config", str(provider_file(tmp_path, protocol)), "--permission-mode", "bypassPermissions"],
+        transport=transport,
+    )
     async with app.run_test(size=(120, 40)) as pilot:
         app.query_one("#prompt", TextArea).text = "write then read"
         await pilot.press("enter")
@@ -261,7 +264,10 @@ async def test_all_six_real_tools_keep_bounded_results_and_context_when_details_
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, calls)), summary, ControlledSSE(reply_events(protocol)),
     ])
-    app = create_app(["--config", str(provider_file(tmp_path, protocol))], transport=transport)
+    app = create_app(
+        ["--config", str(provider_file(tmp_path, protocol)), "--permission-mode", "bypassPermissions"],
+        transport=transport,
+    )
     async with app.run_test(size=(160, 50)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "use six tools"

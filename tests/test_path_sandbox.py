@@ -10,7 +10,7 @@ import httpx2 as httpx
 import pytest
 
 from replux.agent import create_agent
-from replux.events import ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
+from replux.events import AgentEvent, PermissionRequested, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.llm import create_client
 from replux.permissions import PERMISSION_MODES, PathSandbox, PermissionChecker, PermissionMode
 from replux.tools import ToolCategory
@@ -297,7 +297,7 @@ async def test_permission_checker_enforces_path_sandbox_across_all_modes(
             ("search_content", {"pattern": "x", "path": str(log_path)}),
         ):
             allowed = await checker.check(tool_name, read_params, category="read", mode=mode)
-            assert allowed.effect == "allow"
+            assert allowed.effect == ("ask" if mode == "strict" else "allow")
 
         session_write_cases: tuple[tuple[str, dict[str, object], ToolCategory], ...] = (
             ("write_file", {"path": str(log_path), "content": "overwrite"}, "write"),
@@ -321,7 +321,7 @@ async def test_permission_checker_enforces_path_sandbox_across_all_modes(
         cmd_with_abs_arg = await checker.check(
             "run_command", {"command": "echo /etc/passwd", "cwd": None}, category="execute", mode=mode,
         )
-        assert cmd_with_abs_arg.effect == "allow"
+        assert cmd_with_abs_arg.effect == ("allow" if mode == "bypassPermissions" else "ask")
     finally:
         session.cleanup()
 
@@ -364,7 +364,12 @@ async def test_agent_hard_denies_path_escape_skips_later_groups_and_continues_tu
     ) as agent:
         # Moving process cwd after startup must not change sandbox anchoring.
         monkeypatch.chdir(tmp_path)
-        events = [event async for event in agent.stream_reply("write files")]
+        events: list[AgentEvent] = []
+        async for event in agent.stream_reply("write files"):
+            events.append(event)
+            if isinstance(event, PermissionRequested):
+                assert event.call_id == "read_ok"
+                agent.resolve_permission(event.request_id, "allow_once")
 
     assert not (outside / "new_a").exists()
     assert not (project / "after.txt").exists()
@@ -475,7 +480,9 @@ async def test_agent_allows_reading_truncated_session_log_and_blocks_modifying_s
             stream = ControlledSSE(reply_events(protocol, text="Read log and respected read-only boundary."))
         return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream)
 
-    async with create_agent(provider_config(protocol), transport=httpx.MockTransport(respond)) as agent:
+    async with create_agent(
+        provider_config(protocol), transport=httpx.MockTransport(respond), permission_mode="bypassPermissions",
+    ) as agent:
         events = [event async for event in agent.stream_reply("run noisy command and inspect log")]
 
     assert len(captured_log) == 1
@@ -562,6 +569,7 @@ async def test_agent_supports_allowed_paths_and_does_not_block_command_text_or_s
         provider_config("anthropic"),
         transport=transport,
         bash=str(wrapper),
+        permission_mode="bypassPermissions",
         allowed_paths=("~/docs", "../shared"),
     ) as agent:
         events = [event async for event in agent.stream_reply("run mixed sandbox checks")]

@@ -22,7 +22,7 @@ from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
-from replux.permissions import PermissionMode
+from replux.permissions import PermissionMode, PermissionResolution
 from replux.tools import ToolDefinition, ToolResult
 
 
@@ -178,6 +178,10 @@ class LLMClient(ABC):
     @abstractmethod
     def switch_permission_mode(self, mode: PermissionMode) -> None:
         """Switch permission mode only when idle, without starting a Turn or discarding context."""
+
+    @abstractmethod
+    def resolve_permission(self, request_id: str, decision: PermissionResolution) -> None:
+        """Resolve one pending PermissionRequested event with an allowed decision."""
 
     @property
     @abstractmethod

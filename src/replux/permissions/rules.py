@@ -1,7 +1,9 @@
 """Layer 3 rule parser and four-layer glob rule engine."""
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
+import os
 from pathlib import Path
 import re
 from typing import Any, Literal
@@ -12,6 +14,7 @@ from replux.permissions.types import (
     PermissionsConfig,
     RuleMatch,
     RuleScope,
+    validate_permission_effect,
 )
 
 
@@ -144,6 +147,11 @@ def _compile_string_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts), re.DOTALL)
 
 
+def escape_glob_literal(value: str) -> str:
+    """Escape glob metacharacters so a generated rule matches only this exact target."""
+    return value.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
+
+
 def parse_rule(raw: str) -> ParsedRule:
     """Parse and validate a permission rule in '*', 'tool', or 'tool(pattern)' form."""
     if not isinstance(raw, str) or not raw or "\x00" in raw:
@@ -214,11 +222,17 @@ class RuleEngine:
         local: PermissionLayerConfig | None = None,
         project: PermissionLayerConfig | None = None,
         user: PermissionLayerConfig | None = None,
+        local_path: Path | None = None,
     ) -> None:
         base = Path(root).expanduser()
         if not base.is_absolute():
             base = Path.cwd() / base
         self._root = base.resolve(strict=False)
+        if local_path is not None:
+            expanded_local = Path(local_path).expanduser()
+            self._local_path = Path(os.path.abspath(expanded_local))
+        else:
+            self._local_path = self._root / ".replux" / "permissions.local.yaml"
         self._session = _CompiledLayer("session", session)
         self._local = _CompiledLayer("local", local)
         self._project = _CompiledLayer("project", project)
@@ -237,6 +251,7 @@ class RuleEngine:
         config: PermissionsConfig,
         *,
         session: PermissionLayerConfig | None = None,
+        local_path: Path | None = None,
     ) -> "RuleEngine":
         return cls(
             root,
@@ -244,16 +259,43 @@ class RuleEngine:
             local=config.local,
             project=config.project,
             user=config.user,
+            local_path=local_path,
         )
 
     @property
     def root(self) -> Path:
         return self._root
 
+    @property
+    def local_path(self) -> Path:
+        return self._local_path
+
     def add_session_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
-        if effect not in ("allow", "ask", "deny"):
-            raise ValueError(f"Unknown rule effect: {effect!r}.")
-        self._session.add(effect, parse_rule(rule))
+        self._session.add(validate_permission_effect(effect), parse_rule(rule))
+
+    def add_local_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
+        self._local.add(validate_permission_effect(effect), parse_rule(rule))
+
+    async def persist_local_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> Path:
+        """Persist one rule atomically to the local permissions file and apply it in memory."""
+        from replux.config import append_local_permission_rule
+
+        validated_effect = validate_permission_effect(effect)
+        parsed = parse_rule(rule)
+        writing = asyncio.create_task(
+            asyncio.to_thread(append_local_permission_rule, self._local_path, rule, effect=validated_effect),
+        )
+        cancelled = False
+        while not writing.done():
+            try:
+                await asyncio.shield(writing)
+            except asyncio.CancelledError:
+                cancelled = True
+        writing.result()
+        self._local.add(validated_effect, parsed)
+        if cancelled:
+            raise asyncio.CancelledError
+        return self._local_path
 
     def _target_for(self, tool_name: str, params: Mapping[str, Any]) -> str | None:
         if tool_name in _FILE_TOOLS:
@@ -273,6 +315,17 @@ class RuleEngine:
                 raise TypeError("run_command requires a string 'command' parameter.")
             return command.strip()
         return None
+
+    def exact_rule(self, tool_name: str, params: Mapping[str, Any]) -> str | None:
+        """Build an exact-match rule with literal glob metacharacters escaped, or None if invalid."""
+        if not _TOOL_NAME.fullmatch(tool_name):
+            return None
+        target = self._target_for(tool_name, params)
+        if target is None:
+            return tool_name
+        if not target or not target.strip() or "\x00" in target:
+            return None
+        return f"{tool_name}({escape_glob_literal(target)})"
 
     def evaluate(self, tool_name: str, params: Mapping[str, Any]) -> RuleMatch | None:
         """Return the winning RuleMatch across all four layers, or None if unmatched."""

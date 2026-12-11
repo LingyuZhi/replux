@@ -47,7 +47,7 @@ async def test_cli_permission_mode_configures_app_and_highlights_bypass_mode(
     assert transport.closed
 
 
-async def test_cli_defaults_to_bypass_permissions_and_rejects_invalid_mode(
+async def test_cli_defaults_to_default_permission_mode_and_rejects_invalid_mode(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -59,8 +59,8 @@ async def test_cli_defaults_to_bypass_permissions_and_rejects_invalid_mode(
     async with app.run_test(size=(100, 30), notifications=True) as pilot:
         await pilot.pause()
         perm_label = app.query_one("#permission-mode", Static)
-        assert perm_label.content == "bypassPermissions"
-        assert perm_label.has_class("warning")
+        assert perm_label.content == "default"
+        assert not perm_label.has_class("warning")
 
     bad_transport = RecordingTransport(ControlledSSE())
     with pytest.raises(SystemExit) as caught:
@@ -86,8 +86,8 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         prompt = app.query_one("#prompt", TextArea)
         mode_label = app.query_one("#mode", Static)
         perm_label = app.query_one("#permission-mode", Static)
-        assert perm_label.content == "bypassPermissions"
-        assert perm_label.has_class("warning")
+        assert perm_label.content == "default"
+        assert not perm_label.has_class("warning")
 
         # Bare /permission shows current mode and all available options without sending a Turn.
         prompt.text = "/permission"

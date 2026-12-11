@@ -113,7 +113,9 @@ async def test_cancellation_during_process_creation_keeps_its_real_result_and_jo
         ))),
         ControlledSSE(reply_events(protocol)),
     ])
-    async with create_agent(provider_config(protocol), transport=transport) as agent:
+    async with create_agent(
+        provider_config(protocol), transport=transport, permission_mode="bypassPermissions",
+    ) as agent:
         events = agent.stream_reply("run then cancel")
         try:
             await asyncio.wait_for(spawn_entered.wait(), timeout=2)
