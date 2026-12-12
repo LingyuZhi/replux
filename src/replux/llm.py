@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from types import TracebackType
-from typing import Generic, Literal, Self, TypeVar, cast
+from typing import Generic, Literal, Self, TYPE_CHECKING, TypeVar, cast
 
 from anthropic import APIConnectionError, APIError, APITimeoutError, AsyncAnthropic, DefaultAsyncHttpxClient, NOT_GIVEN, omit
 from anthropic.types import ContentBlock, MessageParam, ToolParam
@@ -25,6 +25,9 @@ from replux.events import (
 )
 from replux.permissions import PermissionMode, PermissionResolution
 from replux.tools import ToolDefinition, ToolResult
+
+if TYPE_CHECKING:
+    from replux.mcp_client import MCPServerStatus
 
 
 StreamEvent = AgentEvent
@@ -163,6 +166,14 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 
 class LLMClient(ABC):
+    def start(self) -> None:
+        """Start any background discovery once the event loop is running."""
+
+    @property
+    def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
+        """Current server status and discovered names, without credentials."""
+        return {}
+
     @property
     @abstractmethod
     def mode(self) -> AgentMode:
@@ -210,6 +221,7 @@ class LLMClient(ABC):
         """Cancel the active Turn, wait for cleanup, and release session resources."""
 
     async def __aenter__(self) -> Self:
+        self.start()
         return self
 
     async def __aexit__(

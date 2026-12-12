@@ -20,7 +20,7 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PermissionRequested, PlanCompleted, ReplyCompleted,
+    AgentEvent, AgentFailed, AgentNotification, MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted,
     StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
@@ -422,6 +422,7 @@ class RepluxApp(App[None]):
     def on_mount(self) -> None:
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
+        self._agent.start()
 
     def on_key(self, event: Key) -> None:
         panel = self._permission_panel
@@ -456,6 +457,29 @@ class RepluxApp(App[None]):
             self.query_one("#prompt-entry").display = True
             self.query_one("#prompt", TextArea).focus()
 
+    def _mcp_report(self, command: str) -> str:
+        servers = self._agent.mcp_servers
+        parts = command.split(maxsplit=2)
+        if len(parts) == 1:
+            if not servers:
+                return "No MCP servers configured."
+            lines = []
+            for name, status in servers.items():
+                line = f"{name} (stdio) {status.state} · {len(status.tools)} available, 0 loaded"
+                if status.error:
+                    line += f" · {status.error}"
+                lines.append(line)
+            return "\n".join(lines)
+        if len(parts) != 3 or parts[1] != "tools":
+            return "Usage: /mcp or /mcp tools <server>"
+        name = parts[2]
+        if name not in servers:
+            return f"Unknown MCP server: {name}"
+        status = servers[name]
+        if not status.tools:
+            return f"{name} ({status.state}) · {status.error or 'No tools available.'}"
+        return "\n".join([f"{name} tools", *(f"  {tool} (not loaded)" for tool in status.tools)])
+
     def action_submit_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
@@ -471,6 +495,16 @@ class RepluxApp(App[None]):
                 self.notify("Work Mode. Submit a new task to implement changes.")
             return
         parts = command.split()
+        if parts and parts[0] == "/mcp":
+            if self._generating or not self._agent.is_idle:
+                self.notify("Cancel the active Turn and wait for cleanup before using /mcp.", severity="warning")
+                return
+            prompt.clear()
+            self._follow_transcript()
+            self.query_one("#transcript-content", Vertical).mount(
+                Static(self._mcp_report(command), classes="message", markup=False),
+            )
+            return
         if parts and parts[0] == "/permission":
             if self._generating or not self._agent.is_idle:
                 self.notify(
@@ -623,7 +657,9 @@ class RepluxApp(App[None]):
                 current_step = event.step
                 reply, text = None, ""
                 thinking, thinking_text, thinking_control = None, "", None
-            if isinstance(event, TextDelta):
+            if isinstance(event, MCPWaitChanged):
+                self._show_activity("Waiting for MCP…" if event.waiting else "Working…")
+            elif isinstance(event, TextDelta):
                 text += event.text
                 if event.text.strip():
                     self._show_activity("Writing reply…")

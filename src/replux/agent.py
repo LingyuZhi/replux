@@ -8,19 +8,19 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 import secrets
 import time
-from typing import Generic
+from typing import Generic, TYPE_CHECKING
 from weakref import WeakSet
 
 from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
-from replux.config import ProviderConfig, load_permissions_config
+from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage,
-    ToolFinished, ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
+    AgentEvent, AgentFailed, AgentNotification, MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted,
+    StepCacheUsage, ToolFinished, ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
@@ -35,6 +35,9 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import assembleAPIPayload, mode_reminder
+
+if TYPE_CHECKING:
+    from replux.mcp_client import MCPManager, MCPServerStatus
 
 
 MAX_STEPS = 60
@@ -60,6 +63,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         *,
         permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
         permissions: PermissionChecker | None = None,
+        mcp_servers: dict[str, MCPServerConfig] | None = None,
     ) -> None:
         self._adapter = adapter
         self._tools = tools
@@ -70,6 +74,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._mode: AgentMode = "work"
         self._permission_mode: PermissionMode = validate_permission_mode(permission_mode)
         root = tools.root if tools.root is not None else Path.cwd()
+        self._mcp: MCPManager | None = None
+        if mcp_servers:
+            from replux.mcp_client import MCPManager
+
+            self._mcp = MCPManager(mcp_servers, root)
         self._permissions = (
             permissions
             if permissions is not None
@@ -131,8 +140,17 @@ class Agent(LLMClient, Generic[ContextItem]):
     def is_idle(self) -> bool:
         return not self._closed and (self._turn is None or self._turn.done)
 
-    def stream_reply(self, user_input: str) -> TurnEvents:
+    @property
+    def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
+        return self._mcp.statuses() if self._mcp is not None else {}
+
+    def start(self) -> None:
         self._require_idle("A reply is already in progress.")
+        if self._mcp is not None:
+            self._mcp.start()
+
+    def stream_reply(self, user_input: str) -> TurnEvents:
+        self.start()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
         self._turn = TurnEvents(self._reply_events(user_input, self._turn_id, final_events), final_events=final_events)
@@ -157,6 +175,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         classifier = AutoClassifier(user_input, self._adapter.classifier_text)
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
+            if self._mcp is not None:
+                waiting = self._mcp.discovering
+                if waiting:
+                    yield MCPWaitChanged(True, turn_id=turn_id)
+                await self._mcp.wait_discovery()
+                if waiting:
+                    yield MCPWaitChanged(False, turn_id=turn_id)
             uncommitted = [
                 self._adapter.user_message(mode_reminder(self._mode)),
                 self._adapter.user_message(user_input),
@@ -491,10 +516,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                 await stream.aclose()
         finally:
             try:
-                await self._adapter.aclose()
+                if self._mcp is not None:
+                    await self._mcp.aclose()
             finally:
-                if self._tools.session is not None:
-                    self._tools.session.cleanup()
+                try:
+                    await self._adapter.aclose()
+                finally:
+                    if self._tools.session is not None:
+                        self._tools.session.cleanup()
 
 
 def create_agent(
@@ -538,6 +567,7 @@ def create_agent(
         return Agent(
             AnthropicAdapter(config, transport=transport),
             registry,
+            mcp_servers=config.mcp_servers,
             permission_mode=resolved_mode,
             permissions=checker,
         )
@@ -545,6 +575,7 @@ def create_agent(
         return Agent(
             OpenAIAdapter(config, transport=transport),
             registry,
+            mcp_servers=config.mcp_servers,
             permission_mode=resolved_mode,
             permissions=checker,
         )

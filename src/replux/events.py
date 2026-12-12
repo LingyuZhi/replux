@@ -25,6 +25,11 @@ class UserMessageAccepted(EventLocation):
 
 
 @dataclass(frozen=True)
+class MCPWaitChanged(EventLocation):
+    waiting: bool
+
+
+@dataclass(frozen=True)
 class TextDelta(EventLocation):
     text: str
 
@@ -114,6 +119,7 @@ class TurnFinished(EventLocation):
 
 
 AgentEvent = (
-    UserMessageAccepted | TextDelta | ThinkingDelta | StepCacheUsage | PermissionRequested | ToolStarted | ToolFinished
+    UserMessageAccepted | MCPWaitChanged | TextDelta | ThinkingDelta | StepCacheUsage | PermissionRequested
+    | ToolStarted | ToolFinished
     | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )

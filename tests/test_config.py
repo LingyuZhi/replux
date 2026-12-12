@@ -24,6 +24,46 @@ PROVIDERS_YAML = "providers:\n  - name: example\n" + "".join(
 )
 
 
+def test_mcp_servers_belong_to_the_selected_user_config(tmp_path: Path) -> None:
+    path = tmp_path / "provider.yaml"
+    path.write_text(
+        PROVIDERS_YAML + "mcp_servers:\n"
+        "  docs: {command: lookup, env: {TOKEN: secret-value}}\n"
+        "  other: {enabled: false, command: archive, startup_timeout_seconds: 0.5}\n",
+        encoding="utf-8",
+    )
+    config = load_config(path)
+    docs, other = config.mcp_servers.values()
+    assert docs.enabled and docs.command == "lookup"
+    assert docs.startup_timeout_seconds == 10 and docs.tool_timeout_seconds == 60
+    assert not other.enabled and other.startup_timeout_seconds == 0.5
+    assert "secret-value" not in repr(config)
+
+
+@pytest.mark.parametrize("invalid", [
+    "null", "[]", "{docs: null}", "{docs: {}}", "{docs: {command: read}, docs: {command: lookup}}",
+    "{docs: {command: lookup, url: https://example.com}}",
+    *[
+        "{docs: {command: lookup, " + item + "}}"
+        for item in (
+            "enabled: 1", "args: lookup", "args: [42]", "cwd: false", "cwd: null",
+            "env: [key]", "env: {key: 42}", "env_vars: [null]", "extra: test-secret-never-display",
+            "env: {'KEY=VALUE': test-secret-never-display}", "env_vars: ['']",
+            'args: ["test-secret-never-display\\0"]',
+            "startup_timeout_seconds: 0", "startup_timeout_seconds: .inf", "startup_timeout_seconds: true",
+            "tool_timeout_seconds: -1", "tool_timeout_seconds: '60'", "tool_timeout_seconds: .nan",
+        )
+    ],
+    "{docs: {command: ' '}}", "{docs: {command: 42}}",
+])
+def test_invalid_mcp_config_is_rejected_without_values(tmp_path: Path, invalid: str) -> None:
+    path = tmp_path / "invalid.yaml"
+    path.write_text(PROVIDERS_YAML + f"mcp_servers: {invalid}\n", encoding="utf-8")
+    with pytest.raises(ConfigError) as caught:
+        load_config(path)
+    assert "test-secret-never-display" not in "".join(traceback.format_exception(caught.value))
+
+
 @pytest.mark.parametrize(("document", "indent"), [(VALID_YAML, ""), (PROVIDERS_YAML, "    ")], ids=["flat", "providers"])
 def test_optional_classifier_model(tmp_path: Path, document: str, indent: str) -> None:
     path = tmp_path / "provider.yaml"

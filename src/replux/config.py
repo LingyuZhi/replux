@@ -1,4 +1,4 @@
-"""Read provider and layered permissions configurations at startup."""
+"""Read the user configuration and layered permissions at startup."""
 
 from collections.abc import Hashable
 from dataclasses import dataclass, field
@@ -8,6 +8,7 @@ from typing import Literal, cast
 from urllib.parse import urlsplit
 
 from anthropic.types import ThinkingConfigParam
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
 from replux.permissions.rules import parse_rule
@@ -52,6 +53,45 @@ class _UniqueKeyLoader(yaml.SafeLoader):
         return result
 
 
+class MCPServerConfig(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+
+    command: str = Field(pattern=r"\S", repr=False)
+    enabled: bool = True
+    args: list[str] = Field(default_factory=list, repr=False)
+    cwd: str = Field(default=".", pattern=r"\S")
+    env: dict[str, str] = Field(default_factory=dict, repr=False)
+    env_vars: list[str] = Field(default_factory=list)
+    startup_timeout_seconds: float = Field(default=10, gt=0)
+    tool_timeout_seconds: float = Field(default=60, gt=0)
+
+
+def _mcp_servers(value: object) -> dict[str, MCPServerConfig]:
+    if not isinstance(value, dict):
+        raise ConfigError("mcp_servers must be a mapping.")
+    servers = {}
+    for name, entry in value.items():
+        if not name.strip() or not isinstance(entry, dict):
+            raise ConfigError("Each MCP server needs a non-empty name and a configuration mapping.")
+        if ("command" in entry) == ("url" in entry):
+            raise ConfigError(f"MCP server {name} must specify exactly one of command or url.")
+        if "url" in entry:
+            raise ConfigError(f"MCP server {name} requires a local command. HTTP is not supported.")
+        try:
+            server = MCPServerConfig.model_validate(entry)
+        except ValidationError as error:
+            issue = error.errors(include_input=False)[0]
+            if issue["type"] == "extra_forbidden":
+                raise ConfigError(f"MCP server {name} contains unknown fields.") from None
+            raise ConfigError(f"MCP server {name}, {issue['loc'][0]}: {issue['msg']}.") from None
+        if any(not key or "=" in key or "\x00" in key for key in (*server.env, *server.env_vars)):
+            raise ConfigError(f"MCP server {name} has an invalid environment variable name.")
+        if any("\x00" in item for item in (server.command, server.cwd, *server.args, *server.env.values())):
+            raise ConfigError(f"MCP server {name} process settings must not contain NUL bytes.")
+        servers[name] = server
+    return servers
+
+
 @dataclass(frozen=True)
 class ProviderConfig:
     protocol: str
@@ -64,6 +104,7 @@ class ProviderConfig:
     thinking_effort: ThinkingEffort | None = None
     name: str | None = None
     classifier_model: str | None = None
+    mcp_servers: dict[str, MCPServerConfig] = field(default_factory=dict, repr=False)
 
 
 def load_config(path: Path | None = None) -> ProviderConfig:
@@ -81,10 +122,11 @@ def load_config(path: Path | None = None) -> ProviderConfig:
 
     if not isinstance(values, dict):
         raise ConfigError("Configuration must be a YAML mapping.")
+    servers = _mcp_servers(values.pop("mcp_servers", {}))
     name = None
     if "providers" in values:
         if values.keys() != {"providers"}:
-            raise ConfigError("Only providers is supported at the top level.")
+            raise ConfigError("Only providers and mcp_servers are supported at the top level.")
         providers = values["providers"]
         if not isinstance(providers, list) or len(providers) != 1:
             raise ConfigError("Exactly one provider must be active. Comment out the unused providers.")
@@ -152,7 +194,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
             thinking = _thinking_config(value, max_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
     return ProviderConfig(
         protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
-        classifier_model=classifier_model,
+        classifier_model=classifier_model, mcp_servers=servers,
     )
 
 

@@ -1,0 +1,126 @@
+"""Conversation-scoped MCP clients and their discovered tool catalogs."""
+
+import asyncio
+from contextlib import AsyncExitStack, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from mcp import Client, MCPError, Tool
+from pydantic import ValidationError
+
+from replux.config import MCPServerConfig
+from replux.mcp_stdio import MissingEnvironmentVariable, stdio_transport
+
+
+@dataclass(frozen=True)
+class MCPServerStatus:
+    state: Literal["starting", "ready", "failed", "disabled"]
+    tools: tuple[str, ...] = ()
+    error: str | None = None
+
+
+class MCPClient:
+    def __init__(self, config: MCPServerConfig, root: Path) -> None:
+        self.transport = stdio_transport(config, root)
+        self.timeout = config.startup_timeout_seconds
+        self.tools: tuple[Tool, ...] = ()
+        self.error: str | None = None
+        self.discovery_done = asyncio.Event()
+        self.stop = asyncio.Event()
+
+    @property
+    def status(self) -> MCPServerStatus:
+        if self.error:
+            return MCPServerStatus("failed", error=self.error)
+        if not self.discovery_done.is_set():
+            return MCPServerStatus("starting")
+        return MCPServerStatus("ready", tuple(tool.name for tool in self.tools))
+
+    def on_task_done(self, _: asyncio.Task[None]) -> None:
+        # Wake any Turn waiting for a task that exited with an unexpected error.
+        self.discovery_done.set()
+
+    @staticmethod
+    async def _list_tools(client: Client) -> tuple[Tool, ...]:
+        if client.server_capabilities.tools is None:
+            return ()
+        page = await client.list_tools()
+        tools = list(page.tools)
+        while page.next_cursor is not None:
+            page = await client.list_tools(cursor=page.next_cursor)
+            tools.extend(page.tools)
+        return tuple(tools)
+
+    async def run(self) -> None:
+        # Keep the SDK session on one task across Turns. End the startup
+        # deadline before reaping the process, including on discovery failure.
+        async with AsyncExitStack() as cleanup:
+            try:
+                async with asyncio.timeout(self.timeout) as deadline:
+                    streams = await cleanup.enter_async_context(self.transport)
+                    async with Client(nullcontext(streams), mode="auto") as client:
+                        self.tools = await self._list_tools(client)
+                        deadline.reschedule(None)
+                        self.discovery_done.set()
+                        await self.stop.wait()
+            except* TimeoutError:
+                self.error = f"Startup timed out after {self.timeout:g}s."
+            except* MissingEnvironmentVariable:
+                self.error = "Missing required environment variable."
+            except* FileNotFoundError:
+                self.error = "Program or working directory not found."
+            except* OSError:
+                self.error = "Could not start or communicate with the process."
+            except* (MCPError, ValidationError):
+                self.error = "MCP protocol error during discovery."
+            except* RuntimeError as errors:
+                # The SDK reports a rejected initialize version as a plain RuntimeError.
+                if not all(str(exc).startswith("Unsupported protocol version from the server:") for exc in errors.exceptions):
+                    raise
+                self.error = "Unsupported MCP protocol version."
+            self.discovery_done.set()
+
+
+class MCPManager:
+    def __init__(self, servers: dict[str, MCPServerConfig], root: Path) -> None:
+        self._servers = servers
+        self._clients = {name: MCPClient(config, root) for name, config in servers.items() if config.enabled}
+        self._tasks: dict[str, asyncio.Task[None]] = {}
+
+    def start(self) -> None:
+        if not self._tasks:
+            for name, client in self._clients.items():
+                task = asyncio.create_task(client.run(), name=f"mcp-{name}")
+                task.add_done_callback(client.on_task_done)
+                self._tasks[name] = task
+
+    def statuses(self) -> dict[str, MCPServerStatus]:
+        return {
+            name: self._clients[name].status if config.enabled else MCPServerStatus("disabled")
+            for name, config in self._servers.items()
+        }
+
+    @property
+    def discovering(self) -> bool:
+        return any(not client.discovery_done.is_set() for client in self._clients.values())
+
+    async def wait_discovery(self) -> None:
+        for name, client in self._clients.items():
+            await client.discovery_done.wait()
+            task = self._tasks[name]
+            if task.done() and not task.cancelled():
+                task.result()
+
+    async def aclose(self) -> None:
+        for name, task in self._tasks.items():
+            client = self._clients[name]
+            if client.discovery_done.is_set():
+                client.stop.set()
+            else:
+                task.cancel()
+        if self._tasks:
+            await asyncio.wait(self._tasks.values())
+            for task in self._tasks.values():
+                if not task.cancelled():
+                    task.result()

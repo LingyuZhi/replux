@@ -1,0 +1,76 @@
+"""A scripted stdio peer. Record the wire messages before answering them."""
+
+import json
+import os
+from pathlib import Path
+import select
+import subprocess
+import sys
+import time
+
+
+log = Path(sys.argv[1])
+
+
+def record(**fields: object) -> None:
+    with log.open("a", encoding="utf-8") as output:
+        print(json.dumps(fields), file=output)
+
+
+def send(**fields: object) -> None:
+    print(json.dumps({"jsonrpc": "2.0", **fields}), flush=True)
+
+
+args = sys.argv[2:]
+if "launcher" in args:
+    record(launcher=os.getpid())
+    subprocess.run([sys.executable, __file__, str(log), "linger"], check=True)
+    sys.exit()
+record(pid=os.getpid(), cwd=os.getcwd(), env=dict(os.environ), args=args)
+print("server diagnostic", file=sys.stderr, flush=True)
+metadata = {"resultType": "complete", "cacheScope": "private", "ttlMs": 0}
+legacy = "legacy" in args
+if legacy:
+    metadata = {}
+for line in sys.stdin:
+    message = json.loads(line)
+    record(**message)
+    method = message.get("method")
+    if method == "server/discover" and legacy:
+        send(id=message["id"], error={"code": -32601, "message": "Method not found"})
+        continue
+    if method == "server/discover":
+        send(id=message["id"], result={
+            **metadata, "supportedVersions": ["2026-07-28"],
+            "capabilities": {} if "no-tools" in args else {"tools": {}},
+        })
+    elif method == "initialize":
+        send(id=message["id"], result={
+            "protocolVersion": "unsupported-secret" if "unsupported" in args else "2025-11-25",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "test", "version": "1"},
+        })
+    elif method == "tools/list":
+        if "slow" in args:
+            time.sleep(0.55)
+        if "error" in args:
+            send(id=message["id"], error={"code": -32603, "message": os.environ["KEY"]})
+            continue
+        cursor = message.get("params", {}).get("cursor")
+        if cursor is not None and "gate" in args:
+            log.with_suffix(".blocked").touch()
+            while not log.with_suffix(".release").exists():
+                if select.select([sys.stdin], [], [], 0.01)[0]:
+                    break
+            if not log.with_suffix(".release").exists():
+                continue
+        name = "lookup" if cursor is None else "browse"
+        page = {**metadata, "tools": [{"name": name, "inputSchema": {"type": "object"}}]}
+        if "pages" in args and cursor is None:
+            page["nextCursor"] = "opaque token"
+            send(method="notifications/tools/list_changed")
+            send(id="unrelated", result={**metadata, "tools": []})
+        send(id=message["id"], result=page)
+record(eof=True)
+if "linger" in args:
+    time.sleep(4)
