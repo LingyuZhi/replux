@@ -12,7 +12,7 @@ from replux.agent import create_agent
 from replux.config import load_config
 from replux.events import PermissionRequested, ToolFinished, ToolStarted, TurnFinished
 from replux.permissions import PermissionResolution
-from tests.support import ControlledSSE, RecordingTransport, thinking_events
+from tests.support import ControlledSSE, RecordingTransport, thinking_events, unfinished_events
 from tests.test_mcp_discovery import catalog, config_file, records, server
 from tests.test_mcp_tool_calls import call, load, native_calls
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
@@ -156,6 +156,28 @@ async def test_anthropic_replays_only_thinking_from_the_current_tool_prefix(tmp_
     assert str(bodies[3]["messages"]).count("tool-signature") == 1
     assert "Found it." in str(bodies[5])
     assert [key for key, _ in result_pairs("anthropic", transport.requests[5])] == ["load", "query"]
+
+
+@pytest.mark.parametrize("failure", ["incomplete", "duplicate_id"])
+async def test_failed_plan_request_keeps_work_mode_thinking_replayable(tmp_path: Path, failure: str) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": server(tmp_path / "docs")}))
+    failed = (
+        ControlledSSE(unfinished_events("anthropic", "eof")) if failure == "incomplete"
+        else tool_response("anthropic", call("same", "find_files"), call("same", "read_file"))
+    )
+    transport = RecordingTransport([
+        ControlledSSE(thinking_events()), failed, text_response("anthropic", "Resumed."),
+    ])
+    async with create_agent(replace(config, model="claude-opus-5-5"), transport=transport) as agent:
+        await complete_turn(agent, "Keep this.")
+        agent.switch_mode("plan")
+        events = [event async for event in agent.stream_reply("Interrupted question.")]
+        assert isinstance(events[-1], TurnFinished) and events[-1].reason == "failed"
+        agent.switch_mode("work")
+        await complete_turn(agent, "Continue.")
+    request = transport.requests[-1].content
+    assert b"Interrupted question." not in request
+    assert b"opaque-signature" in request and b"opaque-redacted" in request
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

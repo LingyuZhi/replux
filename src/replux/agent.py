@@ -23,7 +23,7 @@ from replux.events import (
     StepCacheUsage, ToolFinished, ToolStarted, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
-    AgentMode, AnthropicAdapter, ContextItem, IncompleteReplyError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
+    AgentMode, AnthropicAdapter, ContextItem, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
 from replux.permissions import (
@@ -202,9 +202,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                             else:
                                 yield replace(event, turn_id=turn_id, step=step)
                     assert response is not None
-                    ids = [call.id for call in response.tool_calls]
-                    if not all(ids) or len(set(ids)) != len(ids):
-                        raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
                 except LLMError as error:
                     reason = "failed"
                     try:

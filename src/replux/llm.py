@@ -56,6 +56,11 @@ class ModelResponse(Generic[ContextItem]):
     tool_calls: tuple[ToolCall, ...] = ()
     text: str = ""
 
+    def __post_init__(self) -> None:
+        ids = [call.id for call in self.tool_calls]
+        if not all(ids) or len(set(ids)) != len(ids):
+            raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
+
 
 ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | ModelResponse[ContextItem]
 
@@ -309,22 +314,13 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}
 
-    def _replay(self, context: list[MessageParam], tools: Sequence[ToolDefinition]) -> list[MessageParam]:
-        # These models bind thinking signatures to the preceding tool definitions.
-        if not self._config.mcp_servers or not self._config.model.startswith((
-            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
-        )):
-            return context
-        current = tuple(tools)
-        if self._previous_tools is not None and self._previous_tools != current:
-            self._thinking_from = len(context)
-        self._previous_tools = current
-        if not self._thinking_from:
-            return context
+    @staticmethod
+    def _replay(context: list[MessageParam], thinking_from: int) -> list[MessageParam]:
         # Keep the native history intact. Never reinsert old thinking when switching back.
+        if not thinking_from:
+            return context
         messages: list[MessageParam] = []
-        for message in context[:self._thinking_from]:
+        for message in context[:thinking_from]:
             content = message["content"]
             if message["role"] != "assistant" or isinstance(content, str):
                 messages.append(message)
@@ -332,13 +328,21 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             blocks = [block for block in content if not isinstance(block, (ThinkingBlock, RedactedThinkingBlock))]
             if blocks:
                 messages.append({"role": "assistant", "content": blocks})
-        return messages + context[self._thinking_from:]
+        return messages + context[thinking_from:]
 
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None, classifier: bool = False,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         config = self._request_config(classifier)
+        # These models bind thinking signatures to the preceding tool definitions.
+        bound = not classifier and bool(config.mcp_servers) and config.model.startswith((
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
+        ))
+        thinking_from = self._thinking_from
+        if bound and self._previous_tools is not None and self._previous_tools != tuple(tools):
+            thinking_from = len(context)
         try:
             content: list[ContentBlock] = []
             arguments: dict[int, list[str]] = {}
@@ -354,7 +358,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             async with await self._sdk.messages.create(
                 model=config.model,
                 max_tokens=config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
-                messages=context if classifier else self._replay(context, tools),
+                messages=self._replay(context, thinking_from) if bound else context,
                 cache_control={"type": "ephemeral"} if official_api and not classifier else omit,
                 system=system_prompt if system_prompt is not None else omit,
                 thinking=config.thinking if config.thinking is not None else omit,
@@ -428,10 +432,14 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 if not isinstance(block.input, dict):
                     raise IncompleteReplyError("Reply incomplete: tool call arguments are not a JSON object.")
                 calls.append(ToolCall(block.id, block.name, raw))
-            yield ModelResponse(
+            response = ModelResponse[MessageParam](
                 ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
                 "".join(block.text for block in content if block.type == "text"),
             )
+            if bound:
+                self._previous_tools = tuple(tools)
+                self._thinking_from = thinking_from
+            yield response
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
