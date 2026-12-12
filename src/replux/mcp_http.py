@@ -74,15 +74,19 @@ class MCPHTTPClient(httpx.AsyncClient):
             headers[key] = _header_from_env(name)
         if config.bearer_token_env:
             headers["Authorization"] = "Bearer " + _header_from_env(config.bearer_token_env)
-        self._credentials = sorted(
-            {value.removeprefix("Bearer ") for value in headers.values() if value}, key=len, reverse=True,
-        )
+        assert config.url is not None
+        credentials = {value.removeprefix("Bearer ") for value in headers.values() if value}
+        if query := httpx.URL(config.url).query:
+            credentials.add(query.decode("ascii"))
+        self._credentials = sorted(credentials, key=len, reverse=True)
+        # Preserve the SDK's long-lived receive channel and let MCP enforce longer deadlines.
+        read_timeout = max(300, config.startup_timeout_seconds, config.tool_timeout_seconds)
         super().__init__(
-            headers=headers, timeout=httpx.Timeout(30, read=300),
+            headers=headers, timeout=httpx.Timeout(30, read=read_timeout),
             event_hooks={"response": [_prepare_response]},
         )
 
-    def redact_error(self, text: str) -> str:
+    def redact(self, text: str) -> str:
         for value in self._credentials:
             text = text.replace(value, "[redacted]")
         return text

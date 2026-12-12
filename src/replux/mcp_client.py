@@ -80,58 +80,61 @@ class MCPClient:
         return tuple(tools)
 
     async def run(self, registry: ToolRegistry) -> None:
-        # Keep the SDK session on one task across Turns. End the startup
-        # deadline before reaping the process, including on discovery failure.
-        async with AsyncExitStack() as cleanup:
-            try:
-                async with asyncio.timeout(self.timeout) as deadline:
-                    transport: Transport
-                    redact_error: Callable[[str], str] = str
-                    if self.config.url:
-                        http = await cleanup.enter_async_context(MCPHTTPClient(self.config))
-                        redact_error = http.redact_error
-                        transport = streamable_http_client(self.config.url, http_client=http)
-                    else:
-                        streams = await cleanup.enter_async_context(stdio_transport(self.config, self.root))
-                        transport = nullcontext(streams)
-                    async with Client(validate_catalog(transport, self.tool_errors), mode="auto") as client:
-                        if info := client.server_info:
-                            self.summary = info.description or info.title or info.name
-                        tools = await self._list_tools(client)
-                        for definition in tools:
-                            tool = MCPToolWrapper(
-                                self.name, definition, client.session, self.config.tool_timeout_seconds, redact_error,
-                            )
-                            if error := registry.name_error(tool.name):
-                                self.tool_errors.append(error)
-                            else:
-                                self._tools.append(tool)
-                                self._names[tool.name] += 1
-                        deadline.reschedule(None)
-                        self.discovery_done.set()
-                        await self.stop.wait()
-            except* TimeoutError:
-                self.error = f"Startup timed out after {self.timeout:g}s."
-            except* MissingEnvironmentVariable:
-                self.error = "Missing required environment variable."
-            except* InvalidHeaderValue:
-                self.error = "Invalid HTTP header value in environment variable."
-            except* httpx.HTTPStatusError:
-                self.error = "Authentication failed for MCP server."
-            except* (httpx.TransportError, httpx.InvalidURL):
-                self.error = "Could not connect to the HTTP server."
-            except* FileNotFoundError:
-                self.error = "Program or working directory not found."
-            except* OSError:
-                self.error = "Could not start or communicate with the process."
-            except* (MCPError, ValidationError):
-                self.error = "MCP protocol error during discovery."
-            except* RuntimeError as errors:
-                # The SDK reports a rejected initialize version as a plain RuntimeError.
-                if not all(str(exc).startswith("Unsupported protocol version from the server:") for exc in errors.exceptions):
-                    raise
-                self.error = "Unsupported MCP protocol version."
-            self.discovery_done.set()
+        # Transport shutdown (session DELETE or child exit) can outlast discovery.
+        try:
+            async with AsyncExitStack() as cleanup:
+                await self._serve(registry, cleanup)
+        except* httpx.HTTPStatusError:
+            self.error = "Authentication failed for MCP server."
+        except* (httpx.TransportError, httpx.InvalidURL):
+            self.error = "Could not connect to the HTTP server."
+
+    async def _serve(self, registry: ToolRegistry, cleanup: AsyncExitStack) -> None:
+        try:
+            async with asyncio.timeout(self.timeout) as deadline:
+                transport: Transport
+                redact: Callable[[str], str] = str
+                if self.config.url:
+                    http = await cleanup.enter_async_context(MCPHTTPClient(self.config))
+                    redact = http.redact
+                    transport = streamable_http_client(self.config.url, http_client=http)
+                else:
+                    transport = stdio_transport(self.config, self.root)
+                streams = await cleanup.enter_async_context(transport)
+                async with Client(nullcontext(validate_catalog(streams, self.tool_errors)), mode="auto") as client:
+                    if info := client.server_info:
+                        self.summary = redact(info.description or info.title or info.name)
+                    tools = await self._list_tools(client)
+                    for definition in tools:
+                        tool = MCPToolWrapper(
+                            self.name, definition, client.session, self.config.tool_timeout_seconds, redact,
+                        )
+                        if error := registry.name_error(tool.name):
+                            self.tool_errors.append(error)
+                        else:
+                            self._tools.append(tool)
+                            self._names[tool.name] += 1
+                    deadline.reschedule(None)
+                    self.discovery_done.set()
+                    await self.stop.wait()
+        except* TimeoutError:
+            self.error = f"Startup timed out after {self.timeout:g}s."
+        except* MissingEnvironmentVariable:
+            self.error = "Missing required environment variable."
+        except* InvalidHeaderValue:
+            self.error = "Invalid HTTP header value in environment variable."
+        except* FileNotFoundError:
+            self.error = "Program or working directory not found."
+        except* OSError:
+            self.error = "Could not start or communicate with the process."
+        except* (MCPError, ValidationError):
+            self.error = "MCP protocol error during discovery."
+        except* RuntimeError as errors:
+            # The SDK reports a rejected initialize version as a plain RuntimeError.
+            if not all(str(exc).startswith("Unsupported protocol version from the server:") for exc in errors.exceptions):
+                raise
+            self.error = "Unsupported MCP protocol version."
+        self.discovery_done.set()
 
 
 class MCPManager:

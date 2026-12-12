@@ -1,7 +1,5 @@
 """Check MCP input schemas against their declared JSON Schema dialect."""
 
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 
@@ -9,7 +7,6 @@ from anyio.abc import ObjectReceiveStream, ObjectSendStream
 from jsonschema import SchemaError  # type: ignore[import-untyped]
 from jsonschema.validators import validator_for  # type: ignore[import-untyped]
 from mcp import JSONRPCRequest, JSONRPCResponse, Tool
-from mcp.client import Transport
 from mcp.shared.message import SessionMessage
 from mcp.types import RequestId
 from pydantic import ValidationError
@@ -58,12 +55,11 @@ class _CatalogWriter(ObjectSendStream[SessionMessage]):
         await self.stream.aclose()
 
 
-@asynccontextmanager
-async def validate_catalog(transport: Transport, errors: list[str]) -> AsyncIterator["TransportStreams"]:
+def validate_catalog(streams: "TransportStreams", errors: list[str]) -> "TransportStreams":
     # The SDK rejects a whole tools/list page if even one inputSchema is missing.
-    async with transport as (incoming, outgoing):
-        reader = _CatalogReader(incoming, errors)
-        yield reader, _CatalogWriter(outgoing, reader)
+    incoming, outgoing = streams
+    reader = _CatalogReader(incoming, errors)
+    return reader, _CatalogWriter(outgoing, reader)
 
 
 def input_validator_class(schema: dict[str, Any]) -> Any:

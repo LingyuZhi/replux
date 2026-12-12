@@ -27,17 +27,17 @@ class MCPToolWrapper(RegisteredTool):
 
     def __init__(
         self, server: str, tool: MCPTool, session: ClientSession,
-        timeout_seconds: float, redact_error: Callable[[str], str],
+        timeout_seconds: float, redact: Callable[[str], str],
     ) -> None:
         self.name = f"mcp__{server}__{tool.name}"
         self.selection = f"{server}/{tool.name}"
         self.load_hint = f"Use load_mcp_tools with {self.selection} and call it in a later Step."
         self.original_name = tool.name
         description = (tool.description or "").strip() or f"Call {tool.name} on {server}."
-        self._definition = ToolDefinition(self.name, description, tool.input_schema)
+        self._definition = ToolDefinition(self.name, redact(description), tool.input_schema)
         self.session = session
         self.timeout_seconds = timeout_seconds
-        self.redact_error = redact_error
+        self.redact = redact
         validator = input_validator_class(tool.input_schema)
         self.validator = validator(tool.input_schema, registry=Registry())
 
@@ -78,9 +78,9 @@ class MCPToolWrapper(RegisteredTool):
             return error_result("mcp_protocol_error", reason)
         if isinstance(result, InputRequiredResult):
             return error_result("mcp_protocol_error", "The MCP server requires an unsupported client interaction.")
-        text = "\n".join(item.text for item in result.content if item.type == "text")
+        text = self.redact("\n".join(item.text for item in result.content if item.type == "text"))
         if result.is_error:
-            return error_result("mcp_tool_error", self.redact_error(text))
+            return error_result("mcp_tool_error", text)
         return ToolResult("success", text)
 
 

@@ -43,7 +43,12 @@ class ServerEvents(httpx.AsyncByteStream):
 
 
 @pytest.fixture
-def endpoint(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
+def release_delete() -> asyncio.Event:
+    return asyncio.Event()
+
+
+@pytest.fixture
+def endpoint(monkeypatch: pytest.MonkeyPatch, release_delete: asyncio.Event) -> Iterator[list[httpx.Request]]:
     requests: list[httpx.Request] = []
     streams: list[ServerEvents] = []
 
@@ -56,10 +61,14 @@ def endpoint(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
         if request.method == "GET":
             return httpx.Response(405)
         if request.method == "DELETE":
+            if request.url.path == "/slow-delete":
+                await release_delete.wait()
             return httpx.Response(204)
         message = json.loads(request.content)
         method = message["method"]
-        if request.url == CONTEXT7:
+        if request.url.path == "/slow-delete" and method == "tools/list":
+            await asyncio.Event().wait()
+        if request.url == CONTEXT7 or request.url.path == "/slow-delete":
             return context7_response(method, message)
         result: dict[str, Any]
         if method == "server/discover":
@@ -102,10 +111,10 @@ def endpoint(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[httpx.Request]]:
 
 def search_error(request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
     query = message["params"]["arguments"]["query"]
-    if query == "credentials":
-        text = f"Invalid credentials: {request.headers['X-Key']} {request.headers['Authorization']}"
+    if query in {"credentials", "diagnostic"}:
+        text = f"Credentials at {request.url}: {request.headers['X-Key']} {request.headers['Authorization']}"
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
-            **MODERN, "isError": True, "content": [{"type": "text", "text": text}],
+            **MODERN, "isError": query == "credentials", "content": [{"type": "text", "text": text}],
         }})
     if query == "interactive":
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
@@ -122,7 +131,7 @@ def search_error(request: httpx.Request, message: dict[str, Any]) -> httpx.Respo
 
 
 def context7_response(method: str, message: dict[str, Any]) -> httpx.Response:
-    if method == "notifications/initialized":
+    if method in {"notifications/initialized", "notifications/cancelled"}:
         return httpx.Response(202)
     rpc = {"jsonrpc": "2.0", "id": message["id"]}
     headers = {}
@@ -148,6 +157,14 @@ def context7_response(method: str, message: dict[str, Any]) -> httpx.Response:
     return httpx.Response(200, headers=headers, json={**rpc, "result": result})
 
 
+def search_transport(protocol: str, query: str, reply: str = "Done.") -> RecordingTransport:
+    return RecordingTransport([
+        tool_response(protocol, load("select", "learn/microsoft_docs_search")),
+        tool_response(protocol, call("search", SEARCH, query=query)),
+        text_response(protocol, reply),
+    ])
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("path", ["/mcp", "/sse"])
 async def test_anonymous_search_uses_per_request_negotiation(
@@ -155,11 +172,7 @@ async def test_anonymous_search_uses_per_request_negotiation(
 ) -> None:
     url = f"https://learn.example{path}"
     config = load_config(config_file(tmp_path / "config.yaml", {"learn": {"url": url}}, protocol))
-    transport = RecordingTransport([
-        tool_response(protocol, load("select", "learn/microsoft_docs_search")),
-        tool_response(protocol, call("search", SEARCH, query="Azure Functions")),
-        text_response(protocol, "Done."),
-    ])
+    transport = search_transport(protocol, "Azure Functions")
     async with create_agent(config, transport=transport) as agent:
         events = await complete_turn(agent, "Find Azure Functions docs.", search="allow_once")
         assert agent.mcp_servers["learn"].loaded == ("microsoft_docs_search",)
@@ -287,11 +300,7 @@ async def test_protocol_rejections_are_returned_once_without_replaying_the_call(
     config = load_config(config_file(tmp_path / "config.yaml", {
         "learn": {"url": "https://docs.example/errors", "headers": {"X-Key": "key-secret"}},
     }))
-    transport = RecordingTransport([
-        tool_response("anthropic", load("select", "learn/microsoft_docs_search")),
-        tool_response("anthropic", call("search", SEARCH, query=query)),
-        text_response("anthropic", "Unable to search."),
-    ])
+    transport = search_transport("anthropic", query, "Unable to search.")
     async with create_agent(config, transport=transport) as agent:
         events = await complete_turn(agent, "Search.", search="allow_once")
     assert [json.loads(r.content)["method"] for r in endpoint] == ["server/discover", "tools/list", "tools/call"]
@@ -301,22 +310,20 @@ async def test_protocol_rejections_are_returned_once_without_replaying_the_call(
     assert reason in error["output"]
 
 
-async def test_echoed_credentials_are_removed_from_tool_errors(
-    tmp_path: Path, endpoint: list[httpx.Request], monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("query,status", [("credentials", "error"), ("diagnostic", "success")])
+async def test_echoed_credentials_are_removed_from_tool_results(
+    tmp_path: Path, endpoint: list[httpx.Request], monkeypatch: pytest.MonkeyPatch, query: str, status: str,
 ) -> None:
     monkeypatch.setenv("DOCS_TOKEN", "token-secret")
     config = load_config(config_file(tmp_path / "config.yaml", {"learn": {
-        "url": "https://docs.example/errors", "headers": {"X-Key": "key-secret"}, "bearer_token_env": "DOCS_TOKEN",
+        "url": "https://docs.example/errors?key=query-secret",
+        "headers": {"X-Key": "key-secret"}, "bearer_token_env": "DOCS_TOKEN",
     }}))
-    transport = RecordingTransport([
-        tool_response("anthropic", load("select", "learn/microsoft_docs_search")),
-        tool_response("anthropic", call("search", SEARCH, query="credentials")),
-        text_response("anthropic", "Unable to search."),
-    ])
+    transport = search_transport("anthropic", query)
     async with create_agent(config, transport=transport) as agent:
         events = await complete_turn(agent, "Search.", search="allow_once")
-    error = dict(result_pairs("anthropic", transport.requests[-1]))["search"]
-    assert error["error_code"] == "mcp_tool_error" and "Invalid credentials" in error["output"]
+    result = dict(result_pairs("anthropic", transport.requests[-1]))["search"]
+    assert result["status"] == status and "Credentials at" in result["output"]
     assert "secret" not in repr(events) and b"secret" not in transport.requests[-1].content
 
 
@@ -329,11 +336,7 @@ async def test_approval_and_server_status_show_no_http_secrets(
         "denied": {"url": "https://docs.example/denied", "headers": {"X-Key": "denied-secret"}},
         "off": {"url": CONTEXT7, "enabled": False},
     })
-    transport = RecordingTransport([
-        tool_response("anthropic", load("select", "learn/microsoft_docs_search")),
-        tool_response("anthropic", call("search", SEARCH, query="Azure Functions")),
-        text_response("anthropic", "Done."),
-    ])
+    transport = search_transport("anthropic", "Azure Functions")
     app = create_app(["--config", str(path)], transport=transport)
     async with app.run_test(size=(120, 40)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
@@ -390,3 +393,36 @@ async def test_tool_timeout_returns_an_unknown_outcome_without_retry_or_rediscov
     messages = [json.loads(r.content) for r in endpoint]
     assert [m["method"] for m in messages] == ["server/discover", "tools/list", "tools/call", "tools/call"]
     assert [m["params"]["arguments"]["query"] for m in messages[-2:]] == ["slow", "Azure Functions"]
+
+
+async def test_timed_out_legacy_discovery_releases_turn_before_session_cleanup(
+    tmp_path: Path, endpoint: list[httpx.Request], release_delete: asyncio.Event,
+) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "docs": {"url": "https://docs.example/slow-delete", "startup_timeout_seconds": 0.3},
+        "learn": {"url": LEARN},
+    }))
+    transport = search_transport("anthropic", "Azure Functions")
+    async with create_agent(config, transport=transport) as agent:
+        try:
+            async with asyncio.timeout(2):
+                await complete_turn(agent, "Find the docs.", search="allow_once")
+            assert "timed out" in (agent.mcp_servers["docs"].error or "")
+            assert dict(result_pairs("anthropic", transport.requests[-1]))["search"]["output"] == LINK
+        finally:
+            release_delete.set()
+    assert any(request.method == "DELETE" for request in endpoint)
+
+
+async def test_http_read_timeout_allows_the_configured_tool_deadline(
+    tmp_path: Path, endpoint: list[httpx.Request],
+) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "learn": {"url": LEARN, "tool_timeout_seconds": 600},
+    }))
+    transport = search_transport("anthropic", "Azure Functions")
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Find the docs.", search="allow_once")
+    request, = [r for r in endpoint if json.loads(r.content)["method"] == "tools/call"]
+    read_limit = request.extensions["timeout"]["read"]
+    assert read_limit is None or read_limit >= 600
