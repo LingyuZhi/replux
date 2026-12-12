@@ -4,6 +4,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from textual.pilot import Pilot
 from textual.widgets import Static, TextArea
 from textual.worker import WorkerCancelled
 
@@ -23,6 +24,13 @@ async def wait_for_cancellation(app: RepluxApp) -> None:
         pass
 
 
+async def wait_for_approval(app: RepluxApp, pilot: Pilot[None]) -> str:
+    async with asyncio.timeout(4):
+        while "Allow once" not in (panel := screen_text(app)):
+            await pilot.pause()
+        return panel
+
+
 async def test_review_mcp_arguments_and_grant_access_from_the_keyboard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -32,7 +40,7 @@ async def test_review_mcp_arguments_and_grant_access_from_the_keyboard(
     path = config_file(tmp_path / "config.yaml", {"docs": docs})
     args = {
         "path": "notes.txt", "query": "begin-" + "x" * 75 + "-end",
-        "filters": {"tag": "[bold]literal[/bold]"}, "topics": ["last-topic", None],
+        "filters": {"tag": "[bold]literal[/bold]"}, "topics": [*range(30), "last-topic", None],
         "limit": 12, "include": "last-field",
     }
     transport = RecordingTransport([
@@ -46,10 +54,7 @@ async def test_review_mcp_arguments_and_grant_access_from_the_keyboard(
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "Search both files."
         await pilot.press("enter")
-        async with asyncio.timeout(4):
-            while "Allow once" not in screen_text(app):
-                await pilot.pause()
-        panel = screen_text(app)
+        panel = await wait_for_approval(app, pilot)
         assert "Server: docs" in panel and "Tool: lookup" in panel
         assert 'path="notes.txt"' in panel and 'query="begin-' in panel and '…"' in panel
         assert "filters={…}" in panel and "topics=[…]" in panel and "2 more" in panel
@@ -90,10 +95,7 @@ async def test_strict_mcp_approval_shows_short_values_and_only_once_or_deny(tmp_
     async with app.run_test(size=(80, 16)) as pilot:
         app.query_one("#prompt", TextArea).text = "Look this up."
         await pilot.press("enter")
-        async with asyncio.timeout(4):
-            while "Allow once" not in screen_text(app):
-                await pilot.pause()
-        assert "Tool: load_mcp_tools" in screen_text(app)
+        assert "Tool: load_mcp_tools" in await wait_for_approval(app, pilot)
         await pilot.press("1")
         await pilot.pause()
         panel = screen_text(app)

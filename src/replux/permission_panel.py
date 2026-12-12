@@ -45,7 +45,8 @@ class PermissionPanel(Vertical):
     DEFAULT_CSS = """
     PermissionPanel { height: auto; border-top: solid $warning; padding: 0 2; }
     PermissionPanel > VerticalScroll { height: 20vh; min-height: 1; max-height: 8; scrollbar-size: 1 1; }
-    PermissionPanel > .mcp-details { height: auto; max-height: 38vh; }
+    PermissionPanel > .mcp-details { min-height: 4; max-height: 5; }
+    PermissionPanel > .mcp-details.expanded { height: 36vh; max-height: 16; }
     PermissionPanel > .permission-hint { color: $text-muted; }
     """
 
@@ -86,7 +87,7 @@ class PermissionPanel(Vertical):
         if self._preview is None:
             return f"{actions} · PgUp/PgDn history"
         toggle = "collapse" if self._expanded else "expand"
-        return f"E {toggle} arguments · Shift+Tab scroll · {actions}"
+        return f"E {toggle} arguments · Shift+Tab scroll · ↑↓ pick · Enter confirm · Esc deny"
 
     def action_toggle_arguments(self) -> None:
         if self._preview is None:
@@ -95,7 +96,9 @@ class PermissionPanel(Vertical):
         text = json.dumps(self._arguments, ensure_ascii=False, indent=2) if self._expanded else self._preview
         self.query_one(".mcp-arguments", Static).update(text)
         self.query_one(".permission-hint", Static).update(self._hint())
-        self.query_one(VerticalScroll).scroll_home(animate=False)
+        details = self.query_one(VerticalScroll)
+        details.set_class(self._expanded, "expanded")
+        details.scroll_home(animate=False)
 
     def _builtin_details(self) -> str:
         request = self.request
