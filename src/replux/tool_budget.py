@@ -4,25 +4,28 @@ from collections.abc import Sequence
 from dataclasses import replace
 import json
 from pathlib import Path
-from typing import Any
 
 from replux.context_budget import message_tokens
 from replux.llm import ContextItem, ProtocolAdapter, ToolCall
 from replux.tools import ToolImage, ToolResult
+from replux.tools.base import IMAGE_INPUT_DISABLED
+from replux.tools.read_file import resume_read
 from replux.tools.session import SessionDirectory
 
 
-def _save(call: ToolCall, result: ToolResult, session: SessionDirectory) -> ToolResult:
+def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, image_input: bool) -> ToolResult:
     details = dict(result.details)
-    if result.log_path is not None:
-        details["log_path"] = str(result.log_path)
-        # The log starts with command output, without the tool's status paragraph.
-        output = result.output.partition("\n\n")[2].removesuffix("\n")
+    if result.log is not None:
+        details["log_path"] = str(result.log.path)
+        output = result.output[result.log.preview_start:].removesuffix("\n")
         return replace(result, output=output, details=details)
     text = result.output
     if result.has_images:
         details["image_paths"] = [str(part.path) for part in result.content if isinstance(part, ToolImage)]
-        details["omitted"] = "images not sent due to the tool result budget"
+        if image_input:
+            details["omitted"] = "images not sent due to the tool result budget"
+        else:
+            details["image_notice"] = IMAGE_INPUT_DISABLED
         text = "\n".join(part for part in result.content if isinstance(part, str))
     path = details.get("path")
     if call.name.startswith("mcp__") and path:
@@ -41,12 +44,10 @@ def _save(call: ToolCall, result: ToolResult, session: SessionDirectory) -> Tool
     return replace(result, output=text, details=details, content=())
 
 
-def _excerpt(result: ToolResult, tokens: int) -> tuple[str, str]:
+def _excerpt(text: str, tokens: int, *, tail: bool) -> str:
     """Prefer whole lines and count escaping in the model's JSON string."""
     if not tokens:
-        return "", "all text"
-    text = result.output
-    tail = result.log_path is not None
+        return ""
     low, high = 0, min(len(text), tokens * 3)
     while low < high:
         end = (low + high + 1) // 2
@@ -56,51 +57,52 @@ def _excerpt(result: ToolResult, tokens: int) -> tuple[str, str]:
         else:
             high = end - 1
     if low == len(text):
-        return text, ""
+        return text
     if tail:
         cut = len(text) - low
-        if (newline := text.find("\n", cut - 1)) >= 0:
-            start = result.details.get("start_line", 1)
-            assert isinstance(start, int)
-            end = start + text.count("\n", 0, newline)
-            return text[newline + 1:], f"lines {start}-{end}"
-        return text[cut:], f"characters 1-{cut}"
-    if (newline := text.rfind("\n", 0, low + 1)) > 0:
-        output = text[:newline]
-        start = output.count("\n") + 2
-        end = text.count("\n") + 1
-        return output, f"lines {start}-{end}"
-    return text[:low], f"characters {low + 1}-{len(text)}"
+        newline = text.find("\n", cut - 1)
+        return text[newline + 1:] if newline >= 0 else text[cut:]
+    newline = text.rfind("\n", 0, low + 1)
+    return text[:newline] if newline > 0 else text[:low]
 
 
 def _preview(call: ToolCall, result: ToolResult, tokens: int) -> ToolResult:
-    output, omitted = _excerpt(result, tokens)
-    if not omitted:
+    text = result.output
+    output = _excerpt(text, tokens, tail=result.log is not None)
+    if output == text:
         return result
     details = dict(result.details)
-    # On a session file, resume within the selected page before using the
-    # tool's next_offset, which points past the entire page.
+    resume = None
     if call.name == "read_file" and "result_path" not in details and "start_line" in details:
-        start, end = details["start_line"], details["end_line"]
-        assert isinstance(start, int) and isinstance(end, int)
-        if len(output) < len(result.output.partition("\n")[0]):
-            column = details.get("column", 1)
-            assert isinstance(column, int)
-            fragment = output.partition("\t")[2]
-            if fragment:
-                details["resume"] = {"offset": start, "limit": 1, "column": column + len(fragment)}
-        else:
-            offset = start + output.count("\n") + 1
-            if offset <= end:
-                details["resume"] = {"offset": offset, "limit": end - offset + 1}
-                omitted = f"lines {offset}-{end}"
-    images = "images and " if "image_paths" in details else ""
+        details.pop("resume", None)
+        resume = resume_read(result, output)
+        if resume:
+            details["resume"] = resume
+    if not output:
+        omitted = "all text"
+    elif result.log is not None:
+        cut = len(text) - len(output)
+        start = details.get("start_line", 1)
+        assert isinstance(start, int)
+        lines = text.count("\n", 0, cut)
+        omitted = f"lines {start}-{start + lines - 1}" if text[cut - 1] == "\n" else f"characters 1-{cut}"
+    elif resume and "column" in resume:
+        omitted = f"line {resume['offset']} from column {resume['column']}"
+    elif resume:
+        omitted = f"lines {resume['offset']}-{details['end_line']}"
+    elif text[len(output)] == "\n":
+        first = output.count("\n") + 2
+        last = text.count("\n") + 1
+        omitted = f"lines {first}-{last}"
+    else:
+        omitted = f"characters {len(output) + 1}-{len(text)}"
+    images = "images and " if "omitted" in details else ""
     details["omitted"] = f"{images}{omitted} due to the tool result budget"
     return replace(result, output=output, details=details)
 
 
-def _blocks(items: list[ContextItem]) -> list[Any]:
-    """The mutable tool_result blocks or function_call_output items in a native batch."""
+def _blocks(items: list[ContextItem]) -> Sequence[object]:
+    """The tool_result blocks or function_call_output items in a native batch."""
     first = items[0]
     if isinstance(first, dict) and first.get("role") == "user":
         content = first["content"]
@@ -116,13 +118,17 @@ def budget_tool_results(
     single = min(window // 16, 8000)
     batch = min(window // 8, 16_000)
     target = min(single // 8, 1000)
-    native = adapter.tool_results(paired)
-    if any(result.has_images for _, result in paired):
-        adapter.trim_images([*history, *native])
-    blocks = _blocks(native)
+    selected = list(paired)
+
+    def measure() -> list[int]:
+        native = adapter.tool_results(selected)
+        if any(result.has_images for _, result in selected):
+            adapter.trim_images(native, history=history)
+        return [message_tokens(block) for block in _blocks(native)]
+
     # Anthropic shares one user message across all blocks. OpenAI has no outer message.
     framing = sum(message_tokens(item) for item in adapter.tool_results(()))
-    sizes = [message_tokens(block) for block in blocks]
+    sizes = measure()
     total = framing + sum(sizes)
     saved: dict[int, ToolResult] = {}
 
@@ -134,23 +140,33 @@ def budget_tool_results(
             preview = _preview(call, result, tokens)
             block, = _blocks(adapter.tool_results([(call, preview)]))
             cost = message_tokens(block)
-            if cost <= limit or not tokens:
+            if cost <= limit or not preview.output:
                 break
-            tokens = max(0, tokens - (cost - limit))
-        blocks[index] = block
+            tokens = max(0, min(tokens, cost) - (cost - limit))
+        selected[index] = call, preview
         total += cost - sizes[index]
         sizes[index] = cost
 
     # Stable order handles all oversized results first, then the largest remaining ones.
-    for index in sorted(range(len(paired)), key=sizes.__getitem__, reverse=True):
+    def order(index: int) -> tuple[int, int]:
+        return sizes[index], -index
+
+    remaining = sorted(range(len(paired)), key=order)
+    while remaining:
+        index = remaining.pop()
         if sizes[index] <= single and total <= batch:
             break
-        saved[index] = _save(*paired[index], session)
+        saved[index] = _save(*paired[index], session, image_input=adapter.image_input)
         show(index, single)
+        if paired[index][1].has_images and adapter.image_input:
+            # Removing an image can bring an earlier image back into the request.
+            sizes = measure()
+            total = framing + sum(sizes)
+            remaining.sort(key=order)
 
     # Paths and execution facts remain mandatory even if no preview fits.
     for index in saved:
         if total <= batch:
             break
         show(index, sizes[index] - (total - batch))
-    return native
+    return adapter.tool_results(selected)

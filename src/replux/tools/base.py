@@ -22,8 +22,17 @@ ToolStatus = Literal["success", "error", "cancelled", "skipped"]
 
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
 OUTPUT_LIMIT_BYTES = 50 * 1024
+IMAGE_INPUT_DISABLED = "Images not sent. Image input is disabled."
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+
+
+@dataclass(frozen=True)
+class CommandLog:
+    """The capture file and the position of its preview after the command status."""
+
+    path: Path
+    preview_start: int
 
 
 @dataclass(frozen=True)
@@ -35,8 +44,7 @@ class ToolResult:
     error_code: str | None = None
     details: dict[str, object] = field(default_factory=dict)
     content: tuple[str | ToolImage, ...] = ()
-    # Commands always capture a log, even when their own preview fits.
-    log_path: Path | None = field(default=None, repr=False, compare=False)
+    log: CommandLog | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.status not in get_args(ToolStatus):
@@ -60,7 +68,7 @@ class ToolResult:
     def to_json(self, *, text_only: bool = False) -> str:
         output = self.output
         if text_only and self.has_images:
-            output += "\n[Images not sent. Image input is disabled.]"
+            output += f"\n[{IMAGE_INPUT_DISABLED}]"
         return self._json(output)
 
     def _json(self, output: str) -> str:

@@ -22,20 +22,24 @@ from tests.test_permission_acceptance import complete_turn, text_response, tool_
 from tests.test_tool_batch import open_client, read_call, result_pairs
 
 
-@pytest.mark.parametrize("protocol,frame", [("anthropic", 25), ("openai", 20)])
+def fill_read_result(protocol: str, tokens: int, prefix: str, details: dict[str, object]) -> str:
+    # The empty native envelope for a four-character call ID takes 25 or 20 tokens.
+    frame = 25 if protocol == "anthropic" else 20
+    empty = json.dumps({"status": "success", "output": prefix, "details": details}, ensure_ascii=False)
+    return "x" * ((tokens - frame) * 3 - len(empty.encode()))
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_single_result_keeps_the_exact_limit_and_saves_one_more_byte(
-    protocol: str, frame: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     path = tmp_path / "values"
     config = replace(provider_config(protocol), context_window=16_015)
-    # The native block with call ID "read" costs 25 or 20 tokens. Fill the
-    # remaining bytes of the 1000-token allowance with exact UTF-8 text.
     first_line = "时间 12:04:11 loss=0.1234567"
     prefix = f"1\t{first_line}\n2\t"
     details = {"path": str(path), "start_line": 1, "end_line": 2}
-    empty = json.dumps({"status": "success", "output": prefix, "details": details}, ensure_ascii=False)
-    value = "x" * ((1000 - frame) * 3 - len(empty.encode()))
+    value = fill_read_result(protocol, 1000, prefix, details)
     transport = RecordingTransport([])
     async with create_agent(config, transport=transport) as agent:
         for suffix in ("", "!"):
@@ -97,10 +101,10 @@ async def test_batch_uses_call_order_and_counts_replacements_before_collapsing_m
                 assert payload["output"] == original
 
 
-@pytest.mark.parametrize("protocol,frame,outer", [("anthropic", 25, 10), ("openai", 20, 0)])
+@pytest.mark.parametrize("protocol,outer", [("anthropic", 10), ("openai", 0)])
 @pytest.mark.parametrize("window,limit", [(32_007, 4000), (256_000, 16_000)])
 async def test_exact_batch_limit_includes_one_shared_anthropic_message(
-    protocol: str, frame: int, outer: int, window: int, limit: int, tmp_path: Path,
+    protocol: str, outer: int, window: int, limit: int, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -109,8 +113,7 @@ async def test_exact_batch_limit_includes_one_shared_anthropic_message(
     for name, tokens in [("left", limit // 4), ("same", limit // 4), ("last", limit // 2 - outer)]:
         path = tmp_path / name
         details = {"path": str(path), "start_line": 1, "end_line": 1}
-        empty = json.dumps({"status": "success", "output": "1\t", "details": details})
-        path.write_text("x" * ((tokens - frame) * 3 - len(empty.encode())), encoding="utf-8")
+        path.write_text(fill_read_result(protocol, tokens, "1\t", details), encoding="utf-8")
         calls.append(read_call(name, name))
     transport = RecordingTransport([])
     async with create_agent(config, transport=transport) as agent:
@@ -255,6 +258,38 @@ async def test_read_file_pages_through_one_long_json_line_without_copying_it(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_read_file_can_page_past_50_kib_on_a_single_command_log_line(
+    protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    prefix = '{"report":"' + "测" * 23000
+    line = prefix + 'value=0.1254321' + "x" * 6000 + '"}'
+    (tmp_path / "metrics").write_text(line, encoding="utf-8")
+    transport = RecordingTransport([
+        tool_response(protocol, call("run", "run_command", command="cat metrics")), text_response(protocol, "Saved."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport, permission_mode="bypassPermissions") as agent:
+        await complete_turn(agent, "Run the command.")
+        run = dict(result_pairs(protocol, transport.requests[-1]))["run"]
+        log = Path(run["details"]["log_path"])
+        assert "0.1254321" not in run["output"]
+        transport.enqueue(
+            tool_response(
+                protocol, call("first", "read_file", path=str(log), column=1, limit=1),
+                call("last", "read_file", path=str(log), column=len(prefix) + 1, limit=1),
+            ),
+            text_response(protocol, "Read."),
+        )
+        events = await complete_turn(agent, "Read both locations.")
+        first = next(e.result for e in events if isinstance(e, ToolFinished) and e.call_id == "first")
+        assert first.output.startswith('1\t{"report"') and len(first.output.encode()) <= 50 * 1024
+        results = dict(result_pairs(protocol, transport.requests[-1]))
+        assert results["first"]["details"]["resume"]["column"] == len(results["first"]["output"][2:]) + 1
+        assert results["last"]["output"] == "1\t" + line[len(prefix):]
+        assert list(log.parent.iterdir()) == [log]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("image_input", [False, True])
 async def test_image_over_budget_reuses_only_the_original_and_respects_image_input(
     protocol: str, image_input: bool, tmp_path: Path,
@@ -271,6 +306,38 @@ async def test_image_over_budget_reuses_only_the_original_and_respects_image_inp
         sent = native_results(transport.requests[-1])["page"]
         assert isinstance(sent, str) and str(original) in sent and picture["data"] not in sent
         assert ("budget" if image_input else "Image input is disabled") in sent
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_collapsed_image_does_not_evict_earlier_images(protocol: str, tmp_path: Path) -> None:
+    config = result_config(
+        tmp_path, protocol, page={"content": [screenshot(32, 32, "blue")] * 8},
+        large={"content": [screenshot(2048, 1024, "green")]},
+    )
+    transport = page_transport(
+        protocol, tool_response(protocol, call("large", LOOKUP, key="large")), text_response(protocol, "Done."),
+    )
+    async with create_agent(replace(config, context_window=32_000), transport=transport) as agent:
+        await complete_turn(agent, "Compare the views.", page="allow_session")
+        before, after = [native_results(request) for request in transport.requests[-2:]]
+        assert isinstance(after["large"], str)
+        assert len(before["page"]) == 16 and before["page"] == after["page"]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_disabled_image_input_notice_survives_a_text_budget_preview(protocol: str, tmp_path: Path) -> None:
+    config = result_config(tmp_path, protocol, image_input=False, page={
+        "content": [{"type": "text", "text": "x" * 30000}, screenshot(32, 32, "blue")],
+    })
+    transport = page_transport(protocol, text_response(protocol, "Done."))
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Read the caption.", page="allow_once")
+        sent = native_results(transport.requests[-1])["page"]
+        assert "Image input is disabled" in sent
+        details = json.loads(sent)["details"]
+        assert "images" not in details["omitted"]
+        image, = details["image_paths"]
+        assert Path(image).is_file()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

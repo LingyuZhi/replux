@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 import json
 from pathlib import Path
 from types import TracebackType
-from typing import Generic, Literal, Self, TYPE_CHECKING, TypeVar, cast
+from typing import Any, Generic, Literal, Self, TYPE_CHECKING, TypeVar, cast
 
 from anthropic import APIConnectionError, APIError, APITimeoutError, AsyncAnthropic, DefaultAsyncHttpxClient, NOT_GIVEN, omit
 from anthropic.types import ContentBlock, MessageParam, RedactedThinkingBlock, ThinkingBlock, ToolParam
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 StreamEvent = AgentEvent
 ContextItem = TypeVar("ContextItem")
-ResultBlock = TypeVar("ResultBlock", bound=Mapping[str, object])
 AgentMode = Literal["work", "plan"]
 CLASSIFIER_MAX_OUTPUT_TOKENS = 128
 
@@ -249,17 +248,6 @@ class LLMClient(ABC):
         await self.aclose()
 
 
-def _trim_tool_images(outputs: Iterable[list[ResultBlock]]) -> bool:
-    # These lists belong to the Conversation Context. Keep the text (including
-    # paths) there and leave the original Tool Results in the Transcript intact.
-    images = [(blocks, part) for blocks in outputs for part in blocks if part["type"] in ("image", "input_image")]
-    if len(images) <= 8:
-        return False
-    for blocks, part in images[:-4]:
-        blocks.remove(part)
-    return True
-
-
 class ProtocolAdapter(ABC, Generic[ContextItem]):
     """Make single model requests in one protocol's native context format."""
 
@@ -273,9 +261,32 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def _replay(self, context: list[ContextItem], tools: Sequence[ToolDefinition]) -> list[ContextItem]:
         return context
 
+    @property
+    def image_input(self) -> bool:
+        return self._config.image_input
+
     @abstractmethod
-    def trim_images(self, context: list[ContextItem]) -> None:
-        """Apply the protocol's image limit to newly committed history before estimating or sending it."""
+    def _image_outputs(self, context: list[ContextItem]) -> Iterable[list[Any]]:
+        """Yield native Tool Result content lists eligible for image removal."""
+
+    def trim_images(self, context: list[ContextItem], *, history: list[ContextItem] | None = None) -> None:
+        """When estimating a new batch, count earlier images without changing history."""
+        images = [
+            (blocks, part) for blocks in self._image_outputs(context)
+            for part in blocks if part["type"] in ("image", "input_image")
+        ]
+        prior = 0
+        if history is not None:
+            prior = sum(
+                part["type"] in ("image", "input_image")
+                for blocks in self._image_outputs(history) for part in blocks
+            )
+        if prior + len(images) <= 8:
+            return
+        for blocks, part in images[:-4]:
+            blocks.remove(part)
+        if history is None:
+            self._last_input = None
 
     def context_budget(
         self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
@@ -385,13 +396,14 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 messages.append({"role": "assistant", "content": blocks})
         return messages + context[thinking_from:]
 
-    def trim_images(self, context: list[MessageParam]) -> None:
-        if not self._signed_prefix and _trim_tool_images(
-            block["content"]
-            for message in context if message["role"] == "user" and isinstance(message["content"], list)
-            for block in message["content"] if block["type"] == "tool_result" and isinstance(block["content"], list)
-        ):
-            self._last_input = None
+    def _image_outputs(self, context: list[MessageParam]) -> Iterable[list[ResultContent]]:
+        if self._signed_prefix:
+            return
+        for message in context:
+            if message["role"] == "user" and isinstance(message["content"], list):
+                for block in message["content"]:
+                    if block["type"] == "tool_result" and isinstance(block["content"], list):
+                        yield block["content"]
 
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
@@ -512,7 +524,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
 
     def _tool_content(self, result: ToolResult) -> str | list[ResultContent]:
-        content = result.model_content(image_input=self._config.image_input)
+        content = result.model_content(image_input=self.image_input)
         if isinstance(content, str):
             return content
         return [
@@ -563,12 +575,11 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             for tool in tools
         ]
 
-    def trim_images(self, context: list[ResponseInputItemParam]) -> None:
-        if _trim_tool_images(
+    def _image_outputs(self, context: list[ResponseInputItemParam]) -> Iterable[ResponseFunctionCallOutputItemListParam]:
+        return (
             output for item in context
             if item.get("type") == "function_call_output" and isinstance(output := item.get("output"), list)
-        ):
-            self._last_input = None
+        )
 
     async def _stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
@@ -662,7 +673,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             raise _request_error(error, thinking=config.thinking_effort is not None) from error
 
     def _tool_content(self, result: ToolResult) -> str | ResponseFunctionCallOutputItemListParam:
-        content = result.model_content(image_input=self._config.image_input)
+        content = result.model_content(image_input=self.image_input)
         if isinstance(content, str):
             return content
         return [

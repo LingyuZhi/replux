@@ -9,7 +9,7 @@ from typing import BinaryIO
 
 from pydantic import Field
 
-from replux.tools.base import OUTPUT_LIMIT_BYTES, Tool, ToolCategory, ToolParams, ToolResult, ToolStatus, error_result
+from replux.tools.base import CommandLog, OUTPUT_LIMIT_BYTES, Tool, ToolCategory, ToolParams, ToolResult, ToolStatus, error_result
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
 from replux.tools.plan_command import PlanCommandError, checked_plan_command
 from replux.tools.session import SessionDirectory
@@ -283,4 +283,4 @@ def _result(
         else:
             details["truncated_by"] = "bytes"
     output = " ".join(notes) if not shown else " ".join(notes) + "\n\n" + shown
-    return ToolResult(status, output, error_code, details, log_path=log_path)
+    return ToolResult(status, output, error_code, details, log=CommandLog(log_path, len(output) - len(shown)))

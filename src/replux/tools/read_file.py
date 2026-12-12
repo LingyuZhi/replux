@@ -1,5 +1,6 @@
 """Read a UTF-8 text file as numbered lines."""
 
+import codecs
 from collections.abc import Callable
 import os
 from pathlib import Path
@@ -46,9 +47,9 @@ class ReadFileTool(Tool[ReadFileParams]):
         "Read a UTF-8 text file. Start here to inspect the relevant lines before changing an existing file. "
         "Each output line is '<line number>\\t<content>', numbered from 1. "
         "Use offset and limit to read a range and continue at the returned offset, or tail_lines to read the end. "
-        "For a budget preview, read result_path if provided. Use resume on the same path to continue a partial line. "
-        "Output stops at 2000 lines or 50 KiB. If a single line is too large to return, inspect the relevant part "
-        "with a read-only command permitted in the current mode. "
+        "For a budget preview, read result_path if provided. Use the arguments in resume on the same path to continue. "
+        "Output stops at 2000 lines or 50 KiB. For an oversized line, start with column=1 and limit=1 "
+        "or use a read-only command permitted in the current mode. "
         "Binary files and other encodings are not supported."
     )
     params_model = ReadFileParams
@@ -135,7 +136,11 @@ def _select(file: BinaryIO, target: Path, params: ReadFileParams, checkpoint: Ca
     used = 0
     number = 0
     truncated_by: str | None = None
-    while (line := _next_line(file, checkpoint)) is not None:
+    while True:
+        column = params.column if number + 1 == offset else None
+        line = _next_line(file, checkpoint, column)
+        if line is None:
+            break
         number += 1
         content, size, binary = line
         if binary:
@@ -145,17 +150,24 @@ def _select(file: BinaryIO, target: Path, params: ReadFileParams, checkpoint: Ca
         if len(shown) == limit:
             truncated_by = "lines"
             break
+        if column is not None:
+            if not size:
+                return error_result(
+                    "column_out_of_range", f"Column {column} is beyond line {number} of {target}.",
+                    path=str(target), line=number,
+                )
+            prefix = f"{number}\t"
+            room = OUTPUT_LIMIT_BYTES - len(prefix)
+            if size > room:
+                # The byte boundary may fall inside the last character.
+                page, _ = codecs.utf_8_decode(content[:room], "strict", False)
+                return ToolResult("success", prefix + page, details={
+                    "path": str(target), "start_line": number, "end_line": number, "column": column,
+                    "truncated_by": "bytes", "resume": {"offset": number, "limit": 1, "column": column + len(page)},
+                })
         fits = size <= OUTPUT_LIMIT_BYTES
         if fits:
-            text = content.decode("utf-8")
-            if number == offset and params.column is not None:
-                if params.column > len(text):
-                    return error_result(
-                        "column_out_of_range", f"Column {params.column} is beyond line {number} of {target}.",
-                        path=str(target), line=number, line_characters=len(text),
-                    )
-                text = text[params.column - 1:]
-            formatted = f"{number}\t{text}"
+            formatted = f"{number}\t{content.decode('utf-8')}"
             cost = len(formatted.encode()) + (1 if shown else 0)
             fits = used + cost <= OUTPUT_LIMIT_BYTES
         if not fits:
@@ -184,6 +196,23 @@ def _select(file: BinaryIO, target: Path, params: ReadFileParams, checkpoint: Ca
     return ToolResult("success", output, details=details)
 
 
+def resume_read(result: ToolResult, preview: str) -> dict[str, int] | None:
+    """Continue within a selected page, before the tool's next_offset."""
+    start, end = result.details["start_line"], result.details["end_line"]
+    assert isinstance(start, int) and isinstance(end, int)
+    if len(preview) < len(result.output.partition("\n")[0]):
+        column = result.details.get("column", 1)
+        assert isinstance(column, int)
+        count = len(preview) - len(f"{start}\t")
+        if count <= 0:
+            return None
+        return {"offset": start, "limit": 1, "column": column + count}
+    offset = start + preview.count("\n") + 1
+    if offset <= end:
+        return {"offset": offset, "limit": end - offset + 1}
+    return None
+
+
 def _binary_file(target: Path) -> ToolResult:
     return error_result(
         "binary_file", f"{target} looks like a binary file; only UTF-8 text is supported.", path=str(target),
@@ -195,26 +224,38 @@ def _oversized_line(target: Path, number: int, size: int) -> ToolResult:
     return ToolResult(
         "success",
         f"Line {number} is {size} bytes and does not fit in the 50 KiB read limit. "
-        f"Read part of it with a command, for example: {command}",
+        f"Use offset={number}, column=1 and limit=1 to page through it, or run: {command}",
         details={"path": str(target), "line": number, "line_bytes": size, "truncated_by": "bytes"},
     )
 
 
-def _next_line(file: BinaryIO, checkpoint: Callable[[], None]) -> tuple[bytes, int, bool] | None:
-    """Return the line without its newline (kept only up to the output limit), its full size, and whether it has NUL."""
-    checkpoint()
+def _next_line(
+    file: BinaryIO, checkpoint: Callable[[], None], column: int | None,
+) -> tuple[bytes, int, bool] | None:
+    """Count the selected suffix, retaining at most one page, even on a long log line."""
+    skip = (column or 1) - 1
+    decoder = codecs.getincrementaldecoder("utf-8")() if skip else None
     request = OUTPUT_LIMIT_BYTES + 1
-    content = piece = file.readline(request)
-    if not content:
+    checkpoint()
+    piece = file.readline(request)
+    if not piece:
         return None
-    size = len(content)
-    binary = b"\0" in content
-    while not piece.endswith(b"\n") and len(piece) == request and not binary:
+    content = b""
+    size = 0
+    while True:
+        if b"\0" in piece:
+            return b"", 0, True
+        done = piece.endswith(b"\n") or len(piece) < request
+        piece = piece.removesuffix(b"\n")
+        if decoder is not None:
+            text = decoder.decode(piece, final=done)
+            piece = text[skip:].encode()
+            skip = max(0, skip - len(text))
+        if size < OUTPUT_LIMIT_BYTES:
+            content += piece[:OUTPUT_LIMIT_BYTES - size]
+        size += len(piece)
+        if done:
+            return content, size, False
         checkpoint()
         request = _CHUNK_BYTES
         piece = file.readline(request)
-        size += len(piece)
-        binary = b"\0" in piece
-    if piece.endswith(b"\n"):
-        size -= 1
-    return content.removesuffix(b"\n"), size, binary
