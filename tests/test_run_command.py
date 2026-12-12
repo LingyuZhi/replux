@@ -197,6 +197,9 @@ def test_run_command_schema_is_execute_and_keeps_the_production_limits() -> None
     {"command": "printf hi", "timeout_seconds": 1.5},
     {"command": "printf hi", "timeout_seconds": "10"},
     {"command": "printf hi", "timeout_seconds": True},
+    {"command": "printf hi > side.txt", "tail_lines": 0},
+    {"command": "printf hi > side.txt", "tail_lines": 2001},
+    {"command": "printf hi > side.txt", "tail_lines": True},
     {"command": 1},
     {"cwd": "sub"},
     {"command": "printf hi", "extra": True},
@@ -343,6 +346,28 @@ async def test_a_byte_cut_then_a_line_cut_does_not_keep_a_stale_fragment(
     assert "the last 2 lines" in result.output
     assert "also exceeded 10 bytes" in result.output
     assert result.output.endswith("L2\nL3\n")
+
+
+async def test_preview_keeps_whole_lines_when_the_byte_limit_splits_an_earlier_line(commands: Commands) -> None:
+    registry = commands.registry(byte_limit=12)
+    result = await run(registry, command="printf 'start\\n0.1234567\\n0.1234568'", tail_lines=2)
+    assert result.output.split("\n\n", 1)[1] == "0.1234568"
+    assert result.details["truncated_by"] == "bytes"
+    assert (result.details["start_line"], result.details["end_line"]) == (3, 3)
+    assert "line_fragment" not in result.details
+    assert "12 bytes" in result.output and "the last 12 bytes" not in result.output
+    assert Path(str(result.details["log_path"])).read_bytes() == b"start\n0.1234567\n0.1234568"
+
+
+async def test_tail_lines_keeps_short_output_and_respects_a_smaller_tool_limit(commands: Commands) -> None:
+    registry = commands.registry(line_limit=2)
+    short = await run(registry, command="printf 'first\\n\\n'", tail_lines=5)
+    assert short.output == "Command finished with exit code 0.\n\nfirst\n\n"
+    assert "log_path" not in short.details and "truncated_by" not in short.details
+    assert (short.details["start_line"], short.details["end_line"]) == (1, 2)
+    longer = await run(registry, command="printf 'first\\n\\nlast\\n'", tail_lines=5)
+    assert longer.output.split("\n\n", 1)[1] == "\nlast\n"
+    assert (longer.details["start_line"], longer.details["end_line"]) == (2, 3)
 
 
 async def test_closing_stdout_does_not_outrun_the_timeout(commands: Commands, tmp_path: Path) -> None:
@@ -538,6 +563,17 @@ async def test_a_log_limit_stops_the_command_and_keeps_only_the_prefix(
     assert "not the complete command output" in result.output
     assert "full captured output" not in result.output
     assert process_state(int(pid_path.read_text())) == "dead"
+
+
+async def test_short_preview_reports_the_line_range_in_the_captured_prefix(commands: Commands) -> None:
+    registry = commands.registry(log_limit=13, byte_limit=8)
+    result = await run(registry, command="printf 'one\\ntwo\\nthree\\nfour\\n'; sleep 30", tail_lines=1)
+    assert result.error_code == "output_limit_exceeded"
+    assert result.details["side_effects"] == "kept"
+    assert (result.details["start_line"], result.details["end_line"]) == (3, 3)
+    assert "only the captured prefix" in result.output and "full captured output" not in result.output
+    assert result.output.split("\n\n", 1)[1] == "three"
+    assert Path(str(result.details["log_path"])).read_bytes() == b"one\ntwo\nthree"
 
 
 async def test_session_logs_remain_readable_and_disappear_on_exit(

@@ -60,16 +60,17 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
     assert {tool["name"]: set(tool["input_schema"]["properties"]) for tool in tools} == {
         "find_files": {"pattern", "path", "limit", "include_hidden", "include_ignored"},
         "search_content": {"pattern", "path", "literal", "include_hidden", "include_ignored", "limit"},
-        "read_file": {"path", "offset", "limit"},
+        "read_file": {"path", "offset", "limit", "tail_lines"},
         "edit_file": {"path", "edits"},
         "write_file": {"path", "content"},
-        "run_command": {"command", "cwd", "timeout_seconds"},
+        "run_command": {"command", "cwd", "timeout_seconds", "tail_lines"},
     }
     descriptions = {tool["name"]: tool["description"].lower() for tool in tools}
     assert "glob" in descriptions["find_files"] and "search_content" in descriptions["find_files"]
     assert "matching lines" in descriptions["search_content"] and "run_command" in descriptions["search_content"]
     assert "before changing" in descriptions["read_file"]
     assert "read-only command" in descriptions["read_file"]
+    assert "tail_lines" in descriptions["read_file"] and "tail_lines" in descriptions["run_command"]
     assert "read_file" in descriptions["edit_file"] and "local replacements" in descriptions["edit_file"]
     assert "read_file" in descriptions["write_file"] and "entire contents" in descriptions["write_file"]
     command = descriptions["run_command"]

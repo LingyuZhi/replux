@@ -49,6 +49,11 @@ def test_read_file_schema_comes_from_its_strict_parameter_model() -> None:
     {"path": "a.txt", "offset": 0},
     {"path": "a.txt", "limit": 0},
     {"path": "a.txt", "limit": 2001},
+    {"path": "a.txt", "tail_lines": 0},
+    {"path": "a.txt", "tail_lines": 2001},
+    {"path": "a.txt", "tail_lines": True},
+    {"path": "a.txt", "tail_lines": 1, "offset": 1},
+    {"path": "a.txt", "tail_lines": 1, "limit": 2},
     {},
 ])
 async def test_invalid_model_arguments_become_an_error_result_without_reading(
@@ -204,9 +209,12 @@ async def test_offset_and_limit_select_actual_lines_with_a_continuation(tmp_path
     assert "next_offset" not in last.details
 
 
-async def test_lines_keep_carriage_returns_and_final_lines_without_newline(tmp_path: Path) -> None:
+@pytest.mark.parametrize("options", [{}, {"tail_lines": 10}])
+async def test_lines_keep_carriage_returns_and_final_lines_without_newline(
+    tmp_path: Path, options: dict[str, int],
+) -> None:
     (tmp_path / "a.txt").write_bytes(b"one\r\n\ntwo")
-    result = await read(create_default_registry(tmp_path), path="a.txt")
+    result = await read(create_default_registry(tmp_path), path="a.txt", **options)
     assert result.output == "1\tone\r\n2\t\n3\ttwo"
 
 
@@ -216,6 +224,7 @@ async def test_empty_file_and_offset_past_the_end(tmp_path: Path) -> None:
     registry = create_default_registry(tmp_path)
     empty = await read(registry, path="empty.txt")
     assert (empty.status, empty.output) == ("success", "The file is empty.")
+    assert await read(registry, path="empty.txt", tail_lines=1) == empty
     beyond = await read(registry, path="a.txt", offset=3)
     assert (beyond.status, beyond.error_code) == ("error", "offset_out_of_range")
     assert "2 lines" in beyond.output
@@ -249,6 +258,8 @@ async def test_expected_read_failures_are_explicit_error_results(tmp_path: Path,
     assert (result.status, result.error_code) == ("error", code)
     assert result.output.isascii() and result.output
     assert "secret" not in result.output
+    if setup in {"latin1", "binary"}:
+        assert await read(create_default_registry(tmp_path), path="target", tail_lines=1) == result
 
 
 async def test_default_line_limit_keeps_the_head_and_reports_the_next_offset(tmp_path: Path) -> None:
@@ -279,6 +290,19 @@ async def test_byte_limit_keeps_whole_utf8_lines_and_reports_the_next_offset(tmp
     assert notice == f"[Showing lines 2-{end} (50 KiB limit). Use offset={end + 1} to continue.]"
 
 
+async def test_tail_keeps_the_last_whole_numbered_lines_within_the_byte_limit(tmp_path: Path) -> None:
+    wide = "测" * 17064
+    (tmp_path / "metrics.log").write_text(f"before\n{wide}\nend\n", encoding="utf-8")
+    result = await read(create_default_registry(tmp_path), path="metrics.log", tail_lines=3)
+    body, notice = result.output.split("\n\n")
+    assert body == f"2\t{wide}\n3\tend"
+    assert len(body.encode()) == 50 * 1024
+    assert "50 KiB" in notice and "offset=4" not in notice
+    assert result.details == {
+        "path": str(tmp_path / "metrics.log"), "start_line": 2, "end_line": 3, "truncated_by": "bytes",
+    }
+
+
 async def test_oversized_first_line_is_explained_without_a_forged_offset(tmp_path: Path) -> None:
     (tmp_path / "min.js").write_text("x" * (60 * 1024) + "\nnext\n", encoding="utf-8")
     registry = create_default_registry(tmp_path)
@@ -289,6 +313,15 @@ async def test_oversized_first_line_is_explained_without_a_forged_offset(tmp_pat
     assert "head -c" in result.output and "min.js" in result.output
     assert "xxx" not in result.output
     assert (await read(registry, path="min.js", offset=2)).output == "2\tnext"
+
+
+async def test_oversized_final_line_does_not_substitute_earlier_lines_or_invent_an_offset(tmp_path: Path) -> None:
+    target = tmp_path / "trace.log"
+    target.write_bytes(b"earlier\n" + b"x" * 150_000)
+    result = await read(create_default_registry(tmp_path), path=target.name, tail_lines=2)
+    assert result.details == {"path": str(target), "line": 2, "line_bytes": 150_000, "truncated_by": "bytes"}
+    assert "Line 2 is 150000 bytes" in result.output
+    assert "earlier" not in result.output
 
 
 async def test_file_operation_timeout_waits_until_the_worker_stops() -> None:

@@ -13,6 +13,7 @@ from replux.tools.base import OUTPUT_LIMIT_BYTES, Tool, ToolCategory, ToolParams
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
 from replux.tools.plan_command import PlanCommandError, checked_plan_command
 from replux.tools.session import SessionDirectory
+from replux.tools.tail import LineTail
 
 
 COMMAND_TIMEOUT_SECONDS = 120
@@ -35,6 +36,10 @@ class RunCommandParams(ToolParams):
         default=COMMAND_TIMEOUT_SECONDS, ge=1, le=COMMAND_TIMEOUT_LIMIT_SECONDS,
         description="Positive time limit in seconds, at most 600. The default is 120.",
     )
+    tail_lines: int | None = Field(
+        default=None, ge=1, le=COMMAND_OUTPUT_LINE_LIMIT, exclude_if=lambda value: value is None,
+        description="Preview only the last N lines of combined output. Does not change execution or logging.",
+    )
 
 
 class RunCommandTool(Tool[RunCommandParams]):
@@ -48,8 +53,8 @@ class RunCommandTool(Tool[RunCommandParams]):
         "cd and export in the command affect only that process. "
         "cwd defaults to the Replux startup directory; a relative cwd starts there. "
         "timeout_seconds defaults to 120 and cannot exceed 600. "
-        "The result keeps the last 2000 lines or 50 KiB, whichever is smaller, and gives a log path "
-        "when that shown output is truncated. Each command log stops at 100 MiB; "
+        "The preview keeps the last 2000 lines or 50 KiB, whichever is smaller. Use tail_lines for fewer lines. "
+        "Use read_file on log_path for omitted output. Each command log stops at 100 MiB; "
         "reaching that limit stops the command."
     )
     params_model = RunCommandParams
@@ -113,7 +118,7 @@ class RunCommandTool(Tool[RunCommandParams]):
             )
         log_path = self._session.create_log()
         with log_path.open("wb", buffering=0) as log_file:
-            capture = _Capture(log_file, line_limit=self.line_limit, byte_limit=self.byte_limit, log_limit=self.log_limit)
+            capture = _Capture(log_file, byte_limit=self.byte_limit, log_limit=self.log_limit)
             try:
                 outcome = await run_process_group(
                     # Privileged Bash ignores BASH_ENV and imported shell functions/options.
@@ -130,10 +135,7 @@ class RunCommandTool(Tool[RunCommandParams]):
                     f"Cannot run the command: {error.strerror or 'unknown error'}.",
                     cwd=str(cwd),
                 )
-        return _result(
-            outcome, capture, log_path=log_path, cwd=cwd, timeout_seconds=params.timeout_seconds,
-            line_limit=self.line_limit, byte_limit=self.byte_limit, log_limit=self.log_limit,
-        )
+        return _result(outcome, capture, log_path=log_path, cwd=cwd, params=params, line_limit=self.line_limit)
 
 
 def _resolve_cwd(root: Path, cwd: str | None) -> Path:
@@ -148,80 +150,27 @@ def _resolve_cwd(root: Path, cwd: str | None) -> Path:
 class _Capture:
     """Append command bytes to a log and keep only a bounded tail in memory."""
 
-    def __init__(self, log: BinaryIO, *, line_limit: int, byte_limit: int, log_limit: int) -> None:
+    def __init__(self, log: BinaryIO, *, byte_limit: int, log_limit: int) -> None:
         self._log = log
-        self._line_limit = line_limit
-        self._byte_limit = byte_limit
-        self._log_limit = log_limit
+        self.log_limit = log_limit
+        self.tail = LineTail(byte_limit)
         self.logged = 0
         self.limited = False
-        self.cut_lines = False
-        self.cut_bytes = False
-        self.line_fragment = False
-        self._tail = bytearray()
 
     def add(self, chunk: bytes) -> bool:
         if self.limited:
             return False
-        room = self._log_limit - self.logged
+        room = self.log_limit - self.logged
         if room <= 0:
             self.limited = True
             return False
         accepted = chunk if len(chunk) <= room else chunk[:room]
         if len(accepted) < len(chunk):
             self.limited = True
-        self._write(accepted)
-        self._tail.extend(accepted)
-        self._trim()
+        self._log.write(accepted)
+        self.logged += len(accepted)
+        self.tail.add(accepted)
         return not self.limited
-
-    def text(self) -> str:
-        data = _utf8_slice(bytes(self._tail))
-        try:
-            return data.decode("utf-8")
-        except UnicodeDecodeError:
-            return data.decode("utf-8", errors="replace")
-
-    def _write(self, data: bytes) -> None:
-        self._log.write(data)
-        self.logged += len(data)
-
-    def _trim(self) -> None:
-        while self._tail:
-            size = len(self._tail)
-            lines = _line_count(self._tail)
-            if lines > self._line_limit and size <= self._byte_limit:
-                newline = self._tail.find(b"\n")
-                if newline < 0:
-                    return
-                del self._tail[:newline + 1]
-                self.cut_lines = True
-                # Dropping through a newline removes a mid-line fragment from the front.
-                self.line_fragment = False
-                continue
-            if size > self._byte_limit:
-                self._drop_front(size - self._byte_limit)
-                self.cut_bytes = True
-                continue
-            return
-
-    def _drop_front(self, count: int) -> None:
-        ended_on_newline = count > 0 and self._tail[count - 1] == ord("\n")
-        del self._tail[:count]
-        while self._tail and (self._tail[0] & 0xC0) == 0x80:
-            del self._tail[:1]
-            ended_on_newline = False
-        if not ended_on_newline:
-            self.line_fragment = True
-
-
-def _line_count(data: bytearray) -> int:
-    if not data:
-        return 0
-    newlines = data.count(b"\n")
-    if data.endswith(b"\n"):
-        return newlines
-    return newlines + 1
 
 
 def _utf8_slice(data: bytes) -> bytes:
@@ -264,10 +213,8 @@ def _result(
     *,
     log_path: Path,
     cwd: Path,
-    timeout_seconds: int,
+    params: RunCommandParams,
     line_limit: int,
-    byte_limit: int,
-    log_limit: int,
 ) -> ToolResult:
     limited = outcome.output_limited or capture.limited
     notes: list[str] = []
@@ -281,14 +228,14 @@ def _result(
         status = "error"
         error_code = "output_limit_exceeded"
         notes.append(
-            f"Command stopped because captured output reached the {_byte_text(log_limit)} log limit. "
+            f"Command stopped because captured output reached the {_byte_text(capture.log_limit)} log limit. "
             f"The log at {log_path} contains only the captured prefix, not the complete command output."
         )
         details["log_path"] = str(log_path)
     elif outcome.timed_out:
         status = "error"
         error_code = "timeout"
-        notes.append(f"Command timed out after {timeout_seconds} seconds and its process group was stopped.")
+        notes.append(f"Command timed out after {params.timeout_seconds} seconds and its process group was stopped.")
     elif outcome.return_code != 0:
         status = "error"
         error_code = "command_failed"
@@ -299,38 +246,41 @@ def _result(
     if status != "success":
         notes.append("Changes the command already made were kept.")
         details["side_effects"] = "kept"
-    if capture.cut_lines or capture.cut_bytes:
-        kept_parts: list[str] = []
-        if capture.cut_lines:
-            kept_parts.append(f"the last {line_limit} lines")
-        if capture.cut_bytes:
-            kept_parts.append(f"the last {_byte_text(byte_limit)}")
-        kept = " and ".join(kept_parts)
-        fragment = " The first line shown is only the tail of a longer line." if capture.line_fragment else ""
-        if capture.cut_lines and capture.cut_bytes and not capture.line_fragment:
-            note = (
-                f"Shown output is the last {line_limit} lines. "
-                f"The output also exceeded {_byte_text(byte_limit)}."
-            )
-        elif limited:
-            note = f"Shown output is {kept} of the captured prefix.{fragment}"
+    tail = capture.tail
+    if params.tail_lines is not None:
+        line_limit = min(line_limit, params.tail_lines)
+    preview = tail.finish(line_limit, prefer_whole_lines=params.tail_lines is not None)
+    shown = _utf8_slice(preview).decode("utf-8", errors="replace")
+    truncated = tail.cut_lines or tail.cut_bytes
+    lines = shown.removesuffix("\n").count("\n") + 1 if shown else 0
+    if lines and (truncated or params.tail_lines is not None):
+        details["start_line"] = tail.start_line
+        details["end_line"] = tail.start_line + lines - 1
+    if truncated:
+        byte_limit = _byte_text(tail.byte_limit)
+        source = " of the captured prefix" if limited else ""
+        if not shown:
+            note = f"No complete UTF-8 characters fit in the {byte_limit} preview."
+        elif tail.skipped_line_bytes:
+            note = f"Shown output is the last {byte_limit}{source}. The first line shown is only the tail of a longer line."
+            details["line_fragment"] = True
         else:
-            note = f"Shown output is {kept}.{fragment}"
+            kept = "line" if lines == 1 else f"{lines} lines"
+            note = f"Shown output is the last {kept}{source}."
+            if tail.cut_bytes:
+                note += f" The output also exceeded {byte_limit}."
         if limited:
             note += f" That prefix is in {log_path}."
         else:
             note += f" The full captured output is in {log_path}."
         notes.append(note)
         details["log_path"] = str(log_path)
-        if capture.cut_lines and capture.cut_bytes:
+        if tail.cut_lines and tail.cut_bytes:
             details["truncated_by"] = "lines_and_bytes"
-        elif capture.cut_lines:
+        elif tail.cut_lines:
             details["truncated_by"] = "lines"
         else:
             details["truncated_by"] = "bytes"
-        if capture.line_fragment:
-            details["line_fragment"] = True
-    shown = capture.text()
     output = " ".join(notes) if not shown else " ".join(notes) + "\n\n" + shown
     if error_code is None:
         return ToolResult(status, output, details=details)
