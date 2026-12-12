@@ -31,6 +31,11 @@ class SessionDirectory:
         os.close(descriptor)
         return Path(name)
 
+    def save_result(self, data: bytes, suffix: str) -> Path:
+        with tempfile.NamedTemporaryFile(dir=self.path, prefix="result-", suffix=suffix, delete=False) as file:
+            file.write(data)
+            return Path(file.name)
+
     def cleanup(self) -> None:
         path = self._path
         if path is None:

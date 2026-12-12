@@ -134,6 +134,10 @@ for line in sys.stdin:
             if query == "pending":
                 log.with_suffix(".blocked").touch()
                 continue
+        if "results" in args:
+            results = json.loads(log.with_suffix(".json").read_text(encoding="utf-8"))
+            send(id=message["id"], result={**metadata, **results[arguments["key"]]})
+            continue
         text = json.dumps(arguments)
         send(id="unrelated", result={**metadata, "content": [{"type": "text", "text": "unrelated result"}]})
         send(id=message["id"], result={**metadata, "content": [{"type": "text", "text": text}]})

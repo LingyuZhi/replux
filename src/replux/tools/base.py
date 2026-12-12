@@ -13,6 +13,7 @@ from typing import Any, Generic, Literal, TypeVar, get_args
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
+from replux.tools.image import ToolImage
 from replux.tools.session import SessionDirectory
 
 
@@ -33,6 +34,7 @@ class ToolResult:
     output: str
     error_code: str | None = None
     details: dict[str, object] = field(default_factory=dict)
+    content: tuple[str | ToolImage, ...] = ()
 
     def __post_init__(self) -> None:
         if self.status not in get_args(ToolStatus):
@@ -41,13 +43,49 @@ class ToolResult:
             raise ValueError("Exactly the error status has an error code.")
         json.dumps(self.details)
 
-    def to_json(self) -> str:
-        payload: dict[str, object] = {"status": self.status, "output": self.output}
+    @classmethod
+    def from_content(
+        cls, status: ToolStatus, parts: list[str | ToolImage], error_code: str | None, details: dict[str, object],
+    ) -> "ToolResult":
+        """Keep the Transcript readable without opening any session files."""
+        output = "\n".join(part if isinstance(part, str) else part.description for part in parts)
+        return cls(status, output, error_code, details, tuple(parts))
+
+    @property
+    def has_images(self) -> bool:
+        return any(isinstance(part, ToolImage) for part in self.content)
+
+    def to_json(self, *, text_only: bool = False) -> str:
+        output = self.output
+        if text_only and self.has_images:
+            output += "\n[Images not sent. Image input is disabled.]"
+        return self._json(output)
+
+    def _json(self, output: str) -> str:
+        payload: dict[str, object] = {"status": self.status, "output": output}
         if self.error_code is not None:
             payload["error_code"] = self.error_code
         if self.details:
             payload["details"] = self.details
         return json.dumps(payload, ensure_ascii=False)
+
+    def model_content(self, *, image_input: bool) -> str | list[str | ToolImage]:
+        """Send status and details once, with the text preceding the first image."""
+        if not image_input or not self.has_images:
+            return self.to_json(text_only=not image_input)
+        blocks: list[str | ToolImage] = []
+        lines: list[str] = []
+        for part in self.content:
+            if isinstance(part, str):
+                lines.append(part)
+            else:
+                lines.append(part.description)
+                text = "\n".join(lines)
+                blocks.extend((text if blocks else self._json(text), part))
+                lines.clear()
+        if trailing := "\n".join(lines):
+            blocks.append(trailing)
+        return blocks
 
 
 def error_result(code: str, message: str, **details: object) -> ToolResult:
@@ -168,7 +206,7 @@ class ToolRegistry:
     def __init__(self, session: SessionDirectory | None = None, *, root: Path | None = None) -> None:
         self._tools: dict[str, RegisteredTool] = {}
         self._definitions: list[ToolDefinition] = []
-        self.session = session
+        self.session = session or SessionDirectory()
         self.root = root
 
     def name_error(self, name: str) -> str | None:

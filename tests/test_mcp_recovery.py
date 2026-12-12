@@ -58,7 +58,12 @@ async def test_model_corrects_a_rejected_call_in_the_same_turn(
         ("load", "success"), ("bad", "error"), ("later", "skipped"), ("after", "skipped"),
     ]
     error = dict(pairs)["bad"]
-    assert error["error_code"] == code and reason in error["output"]
+    assert error["error_code"] == code
+    if query == "structured":
+        assert error["details"]["data"] == {"message": reason, "key": "[redacted]"}
+        assert reason not in error["output"]
+    else:
+        assert reason in error["output"]
     if query == "invalid":
         assert "Supply the number without a prefix." in str(error["details"])
     if query == "explanation":

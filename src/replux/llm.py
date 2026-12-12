@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 import json
@@ -12,9 +12,11 @@ from typing import Generic, Literal, Self, TYPE_CHECKING, TypeVar, cast
 
 from anthropic import APIConnectionError, APIError, APITimeoutError, AsyncAnthropic, DefaultAsyncHttpxClient, NOT_GIVEN, omit
 from anthropic.types import ContentBlock, MessageParam, RedactedThinkingBlock, ThinkingBlock, ToolParam
+from anthropic.types.tool_result_block_param import Content as ResultContent
 import httpx2 as httpx
 import openai
 from openai.types.responses import FunctionToolParam, Response
+from openai.types.responses.response_function_call_output_item_list_param import ResponseFunctionCallOutputItemListParam
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 
 StreamEvent = AgentEvent
 ContextItem = TypeVar("ContextItem")
+ResultBlock = TypeVar("ResultBlock", bound=Mapping[str, object])
 AgentMode = Literal["work", "plan"]
 CLASSIFIER_MAX_OUTPUT_TOKENS = 128
 
@@ -238,6 +241,15 @@ class LLMClient(ABC):
         await self.aclose()
 
 
+def _trim_tool_images(outputs: Iterable[list[ResultBlock]]) -> None:
+    # These lists belong to the Conversation Context. Keep the text (including
+    # paths) there and leave the original Tool Results in the Transcript intact.
+    images = [(blocks, part) for blocks in outputs for part in blocks if part["type"] in ("image", "input_image")]
+    if len(images) > 8:
+        for blocks, part in images[:-4]:
+            blocks.remove(part)
+
+
 class ProtocolAdapter(ABC, Generic[ContextItem]):
     """Make single model requests in one protocol's native context format."""
 
@@ -335,14 +347,21 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         system_prompt: str | None, classifier: bool = False,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         config = self._request_config(classifier)
-        # These models bind thinking signatures to the preceding tool definitions.
-        bound = not classifier and bool(config.mcp_servers) and config.model.startswith((
+        # These models bind thinking signatures to the preceding tools and messages.
+        signed_prefix = config.model.startswith((
             "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
             "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
         ))
+        bound = not classifier and bool(config.mcp_servers) and signed_prefix
         thinking_from = self._thinking_from
         if bound and self._previous_tools is not None and self._previous_tools != tuple(tools):
             thinking_from = len(context)
+        if not signed_prefix and not classifier:
+            _trim_tool_images(
+                block["content"]
+                for message in context if message["role"] == "user" and isinstance(message["content"], list)
+                for block in message["content"] if block["type"] == "tool_result" and isinstance(block["content"], list)
+            )
         try:
             content: list[ContentBlock] = []
             arguments: dict[int, list[str]] = {}
@@ -444,10 +463,24 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
 
+    def _tool_content(self, result: ToolResult) -> str | list[ResultContent]:
+        content = result.model_content(image_input=self._config.image_input)
+        if isinstance(content, str):
+            return content
+        return [
+            {"type": "text", "text": part} if isinstance(part, str) else {
+                "type": "image", "source": {"type": "base64", "media_type": part.model_type, "data": part.model_data},
+            }
+            for part in content
+        ]
+
     def tool_results(self, results: Sequence[tuple[ToolCall, ToolResult]]) -> list[MessageParam]:
         # The status inside the JSON text is authoritative; is_error only marks non-success for the API.
         return [{"role": "user", "content": [
-            {"type": "tool_result", "tool_use_id": call.id, "content": result.to_json(), "is_error": result.status != "success"}
+            {
+                "type": "tool_result", "tool_use_id": call.id, "content": self._tool_content(result),
+                "is_error": result.status != "success",
+            }
             for call, result in results
         ]}]
 
@@ -482,6 +515,11 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
             effort = "none"
+        if not classifier:
+            _trim_tool_images(
+                output for item in context
+                if item.get("type") == "function_call_output" and isinstance(output := item.get("output"), list)
+            )
         try:
             arguments: dict[int, list[str]] = {}
             final: Response | None = None
@@ -565,9 +603,20 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking_effort is not None) from error
 
+    def _tool_content(self, result: ToolResult) -> str | ResponseFunctionCallOutputItemListParam:
+        content = result.model_content(image_input=self._config.image_input)
+        if isinstance(content, str):
+            return content
+        return [
+            {"type": "input_text", "text": part} if isinstance(part, str) else {
+                "type": "input_image", "image_url": f"data:{part.model_type};base64,{part.model_data}",
+            }
+            for part in content
+        ]
+
     def tool_results(self, results: Sequence[tuple[ToolCall, ToolResult]]) -> list[ResponseInputItemParam]:
         return [
-            {"type": "function_call_output", "call_id": call.id, "output": result.to_json()}
+            {"type": "function_call_output", "call_id": call.id, "output": self._tool_content(result)}
             for call, result in results
         ]
 

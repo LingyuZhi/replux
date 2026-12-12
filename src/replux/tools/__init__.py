@@ -8,6 +8,7 @@ from replux.tools.base import (
 )
 from replux.tools.edit_file import EditFileTool
 from replux.tools.find_files import FindFilesTool
+from replux.tools.image import ToolImage
 from replux.tools.read_file import ReadFileTool
 from replux.tools.run_command import RunCommandTool
 from replux.tools.search_content import SearchContentTool
@@ -16,7 +17,7 @@ from replux.tools.write_file import WriteFileTool
 
 __all__ = [
     "FILE_OPERATION_TIMEOUT_SECONDS", "FileOperationTimeout", "PreparedToolCall", "Tool", "ToolCategory",
-    "ToolDefinition", "ToolParams", "ToolRegistry", "ToolResult", "ToolStatus", "create_default_registry",
+    "ToolDefinition", "ToolImage", "ToolParams", "ToolRegistry", "ToolResult", "ToolStatus", "create_default_registry",
     "run_file_operation", "summarize_arguments",
 ]
 

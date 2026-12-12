@@ -127,7 +127,8 @@ class MCPClient:
                         if enabled is not None and definition.name not in enabled:
                             continue
                         tool = MCPToolWrapper(
-                            self.name, definition, client.session, self.config.tool_timeout_seconds, redact,
+                            self.name, definition, client.session, registry.session,
+                            self.config.tool_timeout_seconds, redact,
                             alias=self.config.tool_aliases.get(definition.name, definition.name),
                             plan_allowed=definition.name in self.config.plan_tools,
                         )

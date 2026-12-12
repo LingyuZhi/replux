@@ -10,7 +10,7 @@ from jsonschema import ValidationError  # type: ignore[import-untyped]
 from mcp import ClientSession, MCPError, Tool as MCPTool
 from mcp.types import (
     CONNECTION_CLOSED, HEADER_MISMATCH, INTERNAL_ERROR, INVALID_REQUEST, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR,
-    URL_ELICITATION_REQUIRED, InputRequiredResult,
+    URL_ELICITATION_REQUIRED, CallToolResult, InputRequiredResult, TextResourceContents,
 )
 from pydantic import Field, ValidationError as ResponseValidationError
 from referencing import Registry
@@ -18,12 +18,85 @@ from referencing.exceptions import Unresolvable
 
 from replux.mcp_schema import input_validator_class
 from replux.tools.base import (
-    PreparedToolCall, RegisteredTool, Tool, ToolCategory, ToolDefinition, ToolParams, ToolResult, error_result,
+    FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES, PreparedToolCall, RegisteredTool, Tool, ToolCategory,
+    ToolDefinition, ToolParams, ToolResult, error_result, run_file_operation,
 )
+from replux.tools.image import ToolImage
+from replux.tools.session import SessionDirectory
 
 
 def _unknown_outcome(code: str, reason: str) -> ToolResult:
     return error_result(code, f"{reason} Outcome unknown.", outcome_unknown=True)
+
+
+def _duplicates_data(text: str, data: object) -> bool:
+    if data is None:
+        return False
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    # JSON booleans and numbers are distinct even though True == 1 in Python.
+    return json.dumps(parsed, sort_keys=True) == json.dumps(data, sort_keys=True)
+
+
+def _file_text(part: str | ToolImage) -> str:
+    if isinstance(part, ToolImage):
+        return part.description
+    if not part.lstrip().startswith(("{", "[")):
+        return part
+    try:
+        value = json.loads(part)
+    except json.JSONDecodeError:
+        return part
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def _save_text(text: str, directory: SessionDirectory) -> dict[str, object]:
+    details: dict[str, object] = {"truncated_by": "bytes", "hint": "Use read_file for the full result."}
+    # read_file needs space for the line number. Keep long JSON strings intact
+    # in the original and wrap just the lines that would prevent paging.
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        if len(line.encode()) <= OUTPUT_LIMIT_BYTES - 32:
+            continue
+        if "original_path" not in details:
+            details["original_path"] = str(directory.save_result(text.encode(), ".txt"))
+            details["hint"] = "Use read_file on path for wrapped lines. original_path has the unwrapped result."
+        width = 12 * 1024  # At most 48 KiB in UTF-8.
+        lines[index] = "\n".join(line[start:start + width] for start in range(0, len(line), width))
+    details["path"] = str(directory.save_result("\n".join(lines).encode(), ".txt"))
+    return details
+
+
+def _limit_result(result: ToolResult, directory: SessionDirectory) -> ToolResult:
+    # The text-only form also includes the notice about omitted images.
+    if len(result.to_json(text_only=True).encode()) <= OUTPUT_LIMIT_BYTES:
+        return result
+
+    parts = result.content
+    if not parts and result.output:
+        parts = (result.output,)
+    full = [_file_text(part) for part in parts]
+    if "data" in result.details:
+        full.append(json.dumps(result.details["data"], ensure_ascii=False, indent=2))
+    details = {key: value for key, value in result.details.items() if key != "data"}
+    details.update(_save_text("\n".join(full), directory))
+    # Reserve the labels and paths. Each preview character costs at most
+    # six bytes after JSON escaping.
+    images: list[str | ToolImage] = [part for part in parts if isinstance(part, ToolImage)]
+    labels = ToolResult.from_content(result.status, images, result.error_code, details)
+    remaining = (OUTPUT_LIMIT_BYTES - len(labels.to_json(text_only=True).encode())) // 6
+    preview: list[str | ToolImage] = []
+    for part in parts:
+        if isinstance(part, ToolImage):
+            preview.append(part)
+        elif remaining > 1:
+            preview.append(part[:remaining - 1])
+            remaining -= len(part) + 1
+    if remaining > 1 and "data" in result.details:
+        preview.append(full[-1][:remaining - 1])
+    return ToolResult.from_content(result.status, preview, result.error_code, details)
 
 
 class MCPToolWrapper(RegisteredTool):
@@ -31,10 +104,11 @@ class MCPToolWrapper(RegisteredTool):
     loaded = False
 
     def __init__(
-        self, server: str, tool: MCPTool, session: ClientSession,
+        self, server: str, tool: MCPTool, session: ClientSession, directory: SessionDirectory,
         timeout_seconds: float, redact: Callable[[str], str], *, alias: str, plan_allowed: bool,
     ) -> None:
         self.name = f"mcp__{server}__{alias}"
+        self.directory = directory
         self.selection = f"{server}/{tool.name}"
         self.load_hint = f"Use load_mcp_tools with {self.selection} and call it in a later Step."
         self.original_name = tool.name
@@ -79,14 +153,8 @@ class MCPToolWrapper(RegisteredTool):
             return [self._redact_data(item) for item in value]
         return value
 
-    def _remote_error(self, code: str, message: str, data: object) -> ToolResult:
-        text = self.redact(message.strip())
-        if data is not None:
-            data = self._redact_data(data)
-            if text:
-                return error_result(code, text, data=data)
-            text = json.dumps(data, ensure_ascii=False)
-        return error_result(code, text or "The MCP tool reported an error.")
+    def _details(self, data: object) -> dict[str, object]:
+        return {"data": self._redact_data(data)} if data is not None else {}
 
     def _rpc_error(self, error: MCPError) -> ToolResult:
         # The SDK uses ordinary JSON-RPC codes for both transport failures and
@@ -110,7 +178,9 @@ class MCPToolWrapper(RegisteredTool):
             reason = "The MCP server requires an unsupported client capability."
         else:
             reason = f"MCP request failed with JSON-RPC error {error.code}."
-        return self._remote_error("mcp_protocol_error", f"{reason} {message}", error.data)
+        return error_result(
+            "mcp_protocol_error", self.redact(f"{reason} {message}".strip()), **self._details(error.data),
+        )
 
     async def execute(self, params: dict[str, Any]) -> ToolResult:
         # The SDK read timeout starts after the write. The call budget includes both.
@@ -136,13 +206,36 @@ class MCPToolWrapper(RegisteredTool):
                 raise
             return _unknown_outcome("mcp_protocol_error", "MCP tool response violates its output schema.")
         except MCPError as error:
-            return self._rpc_error(error)
+            return _limit_result(self._rpc_error(error), self.directory)
         if isinstance(result, InputRequiredResult):
             return error_result("mcp_protocol_error", "The MCP server requires an unsupported client interaction.")
-        text = "\n".join(item.text for item in result.content if item.type == "text")
-        if result.is_error:
-            return self._remote_error("mcp_tool_error", text, result.structured_content)
-        return ToolResult("success", self.redact(text))
+        # Once the server has answered, finish saving its result even on cancellation.
+        return await run_file_operation(
+            lambda _: self._tool_result(result), timeout_seconds=FILE_OPERATION_TIMEOUT_SECONDS,
+        )
+
+    def _tool_result(self, result: CallToolResult) -> ToolResult:
+        data = result.structured_content
+        parts: list[str | ToolImage] = []
+        for item in result.content:
+            if item.type == "text" and not _duplicates_data(item.text, data):
+                parts.append(self.redact(item.text))
+            elif item.type == "resource_link":
+                parts.append(self.redact(f"{item.name}: {item.uri}"))
+            elif item.type == "resource" and isinstance(item.resource, TextResourceContents):
+                parts.append(self.redact(item.resource.text))
+            elif item.type == "image":
+                image = ToolImage.save(item.data, self.directory)
+                if image is None:
+                    return error_result("mcp_protocol_error", "Invalid MCP image content.")
+                parts.append(image)
+        if result.is_error and not parts:
+            parts.append("The MCP tool reported an error.")
+        outcome = ToolResult.from_content(
+            "error" if result.is_error else "success", parts,
+            "mcp_tool_error" if result.is_error else None, self._details(data),
+        )
+        return _limit_result(outcome, self.directory)
 
 
 class LoadMCPToolsParams(ToolParams):
