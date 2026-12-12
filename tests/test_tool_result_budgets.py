@@ -159,7 +159,8 @@ async def test_command_budget_reuses_the_log_and_keeps_exit_and_capture_facts(
     registry = ToolRegistry()
     limit = len(captured) if limited else 100_000
     registry.register(RunCommandTool(tmp_path, registry.session, log_limit=limit))
-    command = "echo ran >> runs; cat metrics; exit 17"
+    # Keep the producer alive until the capture limit stops its process group.
+    command = "echo ran >> runs; cat metrics; " + ("sleep 10" if limited else "exit 17")
     transport = RecordingTransport([
         tool_response(protocol, call("run", "run_command", command=command), read_call("next", "metrics")),
         text_response(protocol, "Stopped."),

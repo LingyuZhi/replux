@@ -16,7 +16,7 @@ from replux.tools.session import SessionDirectory
 def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, image_input: bool) -> ToolResult:
     details = dict(result.details)
     if result.log is not None:
-        details["log_path"] = str(result.log.path)
+        details["log_path"] = result.log.path
         output = result.output[result.log.preview_start:].removesuffix("\n")
         return replace(result, output=output, details=details)
     text = result.output

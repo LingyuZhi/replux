@@ -31,7 +31,7 @@ _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
 class CommandLog:
     """The capture file and the position of its preview after the command status."""
 
-    path: Path
+    path: str
     preview_start: int
 
 
