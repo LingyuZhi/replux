@@ -33,6 +33,7 @@ info = {"name": "test", "version": "1", "description": "Read project documents."
 legacy = "legacy" in args
 if legacy:
     metadata = {}
+cancelled_id = None
 for line in sys.stdin:
     message = json.loads(line)
     record(**message)
@@ -77,10 +78,55 @@ for line in sys.stdin:
             send(method="notifications/tools/list_changed")
             send(id="unrelated", result={**metadata, "tools": [{"name": "unrelated"}]})
         send(id=message["id"], result=page)
+        if "pause-input" in args:
+            while not log.with_suffix(".release").exists():
+                time.sleep(0.01)
     elif method == "tools/call":
-        text = json.dumps(message["params"]["arguments"])
+        arguments = message["params"]["arguments"]
+        if "outcomes" in args:
+            if cancelled_id is not None:
+                send(id=cancelled_id, result=[])
+                cancelled_id = None
+            query = arguments.get("query")
+            if query == "ambiguous":
+                send(id=message["id"], result={
+                    **metadata, "isError": True,
+                    "content": [{"type": "text", "text": "Specify the project name."}],
+                })
+                continue
+            if query == "structured":
+                send(id=message["id"], result={
+                    **metadata, "isError": True, "content": [],
+                    "structuredContent": {"message": "Specify a repository.", "key": os.environ["KEY"]},
+                })
+                continue
+            if query == "parse":
+                send(id=message["id"], error={"code": -32700, "message": "Invalid escape in query."})
+                continue
+            if query == "invalid":
+                send(id=message["id"], error={
+                    "code": -32602, "message": f"Use a numeric issue ID. Key: {os.environ['KEY']}",
+                })
+                continue
+            if query == "malformed":
+                send(id=message["id"], result={**metadata, "content": [{"type": "text"}]})
+                continue
+            if query == "bad-envelope":
+                send(id=message["id"], result=[])
+                continue
+            if query == "bad-json":
+                print("{", flush=True)
+                continue
+            if query == "disconnect":
+                sys.exit()
+            if query == "pending":
+                log.with_suffix(".blocked").touch()
+                continue
+        text = json.dumps(arguments)
         send(id="unrelated", result={**metadata, "content": [{"type": "text", "text": "unrelated result"}]})
         send(id=message["id"], result={**metadata, "content": [{"type": "text", "text": text}]})
+    elif method == "notifications/cancelled" and "outcomes" in args:
+        cancelled_id = message["params"]["requestId"]
 record(eof=True)
 if "linger" in args:
     time.sleep(4)

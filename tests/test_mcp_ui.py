@@ -239,6 +239,51 @@ async def test_ctrl_c_only_cancels_the_waiting_turn(tmp_path: Path, monkeypatch:
     assert sum("pid" in record for record in records(log)) == 1
 
 
+async def test_ctrl_c_keeps_the_draft_until_the_pending_mcp_call_is_cleaned_up(tmp_path: Path) -> None:
+    log = tmp_path / "docs"
+    path = config_file(tmp_path / "config.yaml", {"docs": server(log, "outcomes", "pause-input")})
+    lookup = "mcp__docs__lookup"
+    # A full stdin pipe holds the SDK's cancellation notification until the server resumes reading.
+    transport = RecordingTransport([
+        tool_response("anthropic", load("load", "docs/lookup")),
+        tool_response(
+            "anthropic", call("send", lookup, query="pending", text="x" * (512 * 1024)), call("later", lookup),
+        ),
+        tool_response("anthropic", call("check", lookup, query="status")),
+        text_response("anthropic", "Checked the status."),
+    ])
+    app = create_app(["--config", str(path), "--permission-mode", "bypassPermissions"], transport=transport)
+    async with app.run_test(size=(100, 36)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        status = app.query_one("#status", Static)
+        try:
+            prompt.text = "Send the query."
+            await pilot.press("enter")
+            async with asyncio.timeout(4):
+                while lookup not in str(status.content):
+                    await pilot.pause()
+            await pilot.press("ctrl+c")
+            prompt.text = "Check the status."
+            await pilot.press("enter")
+            assert status.content == "Cancelling…" and prompt.text == "Check the status."
+            assert len(transport.requests) == 2
+        finally:
+            log.with_suffix(".release").touch()
+        await wait_for_cancellation(app)
+        await pilot.pause()
+        text = screen_text(app)
+        assert "Cancelled after" in text and "Outcome unknown." in text and "Skipped" in text
+        assert status.content == "Ready" and prompt.text == "Check the status."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=4)
+        await pilot.pause()
+        assert not prompt.text and "Checked the status." in screen_text(app)
+    messages = records(log)
+    sent, check = [m for m in messages if m.get("method") == "tools/call"]
+    assert [m["params"]["requestId"] for m in messages if m.get("method") == "notifications/cancelled"] == [sent["id"]]
+    assert check["params"]["arguments"] == {"query": "status"}
+
+
 async def test_mcp_tools_stays_in_the_prompt_during_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     path = config_file(tmp_path / "selected.yaml", {"docs": server(tmp_path / "docs")})

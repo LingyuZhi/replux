@@ -744,7 +744,7 @@ async def test_agent_hitl_stream_aclose_and_agent_aclose_cancel_waiting_cleanly(
     (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
     (tmp_path / "b.txt").write_text("b\n", encoding="utf-8")
 
-    # 1) Closing the consumer stream cancels pending HITL + queued sibling and commits facts
+    # 1) Neither read started, so closing the consumer leaves this Turn out of context.
     transport = RecordingTransport([
         ControlledSSE(batch_events("anthropic", (read_call("r1", "a.txt"), read_call("r2", "b.txt")))),
         ControlledSSE(reply_events("anthropic", text="Recovered after stream close.")),
@@ -766,9 +766,8 @@ async def test_agent_hitl_stream_aclose_and_agent_aclose_cancel_waiting_cleanly(
 
         _ = [event async for event in agent.stream_reply("after close")]
 
-    fed_back = dict(result_pairs("anthropic", transport.requests[1]))
-    assert fed_back["r1"]["status"] == "skipped"
-    assert fed_back["r2"]["status"] == "skipped"
+    assert b"read two" not in transport.requests[1].content
+    assert not result_pairs("anthropic", transport.requests[1])
 
     # 2) Closing the Agent while awaiting HITL unblocks promptly and closes transport
     transport2 = RecordingTransport([

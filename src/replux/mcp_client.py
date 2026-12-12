@@ -2,7 +2,6 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +16,7 @@ from pydantic import ValidationError
 from replux.config import MCPServerConfig, MissingEnvironmentVariable
 from replux.mcp_http import InvalidHeaderValue, MCPHTTPClient
 from replux.mcp_schema import validate_catalog
-from replux.mcp_stdio import stdio_transport
+from replux.mcp_stdio import server_environment, stdio_transport
 from replux.tools import ToolRegistry
 from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
@@ -103,13 +102,21 @@ class MCPClient:
         try:
             async with asyncio.timeout(self.timeout) as deadline:
                 transport: Transport
-                redact: Callable[[str], str] = str
                 if self.config.url:
                     http = await cleanup.enter_async_context(MCPHTTPClient(self.config))
-                    redact = http.redact
+                    credentials = http.credentials
                     transport = streamable_http_client(self.config.url, http_client=http)
                 else:
-                    transport = stdio_transport(self.config, self.root)
+                    env = server_environment(self.config)
+                    credentials = set(env.values())
+                    transport = stdio_transport(self.config, self.root, env)
+                secrets = sorted(credentials - {""}, key=len, reverse=True)
+
+                def redact(text: str) -> str:
+                    for value in secrets:
+                        text = text.replace(value, "[redacted]")
+                    return text
+
                 streams = await cleanup.enter_async_context(transport)
                 async with Client(nullcontext(validate_catalog(streams, self.tool_errors)), mode="auto") as client:
                     if info := client.server_info:

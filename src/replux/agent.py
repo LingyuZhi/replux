@@ -53,7 +53,7 @@ class _PendingPermission:
 class Agent(LLMClient, Generic[ContextItem]):
     """Own one Conversation Context, its mode, and its active Turn.
 
-    Each Turn runs in its own task, for up to 50 model requests including its final text response.
+    Each Turn runs in its own task, for up to 60 model requests including its final text response.
     """
 
     def __init__(
@@ -186,6 +186,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._adapter.user_message(mode_reminder(self._mode)),
                 self._adapter.user_message(user_input),
             ]
+            executed = False
             for step in range(1, MAX_STEPS + 1):
                 response: ModelResponse[ContextItem] | None = None
                 try:
@@ -249,8 +250,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     for call in response.tool_calls:
                         if call.id not in results:
                             results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
-                    paired = [(call, results[call.id]) for call in response.tool_calls]
-                    self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
+                    if executed or durations:
+                        paired = [(call, results[call.id]) for call in response.tool_calls]
+                        self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
                     if isinstance(stop, asyncio.CancelledError):
                         # Concurrent operations may have entered or finished while
                         # delivery was blocked. Preserve those events after joining them.
@@ -272,8 +274,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                             )
                     raise
                 paired = [(call, results[call.id]) for call in response.tool_calls]
-                self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
-                uncommitted = []
+                uncommitted.extend(self._adapter.tool_results(paired))
+                # Rejections can inform the next Step without committing a cancelled, unexecuted Turn.
+                executed = executed or bool(durations)
+                if executed or step == MAX_STEPS:
+                    self._context.extend(uncommitted)
+                    uncommitted = []
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
