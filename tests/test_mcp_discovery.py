@@ -97,7 +97,10 @@ async def test_invalid_tool_names_do_not_block_registration_or_overwrite_sibling
         events = [event async for event in agent.stream_reply("List tools.")]
         assert events[-1] == TurnFinished("completed", turn_id=1, step=1)
         assert agent.mcp_servers["docs"] == status
-        assert all(any(name in issue for issue in status.tool_errors) for name in ("bad.name", "duplicate"))
+        assert any("docs/bad.name" in issue and "tool_aliases" in issue for issue in status.tool_errors)
+        repeated = [issue for issue in status.tool_errors if "docs/duplicate" in issue]
+        assert len(repeated) == 2
+        assert all("on the server" in issue and "tool_aliases" not in issue for issue in repeated)
     request, = transport.requests
     assert b"docs/lookup" in request.content
     assert b"docs/bad.name" not in request.content and b"docs/duplicate" not in request.content

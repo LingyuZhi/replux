@@ -22,7 +22,8 @@ from replux.tools import ToolRegistry
 from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
 
-_NAME_HINT = "Change the server key or set a unique alias in tool_aliases."
+def _registration_error(tool: MCPToolWrapper, reason: str) -> str:
+    return f"{tool.selection}: {reason} Change the server key or set a unique alias in tool_aliases."
 
 
 @dataclass(frozen=True)
@@ -60,13 +61,17 @@ class MCPClient:
         if not self.discovery_done.is_set():
             return MCPServerStatus("starting", self.config.transport)
         tools = self.tools
-        duplicates = (
-            f"{tool.selection}: Duplicate tool name: {tool.name}. {_NAME_HINT}"
-            for tool in self._tools if self._names[tool.name] > 1
-        )
+        conflicts = [tool for tool in self._tools if self._names[tool.name] > 1]
+        occurrences = Counter(tool.original_name for tool in conflicts)
+        errors = self.tool_errors.copy()
+        for tool in conflicts:
+            if occurrences[tool.original_name] > 1:
+                errors.append(f"{tool.selection}: Remove duplicate definitions on the server.")
+            else:
+                errors.append(_registration_error(tool, f"Duplicate tool name: {tool.name}."))
         return MCPServerStatus(
             "ready", self.config.transport, tuple(tool.original_name for tool in tools),
-            tool_errors=(*self.tool_errors, *duplicates),
+            tool_errors=tuple(errors),
             loaded=tuple(tool.original_name for tool in tools if tool.loaded),
         )
 
@@ -117,7 +122,7 @@ class MCPClient:
                             alias=self.config.tool_aliases.get(definition.name, definition.name),
                         )
                         if error := registry.name_error(tool.name):
-                            self.tool_errors.append(f"{tool.selection}: {error} {_NAME_HINT}")
+                            self.tool_errors.append(_registration_error(tool, error))
                         else:
                             self._tools.append(tool)
                             self._names[tool.name] += 1
