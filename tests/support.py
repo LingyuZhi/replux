@@ -13,6 +13,7 @@ from unittest.mock import ANY
 import httpx2 as httpx
 
 from replux.config import ProviderConfig
+from replux.context_budget import ContextBudget
 from replux.events import AgentEvent, AgentFailed, ReplyCompleted, StepCacheUsage, TurnFinished, UserMessageAccepted
 from replux.llm import AgentMode, LLMClient
 from replux.permissions import (
@@ -23,6 +24,7 @@ from replux.prompt import mode_reminder
 
 EXPECTED_STEP_LIMIT = 60
 SESSION_ENVIRONMENT: dict[str, Any] = {"role": "user", "content": ANY}
+CONTEXT_BUDGET: dict[str, Any] = {"role": "user", "content": ANY}
 
 
 async def reply_content(client: LLMClient, user_input: str) -> AsyncGenerator[AgentEvent, None]:
@@ -65,6 +67,9 @@ class ScriptedAgent(LLMClient):
     _idle: asyncio.Event | None = None
     _mode: AgentMode = "work"
     _permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
+
+    def context_budget(self, draft: str = "") -> ContextBudget:
+        return ContextBudget(48_000, 128_000)
 
     @property
     def mode(self) -> AgentMode:
@@ -146,6 +151,7 @@ def provider_config(protocol: str = "anthropic") -> ProviderConfig:
 def turn_input(user_input: str, mode: AgentMode = "work") -> list[dict[str, str]]:
     """Expected native user-role messages for one Turn."""
     return [
+        CONTEXT_BUDGET,
         {"role": "user", "content": mode_reminder(mode)},
         {"role": "user", "content": user_input},
     ]

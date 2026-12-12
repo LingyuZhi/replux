@@ -20,6 +20,7 @@ from openai.types.responses.response_function_call_output_item_list_param import
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
+from replux.context_budget import ContextBudget, InputUsage, json_tokens, message_tokens, text_tokens
 from replux.event_stream import ReplyStream
 from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
@@ -217,6 +218,10 @@ class LLMClient(ABC):
         """
 
     @abstractmethod
+    def context_budget(self, draft: str = "") -> ContextBudget:
+        """The active Step's budget, or the next request's estimate including an idle draft."""
+
+    @abstractmethod
     def cancel(self) -> None:
         """Request cancellation without waiting for event consumption."""
 
@@ -241,19 +246,51 @@ class LLMClient(ABC):
         await self.aclose()
 
 
-def _trim_tool_images(outputs: Iterable[list[ResultBlock]]) -> None:
+def _trim_tool_images(outputs: Iterable[list[ResultBlock]]) -> bool:
     # These lists belong to the Conversation Context. Keep the text (including
     # paths) there and leave the original Tool Results in the Transcript intact.
     images = [(blocks, part) for blocks in outputs for part in blocks if part["type"] in ("image", "input_image")]
-    if len(images) > 8:
-        for blocks, part in images[:-4]:
-            blocks.remove(part)
+    if len(images) <= 8:
+        return False
+    for blocks, part in images[:-4]:
+        blocks.remove(part)
+    return True
 
 
 class ProtocolAdapter(ABC, Generic[ContextItem]):
     """Make single model requests in one protocol's native context format."""
 
     _config: ProviderConfig
+    _last_input: InputUsage | None = None
+
+    @abstractmethod
+    def _definitions(self, tools: Sequence[ToolDefinition]) -> Sequence[Mapping[str, object]]:
+        """Render the native definitions used by the request and its estimate."""
+
+    def _replay(self, context: list[ContextItem], tools: Sequence[ToolDefinition]) -> list[ContextItem]:
+        return context
+
+    @abstractmethod
+    def trim_images(self, context: list[ContextItem]) -> None:
+        """Apply the protocol's image limit to newly committed history before estimating or sending it."""
+
+    def context_budget(
+        self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
+    ) -> ContextBudget:
+        context = self._replay(context, tools)
+        definitions = self._definitions(tools)
+        last = self._last_input
+        if (
+            last is not None and last.input_tokens is not None
+            and last.model == self._config.model and last.system_prompt == system_prompt
+            and last.tools == definitions and context[:len(last.context)] == last.context
+        ):
+            tokens = last.input_tokens
+            context = context[len(last.context):]
+        else:
+            tokens = text_tokens(system_prompt) + json_tokens(definitions)
+        tokens += sum(message_tokens(item) for item in context)
+        return ContextBudget.including_feedback(tokens, self._config.context_window)
 
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
@@ -313,6 +350,11 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         self._config = config
         self._previous_tools: tuple[ToolDefinition, ...] | None = None
         self._thinking_from = 0
+        # These models bind thinking signatures to the preceding tools and messages.
+        self._signed_prefix = config.model.startswith((
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
+        ))
         self._sdk = AsyncAnthropic(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -326,9 +368,19 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}
 
-    @staticmethod
-    def _replay(context: list[MessageParam], thinking_from: int) -> list[MessageParam]:
+    def _definitions(self, tools: Sequence[ToolDefinition]) -> list[ToolParam]:
+        return [
+            {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema} for tool in tools
+        ]
+
+    def _thinking_start(self, context: list[MessageParam], tools: Sequence[ToolDefinition]) -> int:
+        if self._previous_tools is not None and self._previous_tools != tuple(tools):
+            return len(context)
+        return self._thinking_from
+
+    def _replay(self, context: list[MessageParam], tools: Sequence[ToolDefinition]) -> list[MessageParam]:
         # Keep the native history intact. Never reinsert old thinking when switching back.
+        thinking_from = self._thinking_start(context, tools)
         if not thinking_from:
             return context
         messages: list[MessageParam] = []
@@ -342,42 +394,37 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 messages.append({"role": "assistant", "content": blocks})
         return messages + context[thinking_from:]
 
+    def trim_images(self, context: list[MessageParam]) -> None:
+        if not self._signed_prefix and _trim_tool_images(
+            block["content"]
+            for message in context if message["role"] == "user" and isinstance(message["content"], list)
+            for block in message["content"] if block["type"] == "tool_result" and isinstance(block["content"], list)
+        ):
+            self._last_input = None
+
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None, classifier: bool = False,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         config = self._request_config(classifier)
-        # These models bind thinking signatures to the preceding tools and messages.
-        signed_prefix = config.model.startswith((
-            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
-        ))
-        bound = not classifier and bool(config.mcp_servers) and signed_prefix
-        thinking_from = self._thinking_from
-        if bound and self._previous_tools is not None and self._previous_tools != tuple(tools):
-            thinking_from = len(context)
-        if not signed_prefix and not classifier:
-            _trim_tool_images(
-                block["content"]
-                for message in context if message["role"] == "user" and isinstance(message["content"], list)
-                for block in message["content"] if block["type"] == "tool_result" and isinstance(block["content"], list)
-            )
+        bound = not classifier and bool(config.mcp_servers) and self._signed_prefix
         try:
             content: list[ContentBlock] = []
             arguments: dict[int, list[str]] = {}
             input_tokens: int | None = None
+            cache_read: int | None = None
+            cache_creation: int | None = None
             output_tokens: int | None = None
             stop_reason: str | None = None
             started = False
             stopped = False
-            definitions: list[ToolParam] = [
-                {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema} for tool in tools
-            ]
+            definitions = self._definitions(tools)
+            messages = self._replay(context, tools) if bound else context
             official_api = str(self._sdk.base_url).rstrip("/") == "https://api.anthropic.com"
             async with await self._sdk.messages.create(
                 model=config.model,
                 max_tokens=config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
-                messages=self._replay(context, thinking_from) if bound else context,
+                messages=messages,
                 cache_control={"type": "ephemeral"} if official_api and not classifier else omit,
                 system=system_prompt if system_prompt is not None else omit,
                 thinking=config.thinking if config.thinking is not None else omit,
@@ -407,28 +454,31 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                         elif event.delta.type == "input_json_delta":
                             assert block.type == "tool_use"
                             arguments[event.index].append(event.delta.partial_json)
-                    elif event.type == "message_start":
-                        started = True
-                        content = list(event.message.content)
-                        usage = getattr(event.message, "usage", None)
-                        input_tokens = getattr(usage, "input_tokens", None)
+                    elif event.type == "message_start" or event.type == "message_delta":
+                        if event.type == "message_start":
+                            started = True
+                            content = list(event.message.content)
+                            usage = getattr(event.message, "usage", None)
+                        else:
+                            if event.delta.stop_reason is not None:
+                                stop_reason = event.delta.stop_reason
+                            usage = getattr(event, "usage", None)
+                            output_tokens = getattr(usage, "output_tokens", None)
+                        # Each cumulative counter can be updated independently.
+                        if (count := getattr(usage, "input_tokens", None)) is not None:
+                            input_tokens = count
                         if (cached := getattr(usage, "cache_read_input_tokens", None)) is not None:
-                            yield StepCacheUsage(cached)
+                            cache_read = cached
+                        if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
+                            cache_creation = created
+                        if cached is not None or created is not None:
+                            yield StepCacheUsage(cache_read, cache_creation)
                     elif event.type == "content_block_start":
                         if event.content_block.type == "server_tool_use":
                             raise IncompleteReplyError("Reply incomplete: server tool requests are not supported.")
                         if event.content_block.type == "tool_use":
                             arguments[event.index] = []
                         content.append(event.content_block)
-                    elif event.type == "message_delta":
-                        if event.delta.stop_reason is not None:
-                            stop_reason = event.delta.stop_reason
-                        usage = getattr(event, "usage", None)
-                        if (count := getattr(usage, "input_tokens", None)) is not None:
-                            input_tokens = count
-                        if (cached := getattr(usage, "cache_read_input_tokens", None)) is not None:
-                            yield StepCacheUsage(cached)
-                        output_tokens = getattr(usage, "output_tokens", None)
                     elif event.type == "message_stop":
                         stopped = True
                         break
@@ -451,13 +501,17 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 if not isinstance(block.input, dict):
                     raise IncompleteReplyError("Reply incomplete: tool call arguments are not a JSON object.")
                 calls.append(ToolCall(block.id, block.name, raw))
+            if input_tokens is not None:
+                input_tokens += (cache_read or 0) + (cache_creation or 0)
             response = ModelResponse[MessageParam](
                 ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
                 "".join(block.text for block in content if block.type == "text"),
             )
             if bound:
+                self._thinking_from = self._thinking_start(context, tools)
                 self._previous_tools = tuple(tools)
-                self._thinking_from = thinking_from
+            if not classifier:
+                self._last_input = InputUsage(config.model, system_prompt, definitions, messages, input_tokens)
             yield response
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
@@ -506,6 +560,22 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
     def user_message(self, user_input: str) -> ResponseInputItemParam:
         return {"role": "user", "content": user_input}
 
+    def _definitions(self, tools: Sequence[ToolDefinition]) -> list[FunctionToolParam]:
+        return [
+            {
+                "type": "function", "name": tool.name, "description": tool.description,
+                "parameters": tool.input_schema, "strict": False,
+            }
+            for tool in tools
+        ]
+
+    def trim_images(self, context: list[ResponseInputItemParam]) -> None:
+        if _trim_tool_images(
+            output for item in context
+            if item.get("type") == "function_call_output" and isinstance(output := item.get("output"), list)
+        ):
+            self._last_input = None
+
     async def _stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None, classifier: bool = False,
@@ -515,21 +585,10 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
             effort = "none"
-        if not classifier:
-            _trim_tool_images(
-                output for item in context
-                if item.get("type") == "function_call_output" and isinstance(output := item.get("output"), list)
-            )
         try:
             arguments: dict[int, list[str]] = {}
             final: Response | None = None
-            definitions: list[FunctionToolParam] = [
-                {
-                    "type": "function", "name": tool.name, "description": tool.description,
-                    "parameters": tool.input_schema, "strict": False,
-                }
-                for tool in tools
-            ]
+            definitions = self._definitions(tools)
             async with await self._sdk.responses.create(
                 model=config.model,
                 max_output_tokens=config.max_output_tokens if config.max_output_tokens is not None else openai.omit,
@@ -587,11 +646,14 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 elif item.type != "reasoning":
                     raise IncompleteReplyError("Reply incomplete: tool requests are not supported.")
             usage = final.usage
+            input_tokens = getattr(usage, "input_tokens", None)
+            if not classifier:
+                self._last_input = InputUsage(config.model, system_prompt, definitions, context, input_tokens)
             yield ModelResponse(
                 # Only replay output items; response metadata is not conversation input.
                 tuple(cast(ResponseInputItemParam, item.to_dict()) for item in final.output),
                 final.status,
-                getattr(usage, "input_tokens", None),
+                input_tokens,
                 getattr(usage, "output_tokens", None),
                 tuple(calls),
                 "".join(

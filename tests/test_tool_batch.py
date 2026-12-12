@@ -208,7 +208,7 @@ async def test_one_batch_pairs_read_results_and_keeps_argument_pieces_apart(
         replayed = [item for item in responses_input(transport.requests[1]) if item.get("type") == "function_call"]
         assert [(item["id"], item["call_id"]) for item in replayed] == [("fc_0", "call_a"), ("fc_1", "call_b")]
     else:
-        content = messages(transport.requests[1])[-2]["content"]
+        content = messages(transport.requests[1])[-3]["content"]
         blocks = [block for block in content if block["type"] == "tool_use"]
         assert [(block["id"], block["input"]) for block in blocks] == [
             ("call_a", {"path": "a.txt"}), ("call_b", {"path": "b.txt"}),
@@ -560,8 +560,8 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
 
     field = "messages" if protocol == "anthropic" else "input"
     history = json.loads(requests[-1].content)[field]
-    assert history[:3] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    assert history[-2:] == turn_input("follow-up")
+    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
+    assert history[-3:] == turn_input("follow-up")
     pairs = result_pairs(protocol, requests[-1])
     assert pairs == [("call_ok", json.loads(ToolResult(
         "success", "1\talpha", details={"path": str(tmp_path / "ok.txt"), "start_line": 1, "end_line": 1},

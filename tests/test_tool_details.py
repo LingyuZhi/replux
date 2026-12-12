@@ -78,7 +78,7 @@ async def test_raw_arguments_reach_each_call_including_skipped(
         assert len(transport.requests) == 2
     request = json.loads(transport.requests[1].content)
     if protocol == "anthropic":
-        tool_calls = [block for block in request["messages"][-2]["content"] if block["type"] == "tool_use"]
+        tool_calls = [block for block in request["messages"][-3]["content"] if block["type"] == "tool_use"]
         assert tool_calls[0]["input"] == json.loads(write_arguments)
         assert tool_calls[2]["input"] == json.loads(skipped_arguments)
     else:

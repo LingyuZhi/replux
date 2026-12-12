@@ -13,7 +13,7 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
-from textual.events import Click, Key
+from textual.events import Click, Key, Resize
 from textual.message import Message
 from textual.timer import Timer
 from textual.worker import WorkerCancelled
@@ -23,9 +23,9 @@ from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted,
     StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
 )
-from replux.llm import AgentMode, IncompleteReplyError, LLMClient
+from replux.llm import IncompleteReplyError, LLMClient
 from replux.permission_panel import PermissionPanel
-from replux.permissions import DEFAULT_PERMISSION_MODE, PERMISSION_MODES, PermissionMode, validate_permission_mode
+from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
@@ -251,17 +251,18 @@ class Prompt(TextArea):
                 self.replace("\n", *self.selection, maintain_selection_offset=False)
 
 
+def _token_count(tokens: int) -> str:
+    if tokens < 1000:
+        return str(tokens)
+    return f"{tokens / 1000:.1f}".removesuffix(".0") + "k"
+
+
 class TurnActivity(Horizontal):
     """Show one local clock and animation for the whole Turn, including cleanup."""
 
-    def __init__(
-        self,
-        mode: AgentMode = "work",
-        permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
-    ) -> None:
+    def __init__(self, agent: LLMClient) -> None:
         super().__init__(id="activity")
-        self._mode_label = f"{mode.title()} Mode"
-        self._permission_mode: PermissionMode = permission_mode
+        self._agent = agent
         self._started_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
@@ -269,24 +270,35 @@ class TurnActivity(Horizontal):
     def compose(self) -> ComposeResult:
         yield Static("", id="activity-dot", markup=False)
         yield Static("Ready", id="status", markup=False)
-        yield Static(self._mode_label, id="mode", markup=False)
+        yield Static("", id="context-budget", markup=False)
+        yield Static(f"{self._agent.mode.title()} Mode", id="mode", markup=False)
         yield Static(
-            self._permission_mode,
+            self._agent.permission_mode,
             id="permission-mode",
-            classes="warning" if self._permission_mode == "bypassPermissions" else "",
+            classes="warning" if self._agent.permission_mode == "bypassPermissions" else "",
             markup=False,
         )
         yield Static("", id="activity-time", markup=False)
         yield Static("Ctrl+C to cancel", id="activity-hint", markup=False)
 
     def set_permission_mode(self, mode: PermissionMode) -> None:
-        self._permission_mode = mode
         indicator = self.query_one("#permission-mode", Static)
         indicator.update(mode)
         indicator.set_class(mode == "bypassPermissions", "warning")
 
     def on_mount(self) -> None:
         self.stop()
+        self.update_budget()
+
+    def on_resize(self, event: Resize) -> None:
+        self.set_class(event.size.width < 100, "narrow")
+
+    def update_budget(self, draft: str = "") -> None:
+        budget = self._agent.context_budget(draft)
+        text = f"Context ~{_token_count(budget.input_tokens)} / {_token_count(budget.context_window)}"
+        indicator = self.query_one("#context-budget", Static)
+        if text != indicator.content:
+            indicator.update(text)
 
     @property
     def elapsed(self) -> float:
@@ -294,6 +306,7 @@ class TurnActivity(Horizontal):
         return monotonic() - self._started_at
 
     def start(self) -> None:
+        self.add_class("busy")
         self._started_at = monotonic()
         self._frame = 0
         for selector in ("#activity-dot", "#activity-time", "#activity-hint"):
@@ -306,11 +319,14 @@ class TurnActivity(Horizontal):
         self.query_one("#status", Static).update(action)
 
     def _tick(self) -> None:
+        if not self._agent.is_idle:
+            self.update_budget()
         self.query_one("#activity-dot", Static).update("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self._frame % 10])
         self._frame += 1
         self.query_one("#activity-time", Static).update(f"{self.elapsed:.1f}s")
 
     def stop(self) -> None:
+        self.remove_class("busy")
         if self._timer is not None:
             self._timer.stop()
             self._timer = None
@@ -344,7 +360,9 @@ class RepluxApp(App[None]):
     #activity { height: 1; padding: 0 2; color: $text-muted; }
     #activity-dot { width: 2; color: #c6b8eb; }
     #status { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
-    #mode, #permission-mode, #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
+    #context-budget, #mode, #permission-mode, #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
+    #activity.narrow.busy { height: 2; }
+    #activity.narrow.busy #context-budget { dock: bottom; margin-left: 0; }
     #permission-mode.warning { color: $warning; text-style: bold; }
     #transcript { height: 1fr; padding: 1 2; }
     #transcript-content { height: auto; min-height: 100%; }
@@ -403,7 +421,7 @@ class RepluxApp(App[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(id="composer"):
-            yield TurnActivity(self._agent.mode, self._agent.permission_mode)
+            yield TurnActivity(self._agent)
             with Horizontal(id="prompt-entry"):
                 yield Static("›", id="prompt-marker", markup=False)
                 yield Prompt(placeholder="Enter to send, Ctrl+J for a new line", id="prompt")
@@ -423,6 +441,10 @@ class RepluxApp(App[None]):
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
         self._agent.start()
+
+    def on_text_area_changed(self, event: TextArea.Changed) -> None:
+        if not self._generating:
+            self.query_one(TurnActivity).update_budget(event.text_area.text)
 
     def on_key(self, event: Key) -> None:
         panel = self._permission_panel
@@ -609,7 +631,9 @@ class RepluxApp(App[None]):
             self._cancelling = False
             if self.is_running:
                 self._dismiss_permission()
-                self.query_one(TurnActivity).stop()
+                activity = self.query_one(TurnActivity)
+                activity.stop()
+                activity.update_budget(self.query_one("#prompt", TextArea).text)
 
     async def _show_reply(self, user_input: str) -> None:
         transcript = self.query_one("#transcript-content", Vertical)

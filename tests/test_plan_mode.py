@@ -67,7 +67,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
 
     bodies = [json.loads(request.content) for request in transport.requests]
     contexts = [body["messages" if protocol == "anthropic" else "input"] for body in bodies]
-    environment, work_reminder, first_input = contexts[0]
+    environment, _, work_reminder, first_input = contexts[0]
     assert "?? notes.txt" in environment["content"]
     assert "saved.txt" not in environment["content"]
     plan_reminder, tagged_input = contexts[1][-2:]
@@ -81,7 +81,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     for index, call_id in ((2, "read"), (3, "write")):
         after = contexts[index]
         assert after.count(plan_reminder) == after.count(tagged_input) == 1
-        call, result = after[-2:]
+        call, result, _ = after[-3:]
         if protocol == "anthropic":
             assert call["content"][-1]["id"] == result["content"][0]["tool_use_id"] == call_id
         else:

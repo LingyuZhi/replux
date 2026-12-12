@@ -41,9 +41,10 @@ class ThinkingDelta(EventLocation):
 
 @dataclass(frozen=True)
 class StepCacheUsage(EventLocation):
-    """Input tokens read from cache for one request, or None if unreported."""
+    """Cache reads and writes for one request, or None for each unreported count."""
 
     cache_read_input_tokens: int | None
+    cache_creation_input_tokens: int | None = None
 
 
 @dataclass(frozen=True)

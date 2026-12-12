@@ -31,12 +31,13 @@ async def test_each_request_reports_cache_reads_for_its_tool_reply_or_plan_step(
     plan = reply_events(protocol, text=PLAN_RESPONSE)
     if protocol == "anthropic":
         tool[0]["message"]["usage"]["cache_read_input_tokens"] = 0
-        reply[0]["message"]["usage"]["cache_read_input_tokens"] = 3
+        reply[0]["message"]["usage"].update(cache_read_input_tokens=3, cache_creation_input_tokens=4)
         reply.insert(-2, {
             "type": "message_delta", "delta": {"stop_reason": None},
             "usage": {"cache_read_input_tokens": 7, "output_tokens": 2},
         })
         plan[0]["message"]["usage"]["cache_creation_input_tokens"] = 8
+        plan[-2]["usage"]["cache_creation_input_tokens"] = 0
     else:
         tool[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"] = 0
         reply[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"] = 7
@@ -55,8 +56,11 @@ async def test_each_request_reports_cache_reads_for_its_tool_reply_or_plan_step(
     assert [(e.turn_id, e.step, type(e)) for e in events if isinstance(e, (ToolFinished, ReplyCompleted, PlanCompleted))] == [
         (1, 1, ToolFinished), (1, 2, ReplyCompleted), (2, 1, PlanCompleted),
     ]
+    assert [e.cache_creation_input_tokens for e in events if isinstance(e, StepCacheUsage)] == (
+        [None, 4, 0] if protocol == "anthropic" else [None, None, None]
+    )
     assert [(e.input_tokens, e.output_tokens) for e in events if isinstance(e, (ReplyCompleted, PlanCompleted))] == [
-        (11, 5), (11, 5),
+        (22 if protocol == "anthropic" else 11, 5), (11, 5),
     ]
     first, second, third = transport.requests
     assert result_pairs(protocol, second)[0][1]["output"] == "1\tcached example"

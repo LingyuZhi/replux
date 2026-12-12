@@ -16,6 +16,7 @@ import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
+from replux.context_budget import ContextBudget
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
@@ -34,7 +35,7 @@ from replux.permissions import (
 from replux.permissions.classifier import AutoClassifier
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
-from replux.prompt import assembleAPIPayload, mode_reminder
+from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -85,6 +86,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             else PermissionChecker(PathSandbox(root, session=tools.session))
         )
         self._context: list[ContextItem] = [adapter.user_message(session_environment(root))]
+        self._active_budget: ContextBudget | None = None
         self._turn_id = 0
         self._hitl_lock = asyncio.Lock()
         self._pending_permissions: dict[str, _PendingPermission] = {}
@@ -162,6 +164,26 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._turn.cancel()
         self._cancel_pending_permissions()
 
+    def _step_input(
+        self, pending: Sequence[ContextItem], user_input: str | None,
+    ) -> tuple[APIPayload[ContextItem], ContextBudget]:
+        payload = assembleAPIPayload(self._mode, self._tools, self._context, pending)
+        context = payload["context"]
+        feedback_at = len(context)
+        if user_input is not None:
+            context.extend((
+                self._adapter.user_message(mode_reminder(self._mode)),
+                self._adapter.user_message(user_input),
+            ))
+        budget = self._adapter.context_budget(payload["system_prompt"], context, payload["tools"])
+        context.insert(feedback_at, self._adapter.user_message(budget.feedback))
+        return payload, budget
+
+    def context_budget(self, draft: str = "") -> ContextBudget:
+        if self._active_budget is not None:
+            return self._active_budget
+        return self._step_input((), draft)[1]
+
     async def wait_idle(self) -> None:
         if self._turn is not None:
             await self._turn.wait()
@@ -178,19 +200,18 @@ class Agent(LLMClient, Generic[ContextItem]):
             if self._mcp is not None:
                 waiting = self._mcp.discovering
                 if waiting:
+                    self._active_budget = self.context_budget(user_input)
                     yield MCPWaitChanged(True, turn_id=turn_id)
                 await self._mcp.wait_discovery()
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
-            uncommitted = [
-                self._adapter.user_message(mode_reminder(self._mode)),
-                self._adapter.user_message(user_input),
-            ]
+            uncommitted: list[ContextItem] = []
             executed = False
             for step in range(1, MAX_STEPS + 1):
                 response: ModelResponse[ContextItem] | None = None
                 try:
-                    payload = assembleAPIPayload(self._mode, self._tools, self._context, uncommitted)
+                    payload, self._active_budget = self._step_input(uncommitted, user_input if step == 1 else None)
+                    uncommitted = payload["context"][len(self._context):]
                     request = self._adapter.stream_response(**payload)
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
@@ -259,6 +280,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 executed = executed or bool(durations)
                 if executed or (stop is None and step == MAX_STEPS):
                     self._context.extend(uncommitted)
+                    if any(result.has_images for _, result in paired):
+                        self._adapter.trim_images(self._context)
                     uncommitted = []
                 if stop is not None:
                     if isinstance(stop, asyncio.CancelledError):
@@ -285,6 +308,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
         finally:
+            self._active_budget = None
             if pending_usage is not None:
                 final_events.append(pending_usage)
         yield TurnFinished(reason, turn_id=turn_id, step=step)

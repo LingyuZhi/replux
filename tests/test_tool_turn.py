@@ -12,7 +12,7 @@ from replux.llm import (
 )
 from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry
 from tests.support import (
-    SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
+    CONTEXT_BUDGET, SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
     provider_config, reply_content, reply_events, tool_use_events, turn_input,
 )
 
@@ -93,6 +93,7 @@ async def test_anthropic_reads_a_real_file_and_keeps_tools_available(
         SESSION_ENVIRONMENT, *turn_input("读一下 notes.txt"),
         native_tool_use({"path": "notes.txt"}),
         tool_result_message("toolu_read", json.loads(result.to_json())),
+        CONTEXT_BUDGET,
     ]
     assert messages(transport.requests[1]) == committed
     assert messages(transport.requests[2]) == [*committed, *native_reply("anthropic"), *turn_input("follow-up")]
@@ -181,6 +182,7 @@ async def test_responses_reads_real_files_and_pairs_results_by_call_id(
         },
         {"type": "function_call_output", "call_id": "call_notes", "output": json.loads(notes.to_json())},
         {"type": "function_call_output", "call_id": "call_other", "output": json.loads(other.to_json())},
+        CONTEXT_BUDGET,
     ]
     assert responses_input(transport.requests[1]) == committed
     assert responses_input(transport.requests[2]) == [*committed, *native_reply("openai"), *turn_input("follow-up")]
@@ -271,8 +273,8 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
         assert not any(isinstance(event, ReplyCompleted) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = responses_input(transport.requests[2])
-    assert history[:3] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    call, result = history[5:-2]
+    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
+    call, result = history[6:-3]
     assert call["type"] == "function_call" and call["call_id"] == "call_notes"
     assert call["id"] == "fc_notes"
     assert result == {
@@ -281,7 +283,7 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
             "path": str(tmp_path / "notes.txt"), "start_line": 1, "end_line": 1,
         }).to_json()),
     }
-    assert history[-2:] == turn_input("follow-up")
+    assert history[-3:] == turn_input("follow-up")
     assert "你好" not in json.dumps(history, ensure_ascii=False)
 
 
@@ -321,7 +323,7 @@ async def test_tool_errors_are_returned_to_the_model_and_the_turn_completes(
     [finished] = [event for event in received if isinstance(event, ToolFinished)]
     assert (finished.result.status, finished.result.error_code) == ("error", code)
     assert received[-1] == ReplyCompleted("end_turn", 11, 5)
-    [block] = messages(transport.requests[1])[-1]["content"]
+    [block] = messages(transport.requests[1])[-2]["content"]
     assert block["is_error"] is True
     assert block["content"]["status"] == "error"
     assert block["content"]["error_code"] == code
@@ -480,9 +482,10 @@ async def test_another_tool_step_continues_and_keeps_earlier_results(
         assert isinstance(received[-1], ReplyCompleted)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = messages(transport.requests[3])
-    assert history[:3] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    for offset, call_id in ((3, "toolu_read"), (5, "toolu_again")):
-        call, result = history[offset:offset + 2]
+    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
+    for offset, call_id in ((4, "toolu_read"), (7, "toolu_again")):
+        call, result, budget = history[offset:offset + 3]
+        assert budget == CONTEXT_BUDGET
         assert call == native_tool_use({"path": "notes.txt"}, call_id=call_id)
         assert result["content"][0]["tool_use_id"] == call_id
-    assert history[7:] == [*native_reply("anthropic"), *turn_input("follow-up")]
+    assert history[10:] == [*native_reply("anthropic"), *turn_input("follow-up")]

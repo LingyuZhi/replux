@@ -240,7 +240,7 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
         assert first["tools"][0]["input_schema"]["properties"]["path"]["minLength"] == 1
         assert "tool_choice" not in first
         assert "tool_choice" not in summary_request
-        assert messages(transport.requests[1])[-2] == native_tool_use({"path": "notes.txt"})
+        assert messages(transport.requests[1])[-3] == native_tool_use({"path": "notes.txt"})
         assert messages(transport.requests[2]) == [
             *messages(transport.requests[1]), *native_reply(protocol), *turn_input("follow-up"),
         ]
@@ -252,7 +252,7 @@ async def test_assembled_app_reads_a_file_and_stays_busy_until_the_summary_compl
         assert "tool_choice" not in first
         assert "tool_choice" not in summary_request
         assert summary_request["store"] is False
-        assert summary_request["input"][:-1] == [*first["input"], *tool_events[-1]["response"]["output"]]
+        assert summary_request["input"][:-2] == [*first["input"], *tool_events[-1]["response"]["output"]]
         assert responses_input(transport.requests[2]) == [
             *responses_input(transport.requests[1]), *native_reply(protocol), *turn_input("follow-up"),
         ]

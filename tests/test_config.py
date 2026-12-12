@@ -24,6 +24,26 @@ PROVIDERS_YAML = "providers:\n  - name: example\n" + "".join(
 )
 
 
+@pytest.mark.parametrize(("document", "indent"), [(VALID_YAML, ""), (PROVIDERS_YAML, "    ")], ids=["flat", "providers"])
+def test_provider_context_window_is_independent_of_output_limit(tmp_path: Path, document: str, indent: str) -> None:
+    path = tmp_path / "provider.yaml"
+    if not indent:
+        document += "max_output_tokens: 2048\n"
+    path.write_text(document, encoding="utf-8")
+    original = load_config(path)
+    assert original.context_window == 128_000
+
+    path.write_text(document + f"{indent}context_window: 64000\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.context_window == 64_000
+    assert config.max_output_tokens == original.max_output_tokens
+
+    for invalid in ("0", "-1", "true", "null", "1.5", "'64000'"):
+        path.write_text(document + f"{indent}context_window: {invalid}\n", encoding="utf-8")
+        with pytest.raises(ConfigError, match="context_window must be a positive integer"):
+            load_config(path)
+
+
 def test_mcp_servers_belong_to_the_selected_user_config(tmp_path: Path) -> None:
     path = tmp_path / "provider.yaml"
     path.write_text(

@@ -22,6 +22,7 @@ providers:
     api_key: your-api-key
     model: claude-opus-5-5
     classifier_model: claude-haiku-4-5-20251001
+    context_window: 128000
     thinking: auto
 
   # - name: openai-official
@@ -42,6 +43,10 @@ uv run replux
 `auto`（也可省略）沿用服务端默认行为；其他值只设置推理强度，不指定 token 预算。
 不同模型支持的档位与默认值可能不同。模型拒绝配置时会报错，不自动更换档位或重试。
 思考模式和可见摘要遵循服务端默认设置；配置强度不保证返回可展示的思考内容。
+
+底部的 `Context ~48k / 128k` 显示预计输入量和上下文窗口，缓存命中的内容也占用窗口。
+可在当前供应商配置中设置正整数 `context_window`，单位为 token，默认值为 `128000`。
+此设置不改变单次输出上限。
 
 在 `auto` 权限模式中，Replux 会评估未命中权限规则的 `run_command`。
 可在供应商配置中设置 `classifier_model` 选择同一服务商的轻量模型，省略时使用 `model`。

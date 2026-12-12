@@ -25,6 +25,7 @@ from replux.tools.commit import commit_file
 
 
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 128_000
+DEFAULT_CONTEXT_WINDOW = 128_000
 ThinkingEffort = Literal["low", "medium", "high", "xhigh", "max"]
 _PERMISSIONS_FIELDS = frozenset({"mode", "allowed_paths", "allow", "ask", "deny"})
 
@@ -167,6 +168,11 @@ class ProviderConfig:
     classifier_model: str | None = None
     mcp_servers: dict[str, MCPServerConfig] = field(default_factory=dict, repr=False)
     image_input: bool = True
+    context_window: int = DEFAULT_CONTEXT_WINDOW
+
+    def __post_init__(self) -> None:
+        if type(self.context_window) is not int or self.context_window <= 0:
+            raise ConfigError("context_window must be a positive integer.")
 
 
 def load_config(path: Path | None = None) -> ProviderConfig:
@@ -196,7 +202,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
         if not isinstance(values, dict):
             raise ConfigError("Each provider must be a YAML mapping.")
         name = _required_string(values, "name")
-    allowed = {"protocol", "model", "classifier_model", "base_url", "api_key", "thinking", "image_input"}
+    allowed = {"protocol", "model", "classifier_model", "base_url", "api_key", "thinking", "image_input", "context_window"}
     allowed.update({"name"} if name is not None else {"max_output_tokens", "timeout_seconds"})
     if values.keys() - allowed:
         raise ConfigError(f"Configuration contains unknown fields. Supported fields: {', '.join(sorted(allowed))}.")
@@ -247,6 +253,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     return ProviderConfig(
         protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
         classifier_model=classifier_model, mcp_servers=servers, image_input=image_input,
+        context_window=values.get("context_window", DEFAULT_CONTEXT_WINDOW),
     )
 
 
