@@ -1,11 +1,16 @@
 """Conversation-scoped MCP tools and the local tool that exposes them to the model."""
 
+from collections.abc import Callable
 from functools import partial
 import json
 from typing import Any
 
 from jsonschema import ValidationError  # type: ignore[import-untyped]
-from mcp import ClientSession, Tool as MCPTool
+from mcp import ClientSession, MCPError, Tool as MCPTool
+from mcp.types import (
+    CONNECTION_CLOSED, HEADER_MISMATCH, MISSING_REQUIRED_CLIENT_CAPABILITY, REQUEST_TIMEOUT, URL_ELICITATION_REQUIRED,
+    InputRequiredResult,
+)
 from pydantic import Field
 from referencing import Registry
 from referencing.exceptions import Unresolvable
@@ -20,7 +25,10 @@ class MCPToolWrapper(RegisteredTool):
     category: ToolCategory = "execute"
     loaded = False
 
-    def __init__(self, server: str, tool: MCPTool, session: ClientSession) -> None:
+    def __init__(
+        self, server: str, tool: MCPTool, session: ClientSession,
+        timeout_seconds: float, redact_error: Callable[[str], str],
+    ) -> None:
         self.name = f"mcp__{server}__{tool.name}"
         self.selection = f"{server}/{tool.name}"
         self.load_hint = f"Use load_mcp_tools with {self.selection} and call it in a later Step."
@@ -28,6 +36,8 @@ class MCPToolWrapper(RegisteredTool):
         description = (tool.description or "").strip() or f"Call {tool.name} on {server}."
         self._definition = ToolDefinition(self.name, description, tool.input_schema)
         self.session = session
+        self.timeout_seconds = timeout_seconds
+        self.redact_error = redact_error
         validator = input_validator_class(tool.input_schema)
         self.validator = validator(tool.input_schema, registry=Registry())
 
@@ -49,10 +59,28 @@ class MCPToolWrapper(RegisteredTool):
         return PreparedToolCall(self.name, params, self.category, partial(self.execute, params))
 
     async def execute(self, params: dict[str, Any]) -> ToolResult:
-        result = await self.session.call_tool(self.original_name, arguments=params)
+        # Only the model can decide to issue another Tool Call.
+        try:
+            result = await self.session.call_tool(
+                self.original_name, arguments=params, read_timeout_seconds=self.timeout_seconds, allow_input_required=True,
+            )
+        except MCPError as error:
+            if error.code == REQUEST_TIMEOUT:
+                return error_result("timeout", "MCP call timed out. Outcome unknown.", outcome_unknown=True)
+            if error.code == CONNECTION_CLOSED:
+                return error_result("mcp_connection_error", "MCP connection closed. Outcome unknown.", outcome_unknown=True)
+            if error.code == HEADER_MISMATCH:
+                reason = "HEADER_MISMATCH: the server rejected the request headers."
+            elif error.code in (MISSING_REQUIRED_CLIENT_CAPABILITY, URL_ELICITATION_REQUIRED):
+                reason = "The MCP server requires an unsupported client capability."
+            else:
+                reason = f"MCP request failed with JSON-RPC error {error.code}."
+            return error_result("mcp_protocol_error", reason)
+        if isinstance(result, InputRequiredResult):
+            return error_result("mcp_protocol_error", "The MCP server requires an unsupported client interaction.")
         text = "\n".join(item.text for item in result.content if item.type == "text")
         if result.is_error:
-            return error_result("mcp_tool_error", text)
+            return error_result("mcp_tool_error", self.redact_error(text))
         return ToolResult("success", text)
 
 

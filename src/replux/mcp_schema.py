@@ -1,17 +1,69 @@
 """Check MCP input schemas against their declared JSON Schema dialect."""
 
-from typing import Any
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Any, TYPE_CHECKING
 
+from anyio.abc import ObjectReceiveStream, ObjectSendStream
 from jsonschema import SchemaError  # type: ignore[import-untyped]
 from jsonschema.validators import validator_for  # type: ignore[import-untyped]
-from mcp import Tool
+from mcp import JSONRPCRequest, JSONRPCResponse, Tool
+from mcp.client import Transport
+from mcp.shared.message import SessionMessage
+from mcp.types import RequestId
 from pydantic import ValidationError
 from referencing import Registry
 from referencing.exceptions import Unresolvable
 from referencing.jsonschema import specification_with
 
+if TYPE_CHECKING:
+    from mcp.client._transport import ReadStream, TransportStreams, WriteStream
+
 
 DEFAULT_DIALECT = "https://json-schema.org/draft/2020-12/schema"
+
+
+@dataclass
+class _CatalogReader(ObjectReceiveStream[SessionMessage | Exception]):
+    stream: "ReadStream[SessionMessage | Exception]"
+    errors: list[str]
+    listing_id: RequestId | None = None
+
+    async def receive(self) -> SessionMessage | Exception:
+        item = await self.stream.receive()
+        if isinstance(item, Exception) or not isinstance(item.message, JSONRPCResponse):
+            return item
+        if item.message.id == self.listing_id:
+            self.listing_id = None
+            if isinstance(tools := item.message.result.get("tools"), list):
+                self.errors.extend(filter_tool_page(tools))
+        return item
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+@dataclass
+class _CatalogWriter(ObjectSendStream[SessionMessage]):
+    stream: "WriteStream[SessionMessage]"
+    reader: _CatalogReader
+
+    async def send(self, item: SessionMessage) -> None:
+        if isinstance(item.message, JSONRPCRequest) and item.message.method == "tools/list":
+            self.reader.listing_id = item.message.id
+        await self.stream.send(item)
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+@asynccontextmanager
+async def validate_catalog(transport: Transport, errors: list[str]) -> AsyncIterator["TransportStreams"]:
+    # The SDK rejects a whole tools/list page if even one inputSchema is missing.
+    async with transport as (incoming, outgoing):
+        reader = _CatalogReader(incoming, errors)
+        yield reader, _CatalogWriter(outgoing, reader)
 
 
 def input_validator_class(schema: dict[str, Any]) -> Any:

@@ -2,16 +2,22 @@
 
 import asyncio
 from collections import Counter
+from collections.abc import Callable
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import httpx2 as httpx
 from mcp import Client, MCPError, Tool
+from mcp.client import Transport
+from mcp.client.streamable_http import streamable_http_client
 from pydantic import ValidationError
 
-from replux.config import MCPServerConfig
-from replux.mcp_stdio import MissingEnvironmentVariable, stdio_transport
+from replux.config import MCPServerConfig, MissingEnvironmentVariable
+from replux.mcp_http import InvalidHeaderValue, MCPHTTPClient
+from replux.mcp_schema import validate_catalog
+from replux.mcp_stdio import stdio_transport
 from replux.tools import ToolRegistry
 from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
@@ -19,6 +25,7 @@ from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 @dataclass(frozen=True)
 class MCPServerStatus:
     state: Literal["starting", "ready", "failed", "disabled"]
+    transport: Literal["stdio", "http"]
     tools: tuple[str, ...] = ()
     error: str | None = None
     tool_errors: tuple[str, ...] = ()
@@ -29,8 +36,9 @@ class MCPClient:
     def __init__(self, name: str, config: MCPServerConfig, root: Path, names: Counter[str]) -> None:
         self.name = name
         self._names = names
-        self.summary = "Local MCP server"
-        self.transport = stdio_transport(config, root)
+        self.summary = "Remote MCP server" if config.url else "Local MCP server"
+        self.config = config
+        self.root = root
         self.timeout = config.startup_timeout_seconds
         self._tools: list[MCPToolWrapper] = []
         self.tool_errors: list[str] = []
@@ -45,13 +53,13 @@ class MCPClient:
     @property
     def status(self) -> MCPServerStatus:
         if self.error:
-            return MCPServerStatus("failed", error=self.error)
+            return MCPServerStatus("failed", self.config.transport, error=self.error)
         if not self.discovery_done.is_set():
-            return MCPServerStatus("starting")
+            return MCPServerStatus("starting", self.config.transport)
         tools = self.tools
         duplicates = {tool.name for tool in self._tools if self._names[tool.name] > 1}
         return MCPServerStatus(
-            "ready", tuple(tool.original_name for tool in tools),
+            "ready", self.config.transport, tuple(tool.original_name for tool in tools),
             tool_errors=(*self.tool_errors, *(f"Duplicate tool name: {name}." for name in sorted(duplicates))),
             loaded=tuple(tool.original_name for tool in tools if tool.loaded),
         )
@@ -77,14 +85,23 @@ class MCPClient:
         async with AsyncExitStack() as cleanup:
             try:
                 async with asyncio.timeout(self.timeout) as deadline:
-                    streams = await cleanup.enter_async_context(self.transport)
-                    async with Client(nullcontext(streams), mode="auto") as client:
+                    transport: Transport
+                    redact_error: Callable[[str], str] = str
+                    if self.config.url:
+                        http = await cleanup.enter_async_context(MCPHTTPClient(self.config))
+                        redact_error = http.redact_error
+                        transport = streamable_http_client(self.config.url, http_client=http)
+                    else:
+                        streams = await cleanup.enter_async_context(stdio_transport(self.config, self.root))
+                        transport = nullcontext(streams)
+                    async with Client(validate_catalog(transport, self.tool_errors), mode="auto") as client:
                         if info := client.server_info:
                             self.summary = info.description or info.title or info.name
                         tools = await self._list_tools(client)
-                        self.tool_errors = streams[0].tool_errors
                         for definition in tools:
-                            tool = MCPToolWrapper(self.name, definition, client.session)
+                            tool = MCPToolWrapper(
+                                self.name, definition, client.session, self.config.tool_timeout_seconds, redact_error,
+                            )
                             if error := registry.name_error(tool.name):
                                 self.tool_errors.append(error)
                             else:
@@ -97,6 +114,12 @@ class MCPClient:
                 self.error = f"Startup timed out after {self.timeout:g}s."
             except* MissingEnvironmentVariable:
                 self.error = "Missing required environment variable."
+            except* InvalidHeaderValue:
+                self.error = "Invalid HTTP header value in environment variable."
+            except* httpx.HTTPStatusError:
+                self.error = "Authentication failed for MCP server."
+            except* (httpx.TransportError, httpx.InvalidURL):
+                self.error = "Could not connect to the HTTP server."
             except* FileNotFoundError:
                 self.error = "Program or working directory not found."
             except* OSError:
@@ -131,7 +154,7 @@ class MCPManager:
 
     def statuses(self) -> dict[str, MCPServerStatus]:
         return {
-            name: self._clients[name].status if config.enabled else MCPServerStatus("disabled")
+            name: self._clients[name].status if config.enabled else MCPServerStatus("disabled", config.transport)
             for name, config in self._servers.items()
         }
 

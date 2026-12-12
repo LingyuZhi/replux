@@ -4,6 +4,7 @@ from collections.abc import Hashable
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
+import re
 from typing import Literal, cast
 from urllib.parse import urlsplit
 
@@ -32,6 +33,10 @@ class ConfigError(ValueError):
     """A startup error whose message contains no configuration values."""
 
 
+class MissingEnvironmentVariable(Exception):
+    """A required parent variable was not set for this MCP server."""
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     def construct_scalar(self, node: yaml.ScalarNode | yaml.MappingNode) -> str:
         allowed = {"str", "int", "float", "bool", "null"}
@@ -56,14 +61,68 @@ class _UniqueKeyLoader(yaml.SafeLoader):
 class MCPServerConfig(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
 
-    command: str = Field(pattern=r"\S", repr=False)
     enabled: bool = True
+    command: str | None = Field(default=None, pattern=r"\S", repr=False)
     args: list[str] = Field(default_factory=list, repr=False)
     cwd: str = Field(default=".", pattern=r"\S")
     env: dict[str, str] = Field(default_factory=dict, repr=False)
     env_vars: list[str] = Field(default_factory=list)
+    url: str | None = Field(default=None, pattern=r"\S", repr=False)
+    bearer_token_env: str | None = Field(default=None, pattern=r"\S")
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    env_headers: dict[str, str] = Field(default_factory=dict)
     startup_timeout_seconds: float = Field(default=10, gt=0)
     tool_timeout_seconds: float = Field(default=60, gt=0)
+
+    @property
+    def transport(self) -> Literal["stdio", "http"]:
+        return "http" if self.url else "stdio"
+
+
+def _valid_http_url(value: str, *, allow_query: bool) -> bool:
+    try:
+        url = urlsplit(value)
+        url.port
+    except ValueError:
+        return False
+    return (
+        url.scheme in {"http", "https"} and bool(url.hostname)
+        and url.username is None and not url.fragment and (allow_query or not url.query)
+        and all(char.isprintable() and not char.isspace() for char in value)
+    )
+
+
+def valid_header_value(value: str) -> bool:
+    return value == value.strip() and value.isascii() and value.isprintable()
+
+
+def _validate_mcp_transport(name: str, server: MCPServerConfig) -> None:
+    fields = server.model_fields_set
+    if server.url is not None:
+        if fields & {"args", "cwd", "env", "env_vars"}:
+            raise ConfigError(f"MCP server {name} cannot use stdio settings with url.")
+        if not _valid_http_url(server.url, allow_query=True):
+            raise ConfigError(f"MCP server {name} needs a valid HTTP(S) URL.")
+        headers = [*server.headers, *server.env_headers]
+        variables = list(server.env_headers.values())
+        if server.bearer_token_env:
+            headers.append("Authorization")
+            variables.append(server.bearer_token_env)
+        if len({key.lower() for key in headers}) != len(headers):
+            raise ConfigError(f"MCP server {name} defines the same HTTP header twice.")
+        if any(not re.fullmatch(r"[!#$%&'*+.^_~|0-9A-Za-z-]+", key) for key in headers):
+            raise ConfigError(f"MCP server {name} has an invalid HTTP header name.")
+        if not all(map(valid_header_value, server.headers.values())):
+            raise ConfigError(f"MCP server {name} has an invalid HTTP header value.")
+    else:
+        if fields & {"headers", "env_headers", "bearer_token_env"}:
+            raise ConfigError(f"MCP server {name} cannot use HTTP settings with command.")
+        assert server.command is not None
+        variables = [*server.env, *server.env_vars]
+        if any("\x00" in item for item in (server.command, server.cwd, *server.args, *server.env.values())):
+            raise ConfigError(f"MCP server {name} process settings must not contain NUL bytes.")
+    if any(not key.strip() or "=" in key or "\x00" in key for key in variables):
+        raise ConfigError(f"MCP server {name} has an invalid environment variable name.")
 
 
 def _mcp_servers(value: object) -> dict[str, MCPServerConfig]:
@@ -75,8 +134,8 @@ def _mcp_servers(value: object) -> dict[str, MCPServerConfig]:
             raise ConfigError("Each MCP server needs a non-empty name and a configuration mapping.")
         if ("command" in entry) == ("url" in entry):
             raise ConfigError(f"MCP server {name} must specify exactly one of command or url.")
-        if "url" in entry:
-            raise ConfigError(f"MCP server {name} requires a local command. HTTP is not supported.")
+        if any(entry[key] is None for key in entry.keys() & {"command", "url", "bearer_token_env"}):
+            raise ConfigError(f"MCP server {name} requires non-empty strings for transport settings.")
         try:
             server = MCPServerConfig.model_validate(entry)
         except ValidationError as error:
@@ -84,10 +143,7 @@ def _mcp_servers(value: object) -> dict[str, MCPServerConfig]:
             if issue["type"] == "extra_forbidden":
                 raise ConfigError(f"MCP server {name} contains unknown fields.") from None
             raise ConfigError(f"MCP server {name}, {issue['loc'][0]}: {issue['msg']}.") from None
-        if any(not key or "=" in key or "\x00" in key for key in (*server.env, *server.env_vars)):
-            raise ConfigError(f"MCP server {name} has an invalid environment variable name.")
-        if any("\x00" in item for item in (server.command, server.cwd, *server.args, *server.env.values())):
-            raise ConfigError(f"MCP server {name} process settings must not contain NUL bytes.")
+        _validate_mcp_transport(name, server)
         servers[name] = server
     return servers
 
@@ -146,22 +202,9 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     classifier_model = _required_string(values, "classifier_model") if "classifier_model" in values else None
     base_url = _required_string(values, "base_url")
     api_key = _required_string(values, "api_key")
-    if api_key != api_key.strip() or any(not 32 <= ord(char) < 127 for char in api_key):
+    if not valid_header_value(api_key):
         raise ConfigError("api_key must be a valid ASCII header value, without control characters or leading or trailing whitespace.")
-    try:
-        url = urlsplit(base_url)
-        valid_url = (
-            url.scheme in {"http", "https"}
-            and bool(url.hostname)
-            and not any(character.isspace() for character in base_url)
-            and url.username is None
-            and not url.query
-            and not url.fragment
-        )
-        url.port
-    except ValueError:
-        valid_url = False
-    if not valid_url:
+    if not _valid_http_url(base_url, allow_query=False):
         raise ConfigError("base_url must be a valid HTTP(S) base URL.")
 
     max_tokens = values.get("max_output_tokens")

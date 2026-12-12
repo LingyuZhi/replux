@@ -465,7 +465,10 @@ class RepluxApp(App[None]):
                 return "No MCP servers configured."
             lines = []
             for name, status in servers.items():
-                line = f"{name} (stdio) {status.state} · {len(status.tools)} available, {len(status.loaded)} loaded"
+                line = (
+                    f"{name} ({status.transport}) {status.state} · "
+                    f"{len(status.tools)} available, {len(status.loaded)} loaded"
+                )
                 if status.error:
                     line += f" · {status.error}"
                 if status.tool_errors:

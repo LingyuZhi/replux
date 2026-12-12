@@ -40,9 +40,40 @@ def test_mcp_servers_belong_to_the_selected_user_config(tmp_path: Path) -> None:
     assert "secret-value" not in repr(config)
 
 
+def test_remote_mcp_settings_keep_credentials_out_of_diagnostics(tmp_path: Path) -> None:
+    path = tmp_path / "provider.yaml"
+    path.write_text(
+        PROVIDERS_YAML + "mcp_servers:\n"
+        "  learn: {url: https://learn.microsoft.com/api/mcp}\n"
+        "  docs:\n"
+        "    url: https://example.com/mcp?key=secret-query\n"
+        "    bearer_token_env: DOCS_TOKEN\n"
+        "    headers: {X-Team: secret-team}\n"
+        "    env_headers: {X-Key: DOCS_KEY}\n",
+        encoding="utf-8",
+    )
+    learn, docs = load_config(path).mcp_servers.values()
+    assert learn.url == "https://learn.microsoft.com/api/mcp"
+    assert docs.bearer_token_env == "DOCS_TOKEN"
+    assert docs.headers == {"X-Team": "secret-team"} and docs.env_headers == {"X-Key": "DOCS_KEY"}
+    assert "secret-" not in repr(docs)
+
+
 @pytest.mark.parametrize("invalid", [
     "null", "[]", "{docs: null}", "{docs: {}}", "{docs: {command: read}, docs: {command: lookup}}",
     "{docs: {command: lookup, url: https://example.com}}",
+    "{docs: {url: null}}", "{docs: {url: ' '}}", "{docs: {url: file:///tmp/mcp}}",
+    "{docs: {url: 'https://example.com:wrong'}}", "{docs: {command: lookup, headers: {}}}",
+    *[
+        "{docs: {url: https://example.com, " + item + "}}"
+        for item in (
+            "args: []", "bearer_token_env: null", "bearer_token_env: ' '", "env_headers: {Key: ''}",
+            "headers: {Key: 42}", "headers: {'Bad Key': test-secret-never-display}",
+            'headers: {Key: "test-secret-never-display\\n"}',
+            "headers: {Authorization: test-secret-never-display}, bearer_token_env: TOKEN",
+            "headers: {X-Key: test-secret-never-display}, env_headers: {x-key: TOKEN}",
+        )
+    ],
     *[
         "{docs: {command: lookup, " + item + "}}"
         for item in (
