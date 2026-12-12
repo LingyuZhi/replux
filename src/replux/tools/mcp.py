@@ -1,6 +1,6 @@
 """Conversation-scoped MCP tools and the local tool that exposes them to the model."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from functools import partial
 import json
 from typing import Any
@@ -27,12 +27,13 @@ class MCPToolWrapper(RegisteredTool):
 
     def __init__(
         self, server: str, tool: MCPTool, session: ClientSession,
-        timeout_seconds: float, redact: Callable[[str], str], *, alias: str,
+        timeout_seconds: float, redact: Callable[[str], str], *, alias: str, plan_allowed: bool,
     ) -> None:
         self.name = f"mcp__{server}__{alias}"
         self.selection = f"{server}/{tool.name}"
         self.load_hint = f"Use load_mcp_tools with {self.selection} and call it in a later Step."
         self.original_name = tool.name
+        self._plan_allowed = plan_allowed
         description = (tool.description or "").strip() or f"Call {tool.name} on {server}."
         self._definition = ToolDefinition(self.name, redact(description), tool.input_schema)
         self.session = session
@@ -43,6 +44,10 @@ class MCPToolWrapper(RegisteredTool):
 
     def definition(self) -> ToolDefinition:
         return self._definition
+
+    @property
+    def plan_allowed(self) -> bool:
+        return self._plan_allowed
 
     async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
         if read_only and not self.plan_allowed:
@@ -56,7 +61,9 @@ class MCPToolWrapper(RegisteredTool):
             return error_result("invalid_arguments", f"Invalid arguments at {error.json_path}: {error.message}.")
         except Unresolvable:
             return error_result("invalid_arguments", f"Unresolved inputSchema reference for {self.name}.")
-        return PreparedToolCall(self.name, params, self.category, partial(self.execute, params))
+        return PreparedToolCall(
+            self.name, params, self.category, partial(self.execute, params), mcp_selection=self.selection,
+        )
 
     async def execute(self, params: dict[str, Any]) -> ToolResult:
         # Only the model can decide to issue another Tool Call.
@@ -88,27 +95,43 @@ class LoadMCPToolsParams(ToolParams):
     tools: list[str] = Field(min_length=1, description="Exact server/tool names from the catalog.")
 
 
+def _catalog(
+    servers: dict[str, tuple[str, tuple[MCPToolWrapper, ...]]], *, read_only: bool,
+) -> tuple[str, dict[str, MCPToolWrapper]]:
+    lines = ["Load MCP tool definitions locally. Call the returned names starting in the next Step."]
+    available = {}
+    for name, (summary, tools) in servers.items():
+        selections = {tool.selection: tool for tool in tools if not read_only or tool.plan_allowed}
+        if selections:
+            lines.append(f"{name} ({summary}): " + ", ".join(selections))
+            available.update(selections)
+    return "\n".join(lines), available
+
+
 class LoadMCPTools(Tool[LoadMCPToolsParams]):
     name = "load_mcp_tools"
     category = "read"
     params_model = LoadMCPToolsParams
 
     def __init__(self, servers: dict[str, tuple[str, tuple[MCPToolWrapper, ...]]]) -> None:
-        self.tools = {tool.selection: tool for _, tools in servers.values() for tool in tools}
-        lines = ["Load MCP tool definitions locally. Call the returned names starting in the next Step."]
-        for name, (summary, tools) in servers.items():
-            lines.append(f"{name} ({summary}): " + ", ".join(tool.selection for tool in tools))
-        self.description = "\n".join(lines)
+        self.description, self.tools = _catalog(servers, read_only=False)
+        self.plan_description, self._plan_tools = _catalog(servers, read_only=True)
 
     @property
     def plan_allowed(self) -> bool:
-        return False
+        return bool(self._plan_tools)
 
-    async def execute(self, params: LoadMCPToolsParams) -> ToolResult:
+    async def prepare_plan(self, params: LoadMCPToolsParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        if not self.plan_allowed:
+            return self.plan_denied()
+        return partial(self.execute, params, read_only=True)
+
+    async def execute(self, params: LoadMCPToolsParams, *, read_only: bool = False) -> ToolResult:
+        tools = self._plan_tools if read_only else self.tools
         loaded = {}
         unavailable = []
         for selection in params.tools:
-            tool = self.tools.get(selection)
+            tool = tools.get(selection)
             if tool is None:
                 unavailable.append(selection)
             else:

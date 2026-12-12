@@ -3,7 +3,7 @@
 from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 import json
 from pathlib import Path
@@ -68,6 +68,7 @@ class PreparedToolCall:
     params: dict[str, Any]
     category: ToolCategory
     execute: Callable[[], Awaitable[ToolResult]]
+    mcp_selection: str | None = None
 
 
 @dataclass(frozen=True)
@@ -85,6 +86,7 @@ class RegisteredTool(ABC):
     parallel_safe: bool = False
     loaded: bool = True
     load_hint: str = ""
+    plan_description: str | None = None
 
     @abstractmethod
     def definition(self) -> ToolDefinition:
@@ -193,10 +195,15 @@ class ToolRegistry:
         return self._tools[name]
 
     def definitions(self, *, read_only: bool = False) -> list[ToolDefinition]:
-        return [
-            item for item in self._definitions
-            if (tool := self._tools[item.name]).loaded and (not read_only or tool.plan_allowed)
-        ]
+        visible = []
+        for item in self._definitions:
+            tool = self._tools[item.name]
+            if not tool.loaded or (read_only and not tool.plan_allowed):
+                continue
+            if read_only and tool.plan_description is not None:
+                item = replace(item, description=tool.plan_description)
+            visible.append(item)
+        return visible
 
     def can_run_in_parallel(self, name: str) -> bool:
         """Only explicitly safe reads can share an execution group."""

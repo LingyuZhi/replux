@@ -83,6 +83,8 @@ def test_remote_mcp_settings_keep_credentials_out_of_diagnostics(tmp_path: Path)
             'args: ["test-secret-never-display\\0"]',
             "startup_timeout_seconds: 0", "startup_timeout_seconds: .inf", "startup_timeout_seconds: true",
             "tool_timeout_seconds: -1", "tool_timeout_seconds: '60'", "tool_timeout_seconds: .nan",
+            "enabled_tools: null", "enabled_tools: lookup", "enabled_tools: [42]",
+            "plan_tools: null", "plan_tools: lookup", "plan_tools: [true]",
             "tool_aliases: [lookup]", "tool_aliases: {lookup: 42}",
         )
     ],

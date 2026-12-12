@@ -1,8 +1,10 @@
 """Inline details and choices for a pending permission request."""
 
+from itertools import islice
 import json
 
 from textual.app import ComposeResult
+from textual.binding import Binding
 from textual.containers import Vertical, VerticalScroll
 from textual.widgets import OptionList, Static
 
@@ -18,16 +20,41 @@ _LABELS: dict[PermissionResolution, str] = {
 }
 
 
+def _argument_preview(arguments: dict[str, object]) -> tuple[str, bool]:
+    fields = []
+    hidden = False
+    for key, value in islice(arguments.items(), 4):
+        if isinstance(value, (dict, list)) and value:
+            text = "{…}" if isinstance(value, dict) else "[…]"
+            hidden = True
+        else:
+            text = json.dumps(value, ensure_ascii=False)
+            if len(text) > 40:
+                text = text[:38] + '…"' if isinstance(value, str) else text[:39] + "…"
+                hidden = True
+        fields.append(f"{key}={text}")
+    if remaining := len(arguments) - len(fields):
+        fields.append(f"+{remaining} more")
+        hidden = True
+    return "  ".join(fields) or "No arguments", hidden
+
+
 class PermissionPanel(Vertical):
+    BINDINGS = [Binding("e", "toggle_arguments", "Expand / collapse arguments", show=False)]
+
     DEFAULT_CSS = """
     PermissionPanel { height: auto; border-top: solid $warning; padding: 0 2; }
     PermissionPanel > VerticalScroll { height: 20vh; min-height: 1; max-height: 8; scrollbar-size: 1 1; }
+    PermissionPanel > .mcp-details { height: auto; max-height: 38vh; }
     PermissionPanel > .permission-hint { color: $text-muted; }
     """
 
     def __init__(self, request: PermissionRequested) -> None:
         super().__init__()
         self.request = request
+        self._arguments: dict[str, object] = json.loads(request.arguments)
+        self._preview: str | None = None
+        self._expanded = False
         choices = (
             f"{number}. {_LABELS[decision]}" for number, decision in enumerate(request.allowed_decisions, 1)
         )
@@ -35,7 +62,44 @@ class PermissionPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         request = self.request
-        arguments = json.loads(request.arguments)
+        if request.mcp_selection is not None:
+            server, _, original = request.mcp_selection.partition("/")
+            preview, hidden = _argument_preview(self._arguments)
+            if hidden:
+                self._preview = preview
+            with VerticalScroll(classes="mcp-details"):
+                yield Static(f"Server: {server}  Tool: {original}", markup=False)
+                yield Static(preview, classes="mcp-arguments", markup=False)
+                yield Static(f"Reason: {request.reason}", markup=False)
+            if "allow_session" in request.allowed_decisions:
+                yield Static(
+                    f"Session and permanent approvals allow {request.tool_name} with any arguments.", markup=False,
+                )
+        else:
+            with VerticalScroll():
+                yield Static(self._builtin_details(), markup=False)
+        yield self.choices
+        yield Static(self._hint(), classes="permission-hint", markup=False)
+
+    def _hint(self) -> str:
+        actions = "↑/↓ select · Enter confirm · Esc deny"
+        if self._preview is None:
+            return f"{actions} · PgUp/PgDn history"
+        toggle = "collapse" if self._expanded else "expand"
+        return f"E {toggle} arguments · Shift+Tab scroll · {actions}"
+
+    def action_toggle_arguments(self) -> None:
+        if self._preview is None:
+            return
+        self._expanded = not self._expanded
+        text = json.dumps(self._arguments, ensure_ascii=False, indent=2) if self._expanded else self._preview
+        self.query_one(".mcp-arguments", Static).update(text)
+        self.query_one(".permission-hint", Static).update(self._hint())
+        self.query_one(VerticalScroll).scroll_home(animate=False)
+
+    def _builtin_details(self) -> str:
+        request = self.request
+        arguments = self._arguments
         if request.tool_name in {"find_files", "search_content"}:
             arguments.setdefault("path", ".")
         fields = (("command", "Command"), ("cwd", "Directory"), ("path", "Target"), ("pattern", "Pattern"))
@@ -43,7 +107,4 @@ class PermissionPanel(Vertical):
         lines = [f"Tool: {request.tool_name}", *(targets or [request.summary]), f"Reason: {request.reason}"]
         if request.suggested_rule is not None and "allow_always" in request.allowed_decisions:
             lines.append(f"Suggested rule: {request.suggested_rule}")
-        with VerticalScroll():
-            yield Static("\n".join(lines), markup=False)
-        yield self.choices
-        yield Static("↑/↓ select · Enter confirm · Esc deny · PgUp/PgDn history", classes="permission-hint", markup=False)
+        return "\n".join(lines)

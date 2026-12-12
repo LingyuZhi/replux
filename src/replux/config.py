@@ -73,6 +73,8 @@ class MCPServerConfig(BaseModel):
     env_headers: dict[str, str] = Field(default_factory=dict)
     startup_timeout_seconds: float = Field(default=10, gt=0)
     tool_timeout_seconds: float = Field(default=60, gt=0)
+    enabled_tools: list[str] | None = None
+    plan_tools: list[str] = Field(default_factory=list)
     tool_aliases: dict[str, str] = Field(default_factory=dict)
 
     @property
@@ -137,6 +139,8 @@ def _mcp_servers(value: object) -> dict[str, MCPServerConfig]:
             raise ConfigError(f"MCP server {name} must specify exactly one of command or url.")
         if any(entry[key] is None for key in entry.keys() & {"command", "url", "bearer_token_env"}):
             raise ConfigError(f"MCP server {name} requires non-empty strings for transport settings.")
+        if "enabled_tools" in entry and entry["enabled_tools"] is None:
+            raise ConfigError(f"MCP server {name}, enabled_tools: expected a list of tool names.")
         try:
             server = MCPServerConfig.model_validate(entry)
         except ValidationError as error:

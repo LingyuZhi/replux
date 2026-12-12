@@ -11,6 +11,7 @@ from replux.cli import create_app
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport
 from tests.test_mcp_discovery import catalog, config_file, records, server, wait_blocked
+from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.tui_support import screen_text
 
@@ -20,6 +21,89 @@ async def wait_for_cancellation(app: RepluxApp) -> None:
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=3)
     except WorkerCancelled:
         pass
+
+
+async def test_review_mcp_arguments_and_grant_access_from_the_keyboard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / "docs"
+    docs = server(log, tool_aliases={"lookup": "search"}, env={"TOKEN": "server-secret"})
+    path = config_file(tmp_path / "config.yaml", {"docs": docs})
+    args = {
+        "path": "notes.txt", "query": "begin-" + "x" * 75 + "-end",
+        "filters": {"tag": "[bold]literal[/bold]"}, "topics": ["last-topic", None],
+        "limit": 12, "include": "last-field",
+    }
+    transport = RecordingTransport([
+        tool_response("anthropic", load("load", "docs/lookup")),
+        tool_response("anthropic", call("first", "mcp__docs__search", **args)),
+        tool_response("anthropic", call("second", "mcp__docs__search", path="other.txt")),
+        text_response("anthropic", "Searched both files."),
+    ])
+    app = create_app(["--config", str(path)], transport=transport)
+    async with app.run_test(size=(96, 28)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "Search both files."
+        await pilot.press("enter")
+        async with asyncio.timeout(4):
+            while "Allow once" not in screen_text(app):
+                await pilot.pause()
+        panel = screen_text(app)
+        assert "Server: docs" in panel and "Tool: lookup" in panel
+        assert 'path="notes.txt"' in panel and 'query="begin-' in panel and '…"' in panel
+        assert "filters={…}" in panel and "topics=[…]" in panel and "2 more" in panel
+        assert all(value not in panel for value in ("-end", "last-field", "literal", "last-topic", "server-secret"))
+        assert "Session and permanent approvals allow mcp__docs__search with any arguments." in panel
+        assert "E expand arguments" in panel
+        assert all(option in panel for option in ("1. Allow once", "2. Allow for session", "3. Always allow", "4. Deny"))
+
+        await pilot.press("e")
+        expanded = screen_text(app)
+        assert "E collapse arguments" in expanded and "-end" in expanded
+        assert "[bold]literal[/bold]" in expanded and "server-secret" not in expanded
+        await pilot.press("shift+tab", "end")
+        await pilot.wait_for_scheduled_animations()
+        bottom = screen_text(app)
+        assert "last-topic" in bottom and "null" in bottom and "last-field" in bottom
+        assert "server-secret" not in bottom
+        assert not any(m.get("method") == "tools/call" for m in records(log))
+        await pilot.press("tab", "e")
+        assert "E expand arguments" in screen_text(app) and "last-field" not in screen_text(app)
+        await pilot.press("down", "enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=4)
+        assert app.focused is prompt and "Searched both files." in screen_text(app)
+    assert [m["params"]["arguments"] for m in records(log) if m.get("method") == "tools/call"] == [
+        args, {"path": "other.txt"},
+    ]
+
+
+async def test_strict_mcp_approval_shows_short_values_and_only_once_or_deny(tmp_path: Path) -> None:
+    log = tmp_path / "docs"
+    path = config_file(tmp_path / "config.yaml", {"docs": server(log)})
+    transport = RecordingTransport([
+        tool_response("anthropic", load("load", "docs/lookup")),
+        tool_response("anthropic", call("query", "mcp__docs__lookup", count=2, exact=False, since=None)),
+        text_response("anthropic", "Skipped the search."),
+    ])
+    app = create_app(["--config", str(path), "--permission-mode", "strict"], transport=transport)
+    async with app.run_test(size=(80, 16)) as pilot:
+        app.query_one("#prompt", TextArea).text = "Look this up."
+        await pilot.press("enter")
+        async with asyncio.timeout(4):
+            while "Allow once" not in screen_text(app):
+                await pilot.pause()
+        assert "Tool: load_mcp_tools" in screen_text(app)
+        await pilot.press("1")
+        await pilot.pause()
+        panel = screen_text(app)
+        assert "Tool: lookup" in panel and "1. Allow once" in panel and "2. Deny" in panel
+        assert all(pair in panel for pair in ("count=2", "exact=false", "since=null"))
+        assert all(label not in panel for label in ("expand arguments", "Allow for session", "Always allow", "any arguments"))
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=4)
+        assert "Skipped the search." in screen_text(app)
+    assert not any(m.get("method") == "tools/call" for m in records(log))
 
 
 async def test_mcp_shows_loaded_tools_and_skipped_definitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

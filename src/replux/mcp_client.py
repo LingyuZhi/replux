@@ -54,13 +54,12 @@ class MCPClient:
     def tools(self) -> tuple[MCPToolWrapper, ...]:
         return tuple(tool for tool in self._tools if self._names[tool.name] == 1)
 
-    @property
-    def status(self) -> MCPServerStatus:
+    def status(self, *, read_only: bool) -> MCPServerStatus:
         if self.error:
             return MCPServerStatus("failed", self.config.transport, error=self.error)
         if not self.discovery_done.is_set():
             return MCPServerStatus("starting", self.config.transport)
-        tools = self.tools
+        tools = tuple(tool for tool in self.tools if not read_only or tool.plan_allowed)
         conflicts = [tool for tool in self._tools if self._names[tool.name] > 1]
         occurrences = Counter(tool.original_name for tool in conflicts)
         errors = self.tool_errors.copy()
@@ -116,10 +115,14 @@ class MCPClient:
                     if info := client.server_info:
                         self.summary = redact(info.description or info.title or info.name)
                     tools = await self._list_tools(client)
+                    enabled = self.config.enabled_tools
                     for definition in tools:
+                        if enabled is not None and definition.name not in enabled:
+                            continue
                         tool = MCPToolWrapper(
                             self.name, definition, client.session, self.config.tool_timeout_seconds, redact,
                             alias=self.config.tool_aliases.get(definition.name, definition.name),
+                            plan_allowed=definition.name in self.config.plan_tools,
                         )
                         if error := registry.name_error(tool.name):
                             self.tool_errors.append(_registration_error(tool, error))
@@ -167,9 +170,10 @@ class MCPManager:
                 task.add_done_callback(client.on_task_done)
                 self._tasks[name] = task
 
-    def statuses(self) -> dict[str, MCPServerStatus]:
+    def statuses(self, *, read_only: bool) -> dict[str, MCPServerStatus]:
         return {
-            name: self._clients[name].status if config.enabled else MCPServerStatus("disabled", config.transport)
+            name: self._clients[name].status(read_only=read_only) if config.enabled
+            else MCPServerStatus("disabled", config.transport)
             for name, config in self._servers.items()
         }
 

@@ -11,7 +11,7 @@ from types import TracebackType
 from typing import Generic, Literal, Self, TYPE_CHECKING, TypeVar, cast
 
 from anthropic import APIConnectionError, APIError, APITimeoutError, AsyncAnthropic, DefaultAsyncHttpxClient, NOT_GIVEN, omit
-from anthropic.types import ContentBlock, MessageParam, ToolParam
+from anthropic.types import ContentBlock, MessageParam, RedactedThinkingBlock, ThinkingBlock, ToolParam
 import httpx2 as httpx
 import openai
 from openai.types.responses import FunctionToolParam, Response
@@ -294,6 +294,8 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         self, config: ProviderConfig, *, transport: httpx.AsyncBaseTransport | None = None
     ) -> None:
         self._config = config
+        self._previous_tools: tuple[ToolDefinition, ...] | None = None
+        self._thinking_from = 0
         self._sdk = AsyncAnthropic(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -306,6 +308,31 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
 
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}
+
+    def _replay(self, context: list[MessageParam], tools: Sequence[ToolDefinition]) -> list[MessageParam]:
+        # These models bind thinking signatures to the preceding tool definitions.
+        if not self._config.mcp_servers or not self._config.model.startswith((
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
+        )):
+            return context
+        current = tuple(tools)
+        if self._previous_tools is not None and self._previous_tools != current:
+            self._thinking_from = len(context)
+        self._previous_tools = current
+        if not self._thinking_from:
+            return context
+        # Keep the native history intact. Never reinsert old thinking when switching back.
+        messages: list[MessageParam] = []
+        for message in context[:self._thinking_from]:
+            content = message["content"]
+            if message["role"] != "assistant" or isinstance(content, str):
+                messages.append(message)
+                continue
+            blocks = [block for block in content if not isinstance(block, (ThinkingBlock, RedactedThinkingBlock))]
+            if blocks:
+                messages.append({"role": "assistant", "content": blocks})
+        return messages + context[self._thinking_from:]
 
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
@@ -327,7 +354,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             async with await self._sdk.messages.create(
                 model=config.model,
                 max_tokens=config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
-                messages=context,
+                messages=context if classifier else self._replay(context, tools),
                 cache_control={"type": "ephemeral"} if official_api and not classifier else omit,
                 system=system_prompt if system_prompt is not None else omit,
                 thinking=config.thinking if config.thinking is not None else omit,

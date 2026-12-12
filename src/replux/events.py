@@ -58,6 +58,7 @@ class PermissionRequested(EventLocation):
     reason: str
     suggested_rule: str | None
     allowed_decisions: tuple[PermissionResolution, ...]
+    mcp_selection: str | None = None
 
 
 @dataclass(frozen=True)

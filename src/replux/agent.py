@@ -142,7 +142,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     @property
     def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
-        return self._mcp.statuses() if self._mcp is not None else {}
+        return self._mcp.statuses(read_only=self._mode == "plan") if self._mcp is not None else {}
 
     def start(self) -> None:
         self._require_idle("A reply is already in progress.")
@@ -355,6 +355,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     reason=decision.reason,
                     suggested_rule=decision.suggested_rule,
                     allowed_decisions=allowed_decisions,
+                    mcp_selection=prepared.mcp_selection,
                 )
             )
             ready.set()
