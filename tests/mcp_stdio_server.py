@@ -29,6 +29,7 @@ if "launcher" in args:
 record(pid=os.getpid(), cwd=os.getcwd(), env=dict(os.environ), args=args)
 print("server diagnostic", file=sys.stderr, flush=True)
 metadata = {"resultType": "complete", "cacheScope": "private", "ttlMs": 0}
+info = {"name": "test", "version": "1", "description": "Read project documents."}
 legacy = "legacy" in args
 if legacy:
     metadata = {}
@@ -42,15 +43,20 @@ for line in sys.stdin:
     if method == "server/discover":
         send(id=message["id"], result={
             **metadata, "supportedVersions": ["2026-07-28"],
+            "_meta": {"io.modelcontextprotocol/serverInfo": info},
             "capabilities": {} if "no-tools" in args else {"tools": {}},
         })
     elif method == "initialize":
         send(id=message["id"], result={
             "protocolVersion": "unsupported-secret" if "unsupported" in args else "2025-11-25",
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "test", "version": "1"},
+            "serverInfo": info,
         })
     elif method == "tools/list":
+        if "catalog" in args:
+            tools = json.loads(log.with_suffix(".json").read_text(encoding="utf-8"))
+            send(id=message["id"], result={**metadata, "tools": tools})
+            continue
         if "slow" in args:
             time.sleep(0.55)
         if "error" in args:
@@ -69,8 +75,12 @@ for line in sys.stdin:
         if "pages" in args and cursor is None:
             page["nextCursor"] = "opaque token"
             send(method="notifications/tools/list_changed")
-            send(id="unrelated", result={**metadata, "tools": []})
+            send(id="unrelated", result={**metadata, "tools": [{"name": "unrelated"}]})
         send(id=message["id"], result=page)
+    elif method == "tools/call":
+        text = json.dumps(message["params"]["arguments"])
+        send(id="unrelated", result={**metadata, "content": [{"type": "text", "text": "unrelated result"}]})
+        send(id=message["id"], result={**metadata, "content": [{"type": "text", "text": text}]})
 record(eof=True)
 if "linger" in args:
     time.sleep(4)

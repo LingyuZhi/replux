@@ -60,39 +60,6 @@ class ToolParams(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
 
 
-Params = TypeVar("Params", bound=BaseModel)
-
-
-class Tool(ABC, Generic[Params]):
-    name: str
-    description: str
-    params_model: type[Params]
-    category: ToolCategory
-    parallel_safe: bool = False
-
-    @property
-    def plan_allowed(self) -> bool:
-        return self.category == "read"
-
-    def effective_category(self, *, read_only: bool) -> ToolCategory:
-        """Category used for permission checks after Plan Mode validation."""
-        return self.category
-
-    async def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
-        """Check validated arguments before any execution or start event."""
-        if self.category != "read":
-            return error_result(
-                "plan_mode_denied",
-                f"Plan Mode does not allow {self.name}. Use read tools, or switch to Work Mode "
-                "with /work and submit a new implementation task.",
-            )
-        return partial(self.execute, params)
-
-    @abstractmethod
-    async def execute(self, params: Params) -> ToolResult:
-        """Run with validated arguments; return expected failures as error results."""
-
-
 @dataclass(frozen=True)
 class PreparedToolCall:
     """One validated Tool Call ready for permission checks and execution."""
@@ -112,40 +79,122 @@ class ToolDefinition:
     input_schema: dict[str, Any]
 
 
+class RegisteredTool(ABC):
+    name: str
+    category: ToolCategory
+    parallel_safe: bool = False
+    loaded: bool = True
+    load_hint: str = ""
+
+    @abstractmethod
+    def definition(self) -> ToolDefinition:
+        """Describe this tool to the model."""
+
+    @abstractmethod
+    async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
+        """Validate a call without starting work or requesting permission."""
+
+    @property
+    def plan_allowed(self) -> bool:
+        return self.category == "read"
+
+    def plan_denied(self) -> ToolResult:
+        return error_result(
+            "plan_mode_denied",
+            f"Plan Mode does not allow {self.name}. Use read tools, or switch to Work Mode "
+            "with /work and submit a new implementation task.",
+        )
+
+
+Params = TypeVar("Params", bound=BaseModel)
+
+
+class Tool(RegisteredTool, Generic[Params]):
+    """A built-in tool with a strict Pydantic parameter model."""
+
+    description: str
+    params_model: type[Params]
+
+    def definition(self) -> ToolDefinition:
+        model = self.params_model
+        if not isinstance(model, type) or not issubclass(model, BaseModel):
+            raise TypeError(f"Tool {self.name} parameters must be a Pydantic model.")
+        if model.model_config.get("strict") is not True or model.model_config.get("extra") != "forbid":
+            raise ValueError(f"Tool {self.name} parameters must be strict and forbid unknown fields.")
+        schema = model.model_json_schema()
+        if schema.get("type") != "object":
+            raise ValueError(f"Tool {self.name} parameters must be a JSON object.")
+        return ToolDefinition(self.name, self.description, schema)
+
+    async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
+        try:
+            params = self.params_model.model_validate_json(arguments)
+        except ValidationError as error:
+            problems = "; ".join(
+                f"{'.'.join(str(part) for part in issue['loc']) or 'arguments'}: {issue['msg']}"
+                for issue in error.errors(include_url=False)
+            )
+            return error_result("invalid_arguments", f"Invalid arguments for {self.name}: {problems}.")
+        operation = await self.prepare_plan(params) if read_only else partial(self.execute, params)
+        if isinstance(operation, ToolResult):
+            return operation
+        return PreparedToolCall(
+            name=self.name,
+            params=params.model_dump(),
+            category=self.effective_category(read_only=read_only),
+            execute=operation,
+        )
+
+    def effective_category(self, *, read_only: bool) -> ToolCategory:
+        """Category used for permission checks after Plan Mode validation."""
+        return self.category
+
+    async def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+        """Check validated arguments before any execution or start event."""
+        if not self.plan_allowed:
+            return self.plan_denied()
+        return partial(self.execute, params)
+
+    @abstractmethod
+    async def execute(self, params: Params) -> ToolResult:
+        """Run with validated arguments; return expected failures as error results."""
+
+
 class ToolRegistry:
-    """Tools available to the model, registered at startup and read-only afterwards."""
+    """Keep tool definitions in registration order and dispatch model calls."""
 
     def __init__(self, session: SessionDirectory | None = None, *, root: Path | None = None) -> None:
-        self._tools: dict[str, Tool[Any]] = {}
+        self._tools: dict[str, RegisteredTool] = {}
         self._definitions: list[ToolDefinition] = []
         self.session = session
         self.root = root
 
-    def register(self, tool: Tool[Any]) -> None:
-        if not isinstance(tool.name, str) or not _TOOL_NAME.fullmatch(tool.name):
-            raise ValueError(f"Invalid tool name: {tool.name!r}.")
-        if tool.name in self._tools:
-            raise ValueError(f"Duplicate tool name: {tool.name}.")
-        if not isinstance(tool.description, str) or not tool.description.strip():
+    def name_error(self, name: str) -> str | None:
+        if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
+            return f"Invalid tool name: {name!r}."
+        if name in self._tools:
+            return f"Duplicate tool name: {name}."
+        return None
+
+    def register(self, tool: RegisteredTool) -> None:
+        if error := self.name_error(tool.name):
+            raise ValueError(error)
+        definition = tool.definition()
+        if not isinstance(definition.description, str) or not definition.description.strip():
             raise ValueError(f"Tool {tool.name} needs a description.")
         if tool.category not in get_args(ToolCategory):
             raise ValueError(f"Tool {tool.name} has an unknown category: {tool.category!r}.")
-        model = tool.params_model
-        if not isinstance(model, type) or not issubclass(model, BaseModel):
-            raise TypeError(f"Tool {tool.name} parameters must be a Pydantic model.")
-        if model.model_config.get("strict") is not True or model.model_config.get("extra") != "forbid":
-            raise ValueError(f"Tool {tool.name} parameters must be strict and forbid unknown fields.")
-        schema = model.model_json_schema()
-        if schema.get("type") != "object":
-            raise ValueError(f"Tool {tool.name} parameters must be a JSON object.")
         self._tools[tool.name] = tool
-        self._definitions.append(ToolDefinition(tool.name, tool.description, schema))
+        self._definitions.append(definition)
 
-    def get(self, name: str) -> Tool[Any]:
+    def get(self, name: str) -> RegisteredTool:
         return self._tools[name]
 
     def definitions(self, *, read_only: bool = False) -> list[ToolDefinition]:
-        return [item for item in self._definitions if not read_only or self._tools[item.name].plan_allowed]
+        return [
+            item for item in self._definitions
+            if (tool := self._tools[item.name]).loaded and (not read_only or tool.plan_allowed)
+        ]
 
     def can_run_in_parallel(self, name: str) -> bool:
         """Only explicitly safe reads can share an execution group."""
@@ -153,30 +202,19 @@ class ToolRegistry:
         return tool is not None and tool.category == "read" and tool.parallel_safe
 
     async def prepare(
-        self, name: str, arguments: str, *, read_only: bool = False,
+        self, name: str, arguments: str, *, read_only: bool = False, offered: tuple[str, ...] | None = None,
     ) -> PreparedToolCall | ToolResult:
         """Validate without starting work; return a prepared call or a rejection."""
+        if offered is None:
+            offered = tuple(item.name for item in self.definitions(read_only=read_only))
         tool = self._tools.get(name)
         if tool is None:
-            available = ", ".join(self._tools) or "none"
+            available = ", ".join(offered) or "none"
             return error_result("unknown_tool", f"Unknown tool: {name}. Available tools: {available}.")
-        try:
-            params = tool.params_model.model_validate_json(arguments)
-        except ValidationError as error:
-            problems = "; ".join(
-                f"{'.'.join(str(part) for part in issue['loc']) or 'arguments'}: {issue['msg']}"
-                for issue in error.errors(include_url=False)
-            )
-            return error_result("invalid_arguments", f"Invalid arguments for {name}: {problems}.")
-        operation = await tool.prepare_plan(params) if read_only else partial(tool.execute, params)
-        if isinstance(operation, ToolResult):
-            return operation
-        return PreparedToolCall(
-            name=tool.name,
-            params=params.model_dump(),
-            category=tool.effective_category(read_only=read_only),
-            execute=operation,
-        )
+        # Mode restrictions go through prepare so built-ins still validate before refusing a call.
+        if name not in offered and (not read_only or tool.plan_allowed):
+            return error_result("unknown_tool", f"{name} is unavailable in this Step. {tool.load_hint}")
+        return await tool.prepare(arguments, read_only=read_only)
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""

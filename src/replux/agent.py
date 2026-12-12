@@ -78,7 +78,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if mcp_servers:
             from replux.mcp_client import MCPManager
 
-            self._mcp = MCPManager(mcp_servers, root)
+            self._mcp = MCPManager(mcp_servers, root, tools)
         self._permissions = (
             permissions
             if permissions is not None
@@ -240,7 +240,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
                 try:
-                    batch = self._run_batch(response.tool_calls, results, durations, pending, classifier)
+                    offered = tuple(tool.name for tool in payload["tools"])
+                    batch = self._run_batch(response.tool_calls, offered, results, durations, pending, classifier)
                     async with aclosing(batch) as tool_events:
                         async for tool_event in tool_events:
                             if isinstance(tool_event, ToolFinished):
@@ -387,6 +388,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
+        offered: tuple[str, ...],
         results: dict[str, ToolResult],
         durations: dict[str, float],
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
@@ -405,7 +407,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             summary = summarize_arguments(call.arguments)
             awaiting_permission = False
             try:
-                prepared = await self._tools.prepare(call.name, call.arguments, read_only=self._mode == "plan")
+                prepared = await self._tools.prepare(
+                    call.name, call.arguments, read_only=self._mode == "plan", offered=offered,
+                )
                 if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):

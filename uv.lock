@@ -1181,10 +1181,12 @@ dependencies = [
     { name = "anthropic" },
     { name = "anyio" },
     { name = "httpx2" },
+    { name = "jsonschema" },
     { name = "mcp" },
     { name = "openai" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "referencing" },
     { name = "textual" },
 ]
 
@@ -1201,10 +1203,12 @@ requires-dist = [
     { name = "anthropic", specifier = "==1.14.0" },
     { name = "anyio", specifier = "==4.15.1" },
     { name = "httpx2", specifier = "==2.13.1" },
+    { name = "jsonschema", specifier = "==4.26.0" },
     { name = "mcp", specifier = "==2.3.0" },
     { name = "openai", specifier = "==3.31.0" },
     { name = "pydantic", specifier = "==2.14.1" },
     { name = "pyyaml", specifier = "==6.0.3" },
+    { name = "referencing", specifier = "==0.37.0" },
     { name = "textual", specifier = "==8.2.8" },
 ]
 

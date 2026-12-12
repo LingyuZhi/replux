@@ -465,9 +465,11 @@ class RepluxApp(App[None]):
                 return "No MCP servers configured."
             lines = []
             for name, status in servers.items():
-                line = f"{name} (stdio) {status.state} · {len(status.tools)} available, 0 loaded"
+                line = f"{name} (stdio) {status.state} · {len(status.tools)} available, {len(status.loaded)} loaded"
                 if status.error:
                     line += f" · {status.error}"
+                if status.tool_errors:
+                    line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
                 lines.append(line)
             return "\n".join(lines)
         if len(parts) != 3 or parts[1] != "tools":
@@ -476,9 +478,13 @@ class RepluxApp(App[None]):
         if name not in servers:
             return f"Unknown MCP server: {name}"
         status = servers[name]
-        if not status.tools:
+        if not status.tools and not status.tool_errors:
             return f"{name} ({status.state}) · {status.error or 'No tools available.'}"
-        return "\n".join([f"{name} tools", *(f"  {tool} (not loaded)" for tool in status.tools)])
+        lines = [f"{name} tools"]
+        for tool in status.tools:
+            lines.append(f"  {tool} ({'loaded' if tool in status.loaded else 'not loaded'})")
+        lines.extend(f"  Skipped {reason}" for reason in status.tool_errors)
+        return "\n".join(lines)
 
     def action_submit_prompt(self) -> None:
         prompt = self.query_one("#prompt", TextArea)

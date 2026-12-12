@@ -10,7 +10,8 @@ from textual.worker import WorkerCancelled
 from replux.cli import create_app
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport
-from tests.test_mcp_discovery import config_file, records, server, wait_blocked
+from tests.test_mcp_discovery import catalog, config_file, records, server, wait_blocked
+from tests.test_permission_acceptance import text_response, tool_response
 from tests.tui_support import screen_text
 
 
@@ -19,6 +20,30 @@ async def wait_for_cancellation(app: RepluxApp) -> None:
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=3)
     except WorkerCancelled:
         pass
+
+
+async def test_mcp_shows_loaded_tools_and_skipped_definitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    docs = catalog(tmp_path / "docs.jsonl", {"name": "ping", "inputSchema": {"type": "object"}}, {"name": "bad"})
+    path = config_file(tmp_path / "selected.yaml", {"docs": docs})
+    transport = RecordingTransport([
+        tool_response("anthropic", ("load", "load_mcp_tools", ('{"tools":["docs/ping"]}',))),
+        text_response("anthropic", "Loaded."),
+    ])
+    app = create_app(["--config", str(path)], transport=transport)
+    async with app.run_test(size=(110, 36)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "Load ping."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        for command in ("/mcp", "/mcp tools docs"):
+            prompt.text = command
+            await pilot.press("enter")
+            await pilot.pause()
+        text = screen_text(app)
+        assert "1 available, 1 loaded" in text and "ping (loaded)" in text
+        assert "bad: missing inputSchema" in text
+    assert len(transport.requests) == 2
 
 
 async def test_mcp_shows_only_the_selected_config_without_sending_a_turn(

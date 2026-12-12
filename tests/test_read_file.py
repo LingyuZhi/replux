@@ -23,6 +23,7 @@ def test_read_file_schema_comes_from_its_strict_parameter_model() -> None:
     registry = create_default_registry(Path("/startup"))
     definition = next(item for item in registry.definitions() if item.name == "read_file")
     tool = registry.get("read_file")
+    assert isinstance(tool, ReadFileTool)
     assert definition.name == "read_file"
     assert definition.input_schema == tool.params_model.model_json_schema()
     schema = definition.input_schema
@@ -35,7 +36,6 @@ def test_read_file_schema_comes_from_its_strict_parameter_model() -> None:
     assert (limit["type"], limit["default"], limit["minimum"], limit["maximum"]) == ("integer", 2000, 1, 2000)
     assert tool.category == "read"
     assert definition.description.isascii() and "offset" in definition.description
-    assert isinstance(tool, ReadFileTool)
     assert tool.timeout_seconds == FILE_OPERATION_TIMEOUT_SECONDS == 10
 
 

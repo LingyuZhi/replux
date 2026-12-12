@@ -1,6 +1,7 @@
 """Conversation-scoped MCP clients and their discovered tool catalogs."""
 
 import asyncio
+from collections import Counter
 from contextlib import AsyncExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,8 @@ from pydantic import ValidationError
 
 from replux.config import MCPServerConfig
 from replux.mcp_stdio import MissingEnvironmentVariable, stdio_transport
+from replux.tools import ToolRegistry
+from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
 
 @dataclass(frozen=True)
@@ -18,16 +21,26 @@ class MCPServerStatus:
     state: Literal["starting", "ready", "failed", "disabled"]
     tools: tuple[str, ...] = ()
     error: str | None = None
+    tool_errors: tuple[str, ...] = ()
+    loaded: tuple[str, ...] = ()
 
 
 class MCPClient:
-    def __init__(self, config: MCPServerConfig, root: Path) -> None:
+    def __init__(self, name: str, config: MCPServerConfig, root: Path, names: Counter[str]) -> None:
+        self.name = name
+        self._names = names
+        self.summary = "Local MCP server"
         self.transport = stdio_transport(config, root)
         self.timeout = config.startup_timeout_seconds
-        self.tools: tuple[Tool, ...] = ()
+        self._tools: list[MCPToolWrapper] = []
+        self.tool_errors: list[str] = []
         self.error: str | None = None
         self.discovery_done = asyncio.Event()
         self.stop = asyncio.Event()
+
+    @property
+    def tools(self) -> tuple[MCPToolWrapper, ...]:
+        return tuple(tool for tool in self._tools if self._names[tool.name] == 1)
 
     @property
     def status(self) -> MCPServerStatus:
@@ -35,7 +48,13 @@ class MCPClient:
             return MCPServerStatus("failed", error=self.error)
         if not self.discovery_done.is_set():
             return MCPServerStatus("starting")
-        return MCPServerStatus("ready", tuple(tool.name for tool in self.tools))
+        tools = self.tools
+        duplicates = {tool.name for tool in self._tools if self._names[tool.name] > 1}
+        return MCPServerStatus(
+            "ready", tuple(tool.original_name for tool in tools),
+            tool_errors=(*self.tool_errors, *(f"Duplicate tool name: {name}." for name in sorted(duplicates))),
+            loaded=tuple(tool.original_name for tool in tools if tool.loaded),
+        )
 
     def on_task_done(self, _: asyncio.Task[None]) -> None:
         # Wake any Turn waiting for a task that exited with an unexpected error.
@@ -52,7 +71,7 @@ class MCPClient:
             tools.extend(page.tools)
         return tuple(tools)
 
-    async def run(self) -> None:
+    async def run(self, registry: ToolRegistry) -> None:
         # Keep the SDK session on one task across Turns. End the startup
         # deadline before reaping the process, including on discovery failure.
         async with AsyncExitStack() as cleanup:
@@ -60,7 +79,17 @@ class MCPClient:
                 async with asyncio.timeout(self.timeout) as deadline:
                     streams = await cleanup.enter_async_context(self.transport)
                     async with Client(nullcontext(streams), mode="auto") as client:
-                        self.tools = await self._list_tools(client)
+                        if info := client.server_info:
+                            self.summary = info.description or info.title or info.name
+                        tools = await self._list_tools(client)
+                        self.tool_errors = streams[0].tool_errors
+                        for definition in tools:
+                            tool = MCPToolWrapper(self.name, definition, client.session)
+                            if error := registry.name_error(tool.name):
+                                self.tool_errors.append(error)
+                            else:
+                                self._tools.append(tool)
+                                self._names[tool.name] += 1
                         deadline.reschedule(None)
                         self.discovery_done.set()
                         await self.stop.wait()
@@ -83,15 +112,20 @@ class MCPClient:
 
 
 class MCPManager:
-    def __init__(self, servers: dict[str, MCPServerConfig], root: Path) -> None:
+    def __init__(self, servers: dict[str, MCPServerConfig], root: Path, registry: ToolRegistry) -> None:
         self._servers = servers
-        self._clients = {name: MCPClient(config, root) for name, config in servers.items() if config.enabled}
+        self._registry = registry
+        names: Counter[str] = Counter()
+        self._clients = {
+            name: MCPClient(name, config, root, names) for name, config in servers.items() if config.enabled
+        }
         self._tasks: dict[str, asyncio.Task[None]] = {}
+        self._registered = False
 
     def start(self) -> None:
         if not self._tasks:
             for name, client in self._clients.items():
-                task = asyncio.create_task(client.run(), name=f"mcp-{name}")
+                task = asyncio.create_task(client.run(self._registry), name=f"mcp-{name}")
                 task.add_done_callback(client.on_task_done)
                 self._tasks[name] = task
 
@@ -111,6 +145,17 @@ class MCPManager:
             task = self._tasks[name]
             if task.done() and not task.cancelled():
                 task.result()
+        if self._registered:
+            return
+        servers = {
+            name: (client.summary, tools) for name, client in self._clients.items() if (tools := client.tools)
+        }
+        if servers:
+            loader = LoadMCPTools(servers)
+            self._registry.register(loader)
+            for tool in loader.tools.values():
+                self._registry.register(tool)
+        self._registered = True
 
     async def aclose(self) -> None:
         for name, task in self._tasks.items():

@@ -25,6 +25,14 @@ from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 
 
+async def test_unknown_tool_in_plan_mode_only_suggests_visible_tools(tmp_path: Path) -> None:
+    registry = create_default_registry(tmp_path)
+    result = await registry.prepare("missing", "{}", read_only=True)
+    assert isinstance(result, ToolResult) and result.error_code == "unknown_tool"
+    assert "read_file" in result.output and "run_command" in result.output
+    assert "edit_file" not in result.output and "write_file" not in result.output
+
+
 async def test_tool_prepare_exposes_raw_validated_params_and_effective_category(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

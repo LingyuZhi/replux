@@ -1,6 +1,7 @@
 """Exercise local discovery through the Agent and real stdio pipes."""
 
 import asyncio
+from collections.abc import Mapping
 import json
 import os
 from pathlib import Path
@@ -36,6 +37,70 @@ def config_file(path: Path, servers: dict[str, object], protocol: str = "anthrop
 
 def records(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+def catalog(log: Path, *tools: Mapping[str, object], legacy: bool = False) -> dict[str, object]:
+    log.with_suffix(".json").write_text(json.dumps(tools), encoding="utf-8")
+    return server(log, "catalog", *(["legacy"] if legacy else []))
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_discovery_reports_bad_input_schemas_without_losing_the_page(tmp_path: Path, legacy: bool) -> None:
+    docs = catalog(
+        tmp_path / "docs.jsonl",
+        {"name": "ping", "inputSchema": {"type": "object"}},
+        {"name": "missing"},
+        {"name": "bad_description", "description": 42, "inputSchema": {"type": "object"}},
+        {"name": "array", "inputSchema": {"type": "array"}},
+        {"name": "invalid", "inputSchema": {"type": "object", "required": "id"}},
+        {"name": "tuple_items", "inputSchema": {
+            "type": "object", "properties": {"tuple": {"type": "array", "items": [{"type": "number"}]}},
+        }},
+        {"name": "future", "inputSchema": {"type": "object", "$schema": "urn:unknown"}},
+        {"name": "external", "inputSchema": {"type": "object", "$ref": "https://example.invalid/schema"}},
+        {"name": "broken", "inputSchema": {"type": "object", "$ref": "#/$defs/missing"}},
+        {"name": "non_schema", "inputSchema": {
+            "type": "object", "properties": {"path": {"type": "string"}, "value": {"$ref": "#/properties/path/type"}},
+        }},
+        {"name": "draft7", "inputSchema": {
+            "$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+            "properties": {"tuple": {"type": "array", "items": [{"type": "number"}]}},
+        }},
+        legacy=legacy,
+    )
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": docs}))
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as agent:
+        _ = [event async for event in agent.stream_reply("List tools.")]
+        status = agent.mcp_servers["docs"]
+        assert status.state == "ready" and status.tools == ("ping", "draft7")
+        for name, reason in (
+            ("missing", "missing inputSchema"), ("array", "object"), ("invalid", "required"),
+            ("bad_description", "description"), ("tuple_items", "items"),
+            ("future", "unsupported"), ("external", "reference"), ("broken", "reference"), ("non_schema", "reference"),
+        ):
+            assert any(name in issue and reason in issue for issue in status.tool_errors)
+
+
+async def test_invalid_tool_names_do_not_block_registration_or_overwrite_siblings(tmp_path: Path) -> None:
+    docs = catalog(tmp_path / "docs.jsonl", *(
+        {"name": name, "inputSchema": {"type": "object"}}
+        for name in ("bad.name", "duplicate", "lookup", "duplicate")
+    ))
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": docs}))
+    transport = RecordingTransport(ControlledSSE())
+    async with create_agent(config, transport=transport) as agent:
+        async with asyncio.timeout(3):
+            while agent.mcp_servers["docs"].state == "starting":
+                await asyncio.sleep(0.01)
+        status = agent.mcp_servers["docs"]
+        assert status.tools == ("lookup",)
+        events = [event async for event in agent.stream_reply("List tools.")]
+        assert events[-1] == TurnFinished("completed", turn_id=1, step=1)
+        assert agent.mcp_servers["docs"] == status
+        assert all(any(name in issue for issue in status.tool_errors) for name in ("bad.name", "duplicate"))
+    request, = transport.requests
+    assert b"docs/lookup" in request.content
+    assert b"docs/bad.name" not in request.content and b"docs/duplicate" not in request.content
 
 
 async def wait_blocked(log: Path) -> None:
@@ -97,6 +162,7 @@ async def test_legacy_handshake_lists_all_pages_despite_interleaved_messages(
         events = [event async for event in agent.stream_reply("hello")]
         assert events[-1] == TurnFinished("completed", turn_id=1, step=1)
         assert agent.mcp_servers["legacy"].tools == ("lookup", "browse")
+        assert not agent.mcp_servers["legacy"].tool_errors
     start, *requests, end = records(log)
     assert start["cwd"] == str(tmp_path / "docs")
     assert [item["method"] for item in requests] == [
