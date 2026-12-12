@@ -6,7 +6,7 @@ from typing import Any, TYPE_CHECKING
 from anyio.abc import ObjectReceiveStream, ObjectSendStream
 from jsonschema import SchemaError  # type: ignore[import-untyped]
 from jsonschema.validators import validator_for  # type: ignore[import-untyped]
-from mcp import JSONRPCRequest, JSONRPCResponse, Tool
+from mcp import JSONRPCError, JSONRPCRequest, JSONRPCResponse, Tool
 from mcp.shared.message import SessionMessage
 from mcp.types import RequestId
 from pydantic import ValidationError
@@ -25,15 +25,20 @@ DEFAULT_DIALECT = "https://json-schema.org/draft/2020-12/schema"
 class _CatalogReader(ObjectReceiveStream[SessionMessage | Exception]):
     stream: "ReadStream[SessionMessage | Exception]"
     errors: list[str]
-    listing_id: RequestId | None = None
+    request_id: RequestId | None = None
+    method: str | None = None
 
     async def receive(self) -> SessionMessage | Exception:
         item = await self.stream.receive()
-        if isinstance(item, Exception) or not isinstance(item.message, JSONRPCResponse):
+        if isinstance(item, Exception):
             return item
-        if item.message.id == self.listing_id:
-            self.listing_id = None
-            if isinstance(tools := item.message.result.get("tools"), list):
+        message = item.message
+        # Discovery and calls are serial per server. A server that could not parse
+        # the request can reject it with a null ID, which the SDK would drop.
+        if isinstance(message, JSONRPCError) and message.id is None:
+            message.id = self.request_id
+        if isinstance(message, JSONRPCResponse) and message.id == self.request_id and self.method == "tools/list":
+            if isinstance(tools := message.result.get("tools"), list):
                 self.errors.extend(filter_tool_page(tools))
         return item
 
@@ -47,8 +52,9 @@ class _CatalogWriter(ObjectSendStream[SessionMessage]):
     reader: _CatalogReader
 
     async def send(self, item: SessionMessage) -> None:
-        if isinstance(item.message, JSONRPCRequest) and item.message.method == "tools/list":
-            self.reader.listing_id = item.message.id
+        if isinstance(item.message, JSONRPCRequest):
+            self.reader.request_id = item.message.id
+            self.reader.method = item.message.method
         await self.stream.send(item)
 
     async def aclose(self) -> None:

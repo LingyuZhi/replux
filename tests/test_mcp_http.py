@@ -30,13 +30,14 @@ MODERN = {"resultType": "complete", "cacheScope": "private", "ttlMs": 0}
 
 
 class ServerEvents(httpx.AsyncByteStream):
-    def __init__(self, *messages: dict[str, Any]) -> None:
+    def __init__(self, *messages: dict[str, Any] | str) -> None:
         self.messages = messages
         self.closed = False
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for message in self.messages:
-            yield f"event: message\ndata: {json.dumps(message)}\n\n".encode()
+            data = message if isinstance(message, str) else json.dumps(message)
+            yield f"event: message\ndata: {data}\n\n".encode()
 
     async def aclose(self) -> None:
         self.closed = True
@@ -111,6 +112,19 @@ def endpoint(monkeypatch: pytest.MonkeyPatch, release_delete: asyncio.Event) -> 
 
 def search_error(request: httpx.Request, message: dict[str, Any]) -> httpx.Response:
     query = message["params"]["arguments"]["query"]
+    if query == "accepted":
+        return httpx.Response(202)
+    if query == "plain":
+        return httpx.Response(200, text="OK")
+    if query == "gateway":
+        return httpx.Response(502)
+    if query in {"no-id", "no-id-sse"}:
+        error = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Cannot parse the query."}}
+        if query == "no-id-sse":
+            return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ServerEvents(error))
+        return httpx.Response(200, json=error)
+    if query == "malformed-sse":
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=ServerEvents("{"))
     if query in {"credentials", "diagnostic"}:
         text = f"Credentials at {request.url}: {request.headers['X-Key']} {request.headers['Authorization']}"
         return httpx.Response(200, json={"jsonrpc": "2.0", "id": message["id"], "result": {
@@ -292,13 +306,15 @@ async def test_remote_discovery_failures_do_not_block_ready_local_and_remote_too
 
 @pytest.mark.parametrize("query,reason", [
     ("-32020", "HEADER_MISMATCH"), ("-32021", "unsupported"), ("-32042", "unsupported"),
+    ("no-id", "Cannot parse the query."), ("no-id-sse", "Cannot parse the query."),
+    ("-32000", "Rejected X-Key"), ("-32001", "Rejected X-Key"),
     ("interactive", "unsupported"),
 ])
 async def test_protocol_rejections_are_returned_once_without_replaying_the_call(
     tmp_path: Path, endpoint: list[httpx.Request], query: str, reason: str,
 ) -> None:
     config = load_config(config_file(tmp_path / "config.yaml", {
-        "learn": {"url": "https://docs.example/errors", "headers": {"X-Key": "key-secret"}},
+        "learn": {"url": "https://docs.example/errors", "headers": {"X-Key": "key-secret"}, "tool_timeout_seconds": 0.5},
     }))
     transport = search_transport("anthropic", query, "Unable to search.")
     async with create_agent(config, transport=transport) as agent:
@@ -308,6 +324,23 @@ async def test_protocol_rejections_are_returned_once_without_replaying_the_call(
     key, error = result_pairs("anthropic", transport.requests[-1])[-1]
     assert key == "search" and error["error_code"] == "mcp_protocol_error"
     assert reason in error["output"]
+
+
+@pytest.mark.parametrize("query", ["accepted", "plain", "gateway", "malformed-sse"])
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_http_response_without_a_tool_result_leaves_the_outcome_unknown(
+    tmp_path: Path, endpoint: list[httpx.Request], query: str, protocol: str,
+) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "learn": {"url": "https://docs.example/errors"},
+    }, protocol))
+    transport = search_transport(protocol, query)
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Search.", search="allow_once")
+    error = dict(result_pairs(protocol, transport.requests[-1]))["search"]
+    assert error["error_code"] == "mcp_protocol_error"
+    assert "unknown" in error["output"].lower() and error["details"]["outcome_unknown"] is True
+    assert [json.loads(r.content)["method"] for r in endpoint] == ["server/discover", "tools/list", "tools/call"]
 
 
 @pytest.mark.parametrize("query,status", [("credentials", "error"), ("diagnostic", "success")])

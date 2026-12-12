@@ -14,7 +14,7 @@ from anyio.abc import ByteSendStream, ObjectReceiveStream, ObjectSendStream
 from anyio.streams.buffered import BufferedByteReceiveStream
 from mcp.os.posix.utilities import terminate_posix_process_tree
 from mcp.shared.message import SessionMessage
-from mcp.types import PARSE_ERROR, ErrorData, JSONRPCError, JSONRPCRequest, RequestId, jsonrpc_message_adapter
+from mcp.types import PARSE_ERROR, ErrorData, JSONRPCError, jsonrpc_message_adapter
 from pydantic import ValidationError
 
 from replux.config import MCPServerConfig, MissingEnvironmentVariable
@@ -23,7 +23,6 @@ from replux.config import MCPServerConfig, MissingEnvironmentVariable
 @dataclass
 class _ServerOutput(ObjectReceiveStream[SessionMessage]):
     pipe: BufferedByteReceiveStream
-    last_call_id: RequestId | None = None
 
     async def receive(self) -> SessionMessage:
         try:
@@ -33,17 +32,14 @@ class _ServerOutput(ObjectReceiveStream[SessionMessage]):
         try:
             return SessionMessage(jsonrpc_message_adapter.validate_json(line, by_name=False))
         except ValidationError:
-            if self.last_call_id is None:
-                raise
-            # Keep a late response paired with its own request. Only fall back to
-            # the serial call's ID when the malformed envelope has no usable ID.
+            # Keep a late response paired with its own request even if its result is malformed.
             try:
                 envelope = json.loads(line)
             except json.JSONDecodeError:
                 envelope = None
             request_id = envelope.get("id") if isinstance(envelope, dict) else None
             if type(request_id) not in (str, int):
-                request_id = self.last_call_id
+                request_id = None
             error = ErrorData(code=PARSE_ERROR, message="Invalid JSON-RPC response.")
             return SessionMessage(JSONRPCError(jsonrpc="2.0", id=request_id, error=error))
 
@@ -54,11 +50,8 @@ class _ServerOutput(ObjectReceiveStream[SessionMessage]):
 @dataclass
 class _ServerInput(ObjectSendStream[SessionMessage]):
     pipe: ByteSendStream
-    output: _ServerOutput
 
     async def send(self, item: SessionMessage) -> None:
-        if isinstance(item.message, JSONRPCRequest) and item.message.method == "tools/call":
-            self.output.last_call_id = item.message.id
         message = item.message.model_dump_json(by_alias=True, exclude_unset=True)
         await self.pipe.send((message + "\n").encode())
 
@@ -89,8 +82,7 @@ async def stdio_transport(
     async with process:
         assert process.stdin is not None and process.stdout is not None
         try:
-            output = _ServerOutput(BufferedByteReceiveStream(process.stdout))
-            yield output, _ServerInput(process.stdin, output)
+            yield _ServerOutput(BufferedByteReceiveStream(process.stdout)), _ServerInput(process.stdin)
         finally:
             await process.stdin.aclose()
             with anyio.move_on_after(1):

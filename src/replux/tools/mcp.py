@@ -9,7 +9,7 @@ from typing import Any
 from jsonschema import ValidationError  # type: ignore[import-untyped]
 from mcp import ClientSession, MCPError, Tool as MCPTool
 from mcp.types import (
-    CONNECTION_CLOSED, HEADER_MISMATCH, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR, REQUEST_TIMEOUT,
+    CONNECTION_CLOSED, HEADER_MISMATCH, INTERNAL_ERROR, INVALID_REQUEST, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR,
     URL_ELICITATION_REQUIRED, InputRequiredResult,
 )
 from pydantic import Field, ValidationError as ResponseValidationError
@@ -70,6 +70,48 @@ class MCPToolWrapper(RegisteredTool):
             self.name, params, self.category, partial(self.execute, params), mcp_selection=self.selection,
         )
 
+    def _redact_data(self, value: object) -> object:
+        if isinstance(value, str):
+            return self.redact(value)
+        if isinstance(value, dict):
+            return {self.redact(key): self._redact_data(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [self._redact_data(item) for item in value]
+        return value
+
+    def _remote_error(self, code: str, message: str, data: object) -> ToolResult:
+        text = self.redact(message.strip())
+        if data is not None:
+            data = self._redact_data(data)
+            if text:
+                return error_result(code, text, data=data)
+            text = json.dumps(data, ensure_ascii=False)
+        return error_result(code, text or "The MCP tool reported an error.")
+
+    def _rpc_error(self, error: MCPError) -> ToolResult:
+        # The SDK uses ordinary JSON-RPC codes for both transport failures and
+        # server errors. Preserve explicit rejections, including custom -320xx codes.
+        message = error.message
+        if error.code == CONNECTION_CLOSED and (message == "Connection closed" or message.startswith("SSE stream ")):
+            return _unknown_outcome("mcp_connection_error", "MCP connection closed.")
+        if error.code == PARSE_ERROR and message.startswith((
+            "Invalid JSON-RPC response.", "Failed to parse JSON response:", "Failed to parse SSE message:",
+        )):
+            return _unknown_outcome("mcp_protocol_error", "Invalid JSON-RPC response.")
+        if error.code == INVALID_REQUEST and message.startswith((
+            "server answered a request with 202 Accepted", "Unexpected content type:",
+        )):
+            return _unknown_outcome("mcp_protocol_error", self.redact(message))
+        if error.code == INTERNAL_ERROR and message == "Server returned an error response":
+            return _unknown_outcome("mcp_protocol_error", "The HTTP server did not return an MCP result.")
+        if error.code == HEADER_MISMATCH:
+            reason = "HEADER_MISMATCH: the server rejected the request headers."
+        elif error.code in (MISSING_REQUIRED_CLIENT_CAPABILITY, URL_ELICITATION_REQUIRED):
+            reason = "The MCP server requires an unsupported client capability."
+        else:
+            reason = f"MCP request failed with JSON-RPC error {error.code}."
+        return self._remote_error("mcp_protocol_error", f"{reason} {message}", error.data)
+
     async def execute(self, params: dict[str, Any]) -> ToolResult:
         # The SDK read timeout starts after the write. The call budget includes both.
         deadline = asyncio.timeout(self.timeout_seconds)
@@ -94,26 +136,12 @@ class MCPToolWrapper(RegisteredTool):
                 raise
             return _unknown_outcome("mcp_protocol_error", "MCP tool response violates its output schema.")
         except MCPError as error:
-            if error.code == REQUEST_TIMEOUT:
-                return _unknown_outcome("timeout", "MCP call timed out.")
-            if error.code == CONNECTION_CLOSED:
-                return _unknown_outcome("mcp_connection_error", "MCP connection closed.")
-            if error.code == PARSE_ERROR:
-                return _unknown_outcome("mcp_protocol_error", self.redact(error.message) or "Invalid JSON-RPC response.")
-            if error.code == HEADER_MISMATCH:
-                reason = "HEADER_MISMATCH: the server rejected the request headers."
-            elif error.code in (MISSING_REQUIRED_CLIENT_CAPABILITY, URL_ELICITATION_REQUIRED):
-                reason = "The MCP server requires an unsupported client capability."
-            else:
-                reason = f"MCP request failed with JSON-RPC error {error.code}."
-            return error_result("mcp_protocol_error", f"{reason} {self.redact(error.message)}".strip())
+            return self._rpc_error(error)
         if isinstance(result, InputRequiredResult):
             return error_result("mcp_protocol_error", "The MCP server requires an unsupported client interaction.")
         text = "\n".join(item.text for item in result.content if item.type == "text")
         if result.is_error:
-            if not text.strip() and result.structured_content is not None:
-                text = json.dumps(result.structured_content, ensure_ascii=False)
-            return error_result("mcp_tool_error", self.redact(text) or "The MCP tool reported an error.")
+            return self._remote_error("mcp_tool_error", text, result.structured_content)
         return ToolResult("success", self.redact(text))
 
 

@@ -51,6 +51,7 @@ async def test_permission_choices_and_mode_switches_in_one_app(permission_projec
             await pilot.pause()
             [outcome] = list(app.query(".turn-outcome").results(Static))[previous_outcomes:]
             assert str(outcome.content).startswith("Cancelled after ") and app.focused is prompt
+            assert list(app.query(".tool-status").results(Static))[-1].content == "Skipped"
 
         assert mode.content == "bypassPermissions" and mode.has_class("warning")
         assert "bypassPermissions" in screen_text(app)
@@ -143,6 +144,8 @@ async def test_permission_choices_and_mode_switches_in_one_app(permission_projec
         await submit("Continue after cancellation.")
         await finish()
         assert "Ready to continue." in screen_text(app)
-        results = dict(result_pairs(protocol, transport.requests[-1]))
-        assert results["strict"]["status"] == results["classify"]["status"] == "skipped"
+        replay = transport.requests[-1]
+        assert dict(result_pairs(protocol, replay)) == denied
+        assert b"Update the saved file in strict mode." not in replay.content
+        assert b"Print a receipt." not in replay.content
     assert transport.closed

@@ -237,6 +237,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 durations: dict[str, float] = {}
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
+                stop: asyncio.CancelledError | GeneratorExit | None = None
                 try:
                     offered = tuple(tool.name for tool in payload["tools"])
                     batch = self._run_batch(response.tool_calls, offered, results, durations, pending, classifier)
@@ -245,14 +246,21 @@ class Agent(LLMClient, Generic[ContextItem]):
                             if isinstance(tool_event, ToolFinished):
                                 shown.add(tool_event.call_id)
                             yield replace(tool_event, turn_id=turn_id, step=step)
-                except (asyncio.CancelledError, GeneratorExit) as stop:
-                    # Keep executed facts even if the consumer closes the event stream.
+                except (asyncio.CancelledError, GeneratorExit) as interruption:
+                    stop = interruption
                     for call in response.tool_calls:
                         if call.id not in results:
                             results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
-                    if executed or durations:
-                        paired = [(call, results[call.id]) for call in response.tool_calls]
-                        self._context.extend([*uncommitted, *self._adapter.tool_results(paired)])
+
+                paired = [(call, results[call.id]) for call in response.tool_calls]
+                uncommitted.extend(self._adapter.tool_results(paired))
+                # Only calls that entered execution have durations, even after cancellation.
+                # Keep earlier rejections pending until the Turn executes a tool or ends normally.
+                executed = executed or bool(durations)
+                if executed or (stop is None and step == MAX_STEPS):
+                    self._context.extend(uncommitted)
+                    uncommitted = []
+                if stop is not None:
                     if isinstance(stop, asyncio.CancelledError):
                         # Concurrent operations may have entered or finished while
                         # delivery was blocked. Preserve those events after joining them.
@@ -272,14 +280,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 call.id, call.name, summarize_arguments(call.arguments), result, durations.get(call.id),
                                 call.arguments, turn_id=turn_id, step=step,
                             )
-                    raise
-                paired = [(call, results[call.id]) for call in response.tool_calls]
-                uncommitted.extend(self._adapter.tool_results(paired))
-                # Rejections can inform the next Step without committing a cancelled, unexecuted Turn.
-                executed = executed or bool(durations)
-                if executed or step == MAX_STEPS:
-                    self._context.extend(uncommitted)
-                    uncommitted = []
+                    raise stop
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"

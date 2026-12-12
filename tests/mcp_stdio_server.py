@@ -100,12 +100,24 @@ for line in sys.stdin:
                     "structuredContent": {"message": "Specify a repository.", "key": os.environ["KEY"]},
                 })
                 continue
+            if query == "explanation":
+                send(id=message["id"], result={
+                    **metadata, "isError": True, "content": [{"type": "text", "text": "Lookup failed."}],
+                    "structuredContent": {"reason": "Add a project ID.", "keys": [os.environ["KEY"]]},
+                })
+                continue
             if query == "parse":
-                send(id=message["id"], error={"code": -32700, "message": "Invalid escape in query."})
+                send(id=None, error={"code": -32700, "message": "Invalid escape in query."})
+                continue
+            if query in ("limit", "quota"):
+                send(id=message["id"], error={
+                    "code": -32000 if query == "limit" else -32001, "message": "Request quota exceeded.",
+                })
                 continue
             if query == "invalid":
                 send(id=message["id"], error={
                     "code": -32602, "message": f"Use a numeric issue ID. Key: {os.environ['KEY']}",
+                    "data": {"reason": "Supply the number without a prefix.", "key": os.environ["KEY"]},
                 })
                 continue
             if query == "malformed":

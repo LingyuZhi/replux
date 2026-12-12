@@ -26,7 +26,10 @@ LOOKUP = "mcp__docs__lookup"
 @pytest.mark.parametrize("query,code,reason", [
     ("ambiguous", "mcp_tool_error", "Specify the project name."),
     ("structured", "mcp_tool_error", "Specify a repository."),
+    ("explanation", "mcp_tool_error", "Lookup failed."),
     ("parse", "mcp_protocol_error", "Invalid escape in query."),
+    ("limit", "mcp_protocol_error", "Request quota exceeded."),
+    ("quota", "mcp_protocol_error", "Request quota exceeded."),
     ("invalid", "mcp_protocol_error", "Use a numeric issue ID."),
 ])
 async def test_model_corrects_a_rejected_call_in_the_same_turn(
@@ -34,7 +37,7 @@ async def test_model_corrects_a_rejected_call_in_the_same_turn(
 ) -> None:
     log = tmp_path / "docs"
     config = load_config(config_file(tmp_path / "config.yaml", {
-        "docs": server(log, "outcomes", env={"KEY": "private-key"}),
+        "docs": server(log, "outcomes", env={"KEY": 'private-key"quoted'}, tool_timeout_seconds=0.5),
     }, protocol))
     transport = RecordingTransport([
         tool_response(protocol, load("load", "docs/lookup")),
@@ -56,6 +59,10 @@ async def test_model_corrects_a_rejected_call_in_the_same_turn(
     ]
     error = dict(pairs)["bad"]
     assert error["error_code"] == code and reason in error["output"]
+    if query == "invalid":
+        assert "Supply the number without a prefix." in str(error["details"])
+    if query == "explanation":
+        assert "Add a project ID." in str(error["details"])
     assert all("earlier" in result["output"] for _, result in pairs[-2:])
     assert "private-key" not in repr(events) and b"private-key" not in final.content
     assert [key for key, _, _ in native_calls(json.loads(final.content))] == ["load", "bad", "later", "after", "fixed"]
@@ -113,17 +120,17 @@ async def test_step_limit_keeps_the_last_mcp_failure_and_skipped_call_without_a_
     ])
     async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent:
         events = [e async for e in agent.stream_reply("Find all issues.")]
-        assert len(transport.requests) == 60
-        assert events[-1] == TurnFinished("step_limit", turn_id=1, step=60)
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT
+        assert events[-1] == TurnFinished("step_limit", turn_id=1, step=EXPECTED_STEP_LIMIT)
         assert not any(isinstance(e, AgentFailed) for e in events)
-        last = [e for e in events if isinstance(e, ToolFinished) and e.step == 60]
+        last = [e for e in events if isinstance(e, ToolFinished) and e.step == EXPECTED_STEP_LIMIT]
         assert [(e.call_id, e.result.status) for e in last] == [("last", "error"), ("skip", "skipped")]
         assert last[0].result.error_code == "mcp_tool_error"
         await complete_turn(agent, "What happened?")
-    assert result_pairs(protocol, transport.requests[60])[-2:] == [
+    assert result_pairs(protocol, transport.requests[EXPECTED_STEP_LIMIT])[-2:] == [
         (e.call_id, json.loads(e.result.to_json())) for e in last
     ]
-    assert sum(m.get("method") == "tools/call" for m in records(log)) == 59
+    assert sum(m.get("method") == "tools/call" for m in records(log)) == EXPECTED_STEP_LIMIT - 1
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

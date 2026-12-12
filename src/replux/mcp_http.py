@@ -36,9 +36,13 @@ class _PostEvents(httpx.AsyncByteStream):
         # The SDK replaces the first response's id with the POST id, even for a late reply.
         async for event in httpx.EventSource(self.source):
             if event.event == "message" and event.data:
-                message = event.json()
+                try:
+                    message = event.json()
+                except json.JSONDecodeError:
+                    # Let the SDK return a parse error for the active POST.
+                    message = None
                 if isinstance(message, dict) and ("result" in message or "error" in message) and (
-                    message.get("id") != self.request_id
+                    message.get("id") not in (None, self.request_id)
                 ):
                     continue
             lines = [f"event: {event.event}", f"id: {event.id}"]

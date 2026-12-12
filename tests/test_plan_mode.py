@@ -631,7 +631,7 @@ async def test_cancelled_git_preflight_is_reaped_before_idle_without_starting_th
         async with create_agent(provider_config(protocol), transport=transport) as agent:
             monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
             agent.switch_mode("plan")
-            events = agent.stream_reply("explore")
+            events = agent.stream_reply("Inspect the working diff.")
             try:
                 pid = int(await asyncio.wait_for(entered, timeout=3))
                 agent.cancel()
@@ -651,7 +651,8 @@ async def test_cancelled_git_preflight_is_reaped_before_idle_without_starting_th
     finally:
         loop.remove_reader(descriptor)
         os.close(descriptor)
-    assert result_pairs(protocol, transport.requests[1])[-1][1]["status"] == "skipped"
+    assert b"Inspect the working diff." not in transport.requests[1].content
+    assert not result_pairs(protocol, transport.requests[1])
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
