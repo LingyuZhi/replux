@@ -20,7 +20,7 @@ from openai.types.responses.response_function_call_output_item_list_param import
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
-from replux.context_budget import ContextBudget, InputUsage, json_tokens, message_tokens, text_tokens
+from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
     AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
@@ -178,6 +178,9 @@ class LLMClient(ABC):
     def start(self) -> None:
         """Start any background discovery once the event loop is running."""
 
+    async def wait_for_mcp(self) -> None:
+        """Wait until the discovered tool catalog is available for requests and previews."""
+
     @property
     def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
         """Current server status and discovered names, without credentials."""
@@ -261,7 +264,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     """Make single model requests in one protocol's native context format."""
 
     _config: ProviderConfig
-    _last_input: InputUsage | None = None
+    _last_input: RequestInput | None = None
 
     @abstractmethod
     def _definitions(self, tools: Sequence[ToolDefinition]) -> Sequence[Mapping[str, object]]:
@@ -277,20 +280,8 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def context_budget(
         self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
     ) -> ContextBudget:
-        context = self._replay(context, tools)
-        definitions = self._definitions(tools)
-        last = self._last_input
-        if (
-            last is not None and last.input_tokens is not None
-            and last.model == self._config.model and last.system_prompt == system_prompt
-            and last.tools == definitions and context[:len(last.context)] == last.context
-        ):
-            tokens = last.input_tokens
-            context = context[len(last.context):]
-        else:
-            tokens = text_tokens(system_prompt) + json_tokens(definitions)
-        tokens += sum(message_tokens(item) for item in context)
-        return ContextBudget.including_feedback(tokens, self._config.context_window)
+        current = RequestInput(self._config.model, system_prompt, self._definitions(tools), self._replay(context, tools))
+        return ContextBudget.including_feedback(current.estimate(self._last_input), self._config.context_window)
 
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
@@ -501,8 +492,6 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 if not isinstance(block.input, dict):
                     raise IncompleteReplyError("Reply incomplete: tool call arguments are not a JSON object.")
                 calls.append(ToolCall(block.id, block.name, raw))
-            if input_tokens is not None:
-                input_tokens += (cache_read or 0) + (cache_creation or 0)
             response = ModelResponse[MessageParam](
                 ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
                 "".join(block.text for block in content if block.type == "text"),
@@ -511,7 +500,12 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 self._thinking_from = self._thinking_start(context, tools)
                 self._previous_tools = tuple(tools)
             if not classifier:
-                self._last_input = InputUsage(config.model, system_prompt, definitions, messages, input_tokens)
+                # Preserve the provider's counters on events. Only a complete
+                # input total can replace the estimate for the replayed prefix.
+                total = None
+                if input_tokens is not None and cache_read is not None and cache_creation is not None:
+                    total = input_tokens + cache_read + cache_creation
+                self._last_input = RequestInput(config.model, system_prompt, definitions, messages, total)
             yield response
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
@@ -609,8 +603,10 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                     elif event.type == "response.completed":
                         final = event.response
                         details = getattr(final.usage, "input_tokens_details", None)
-                        if (cached := getattr(details, "cached_tokens", None)) is not None:
-                            yield StepCacheUsage(cached)
+                        cached = getattr(details, "cached_tokens", None)
+                        created = getattr(details, "cache_write_tokens", None)
+                        if cached is not None or created is not None:
+                            yield StepCacheUsage(cached, created)
                         break
                     elif event.type == "response.incomplete":
                         raise IncompleteReplyError("Reply incomplete: the output limit was reached or the response was interrupted.")
@@ -648,7 +644,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             usage = final.usage
             input_tokens = getattr(usage, "input_tokens", None)
             if not classifier:
-                self._last_input = InputUsage(config.model, system_prompt, definitions, context, input_tokens)
+                self._last_input = RequestInput(config.model, system_prompt, definitions, context, input_tokens)
             yield ModelResponse(
                 # Only replay output items; response metadata is not conversation input.
                 tuple(cast(ResponseInputItemParam, item.to_dict()) for item in final.output),

@@ -13,11 +13,16 @@ from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_context_budget import budgets
-from tests.test_mcp_discovery import catalog, config_file
+from tests.test_mcp_discovery import catalog, config_file, server, wait_blocked
 from tests.test_mcp_tool_calls import load
 from tests.test_permission_acceptance import tool_response
 from tests.test_tool_batch import batch_events, read_call
 from tests.tui_support import screen_text
+
+
+def displayed_input_tokens(status: Static) -> float:
+    count = str(status.content).removeprefix("Context ~").split(" / ")[0]
+    return float(count[:-1]) * 1000 if count.endswith("k") else float(count)
 
 
 @pytest.mark.parametrize("protocol,width", [("anthropic", 80), ("openai", 120)])
@@ -58,7 +63,7 @@ async def test_statusline_tracks_drafts_steps_and_mode_switches(
             await pilot.pause(0.15)
             used, window = budgets(json.loads(transport.requests[-1].content))[-1]
             assert window == 64_000 and status.content != draft
-            assert abs(float(str(status.content).split("~")[1].split("k")[0]) * 1000 - used) <= 50
+            assert abs(displayed_input_tokens(status) - used) <= 50
             for label in (str(status.content), "Work Mode", "bypassPermissions", "Ctrl+C to cancel"):
                 assert label in screen_text(app)
         finally:
@@ -77,6 +82,33 @@ async def test_statusline_tracks_drafts_steps_and_mode_switches(
         assert str(status.content) != idle and "Plan Mode" in screen_text(app)
         assert len(transport.requests) == 2
         assert "<context-budget>" not in screen_text(app)
+
+
+async def test_first_draft_includes_the_mcp_catalog_as_soon_as_discovery_finishes(tmp_path: Path) -> None:
+    log = tmp_path / "docs"
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": server(log, "pages", "gate")}))
+    transport = RecordingTransport(ControlledSSE())
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(90, 30)) as pilot:
+        await wait_blocked(log)
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "What tools are available?"
+        await pilot.pause()
+        status = app.query_one("#context-budget", Static)
+        before = displayed_input_tokens(status)
+        log.with_suffix(".release").touch()
+        async with asyncio.timeout(3):
+            while agent.mcp_servers["docs"].state == "starting":
+                await pilot.pause()
+        await pilot.pause()
+        ready = displayed_input_tokens(status)
+        assert ready > before and not transport.requests
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        body = json.loads(transport.requests[0].content)
+        assert "docs/lookup" in body["tools"][-1]["description"]
+        assert abs(ready - budgets(body)[0][0]) <= 50
 
 
 async def test_statusline_includes_newly_loaded_mcp_tools_without_reported_usage(tmp_path: Path) -> None:
@@ -99,10 +131,10 @@ async def test_statusline_includes_newly_loaded_mcp_tools_without_reported_usage
             await pilot.pause(0.15)
             initial, current = budgets(json.loads(transport.requests[1].content))
             assert current[0] > initial[0] + 6000
-            assert abs(float(str(status.content).split("~")[1].split("k")[0]) * 1000 - current[0]) <= 50
+            assert abs(displayed_input_tokens(status) - current[0]) <= 50
         finally:
             waiting.release.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.pause()
         assert str(status.content) in screen_text(app) and " / 128k" in str(status.content)
-        assert float(str(status.content).split("~")[1].split("k")[0]) * 1000 > current[0]
+        assert displayed_input_tokens(status) > current[0]

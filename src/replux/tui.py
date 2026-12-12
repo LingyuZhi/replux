@@ -441,6 +441,14 @@ class RepluxApp(App[None]):
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
         self._agent.start()
+        if self._agent.mcp_servers:
+            self._show_discovered_budget()
+
+    @work
+    async def _show_discovered_budget(self) -> None:
+        await self._agent.wait_for_mcp()
+        if self.is_running and not self._generating:
+            self.query_one(TurnActivity).update_budget(self.query_one("#prompt", TextArea).text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
         if not self._generating:

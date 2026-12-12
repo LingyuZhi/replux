@@ -560,8 +560,10 @@ async def test_a_failed_summary_keeps_tool_results_and_drops_the_summary_fragmen
 
     field = "messages" if protocol == "anthropic" else "input"
     history = json.loads(requests[-1].content)[field]
-    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    assert history[-3:] == turn_input("follow-up")
+    initial = [SESSION_ENVIRONMENT, *turn_input("read it")]
+    follow_up = turn_input("follow-up")
+    assert history[:len(initial)] == initial
+    assert history[-len(follow_up):] == follow_up
     pairs = result_pairs(protocol, requests[-1])
     assert pairs == [("call_ok", json.loads(ToolResult(
         "success", "1\talpha", details={"path": str(tmp_path / "ok.txt"), "start_line": 1, "end_line": 1},
@@ -688,7 +690,9 @@ async def test_an_internal_tool_error_surfaces_after_cleanup_and_is_not_a_result
         with pytest.raises(TypeError, match="injected defect"):
             await asyncio.wait_for(consuming, timeout=2)
         assert tool.runs == 1
-        assert [event for event in received if isinstance(event, StepCacheUsage)] == [StepCacheUsage(7, turn_id=1, step=1)]
+        assert [event for event in received if isinstance(event, StepCacheUsage)] == [
+            StepCacheUsage(7, 0 if protocol == "openai" else None, turn_id=1, step=1),
+        ]
         assert not any(isinstance(event, ToolFinished) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     field = "messages" if protocol == "anthropic" else "input"

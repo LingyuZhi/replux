@@ -151,6 +151,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._mcp is not None:
             self._mcp.start()
 
+    async def wait_for_mcp(self) -> None:
+        if self._mcp is not None:
+            await self._mcp.wait_discovery()
+
     def stream_reply(self, user_input: str) -> TurnEvents:
         self.start()
         self._turn_id += 1
@@ -202,7 +206,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if waiting:
                     self._active_budget = self.context_budget(user_input)
                     yield MCPWaitChanged(True, turn_id=turn_id)
-                await self._mcp.wait_discovery()
+                await self.wait_for_mcp()
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
             uncommitted: list[ContextItem] = []

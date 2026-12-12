@@ -44,9 +44,10 @@ async def test_turn_corrects_a_missing_path_and_replays_each_step_once(
     assert [result["status"] for _, result in result_pairs(protocol, transport.requests[2])] == ["error", "success"]
     assert [result["status"] for _, result in result_pairs(protocol, transport.requests[3])] == ["error", "success"]
     field = "messages" if protocol == "anthropic" else "input"
+    initial = [SESSION_ENVIRONMENT, *turn_input("find the notes")]
     for request in transport.requests:
         body = json.loads(request.content)
-        assert body[field][:4] == [SESSION_ENVIRONMENT, *turn_input("find the notes")]
+        assert body[field][:len(initial)] == initial
         assert body[field].count({"role": "user", "content": "find the notes"}) == 1
         assert "tool_choice" not in body
     assert all(stream.closed for stream in streams)

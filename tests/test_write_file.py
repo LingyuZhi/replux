@@ -546,8 +546,10 @@ async def test_a_failed_summary_keeps_the_written_file_and_its_result(
 
     assert (tmp_path / "a.txt").read_bytes() == b"kept"
     history = json.loads(requests[-1].content)["messages" if protocol == "anthropic" else "input"]
-    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("write it")]
-    assert history[-3:] == turn_input("follow-up", "plan")
+    initial = [SESSION_ENVIRONMENT, *turn_input("write it")]
+    follow_up = turn_input("follow-up", "plan")
+    assert history[:len(initial)] == initial
+    assert history[-len(follow_up):] == follow_up
     pairs = result_pairs(protocol, requests[-1])
     assert [(call_id, payload["status"], payload["details"]["bytes"]) for call_id, payload in pairs] == [
         ("call_ok", "success", 4),

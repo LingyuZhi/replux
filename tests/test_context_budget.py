@@ -10,7 +10,7 @@ import pytest
 
 from replux.agent import create_agent
 from replux.config import load_config
-from replux.events import ReplyCompleted, ToolFinished, TurnFinished
+from replux.events import ReplyCompleted, StepCacheUsage, ToolFinished, TurnFinished
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_mcp_discovery import catalog, config_file
 from tests.test_mcp_results import LOOKUP, native_results, result_config, screenshot
@@ -76,7 +76,7 @@ async def test_same_prefix_adds_only_replayed_response_and_new_input_to_reported
     reply = reply_events(protocol, text="def f(): pass\n" * 300)
     if protocol == "anthropic":
         tool[0]["message"]["usage"].update(input_tokens=2000, cache_read_input_tokens=36_000, cache_creation_input_tokens=2000)
-        reply[0]["message"]["usage"]["input_tokens"] = 0
+        reply[0]["message"]["usage"].update(input_tokens=0, cache_read_input_tokens=0, cache_creation_input_tokens=0)
     else:
         tool[-1]["response"]["usage"].update(input_tokens=40_000, input_tokens_details={"cached_tokens": 36_000})
         reply[-1]["response"]["usage"]["input_tokens"] = 0
@@ -99,6 +99,23 @@ async def test_same_prefix_adds_only_replayed_response_and_new_input_to_reported
     assert first["tools"] == second["tools"] != third["tools"]
 
 
+@pytest.mark.parametrize("missing", ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"])
+async def test_partial_anthropic_usage_cannot_replace_a_known_prefix_estimate(missing: str) -> None:
+    reply = reply_events()
+    usage = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    del usage[missing]
+    reply[0]["message"]["usage"] = usage
+    transport = RecordingTransport(ControlledSSE(reply))
+    async with create_agent(provider_config(), transport=transport) as agent:
+        question = "文" * 6000
+        draft = agent.context_budget(question)
+        events = await complete_turn(agent, question)
+        assert agent.context_budget().input_tokens > draft.input_tokens
+    assert [event for event in events if isinstance(event, StepCacheUsage)] == [
+        StepCacheUsage(usage.get("cache_read_input_tokens"), usage.get("cache_creation_input_tokens"), turn_id=1, step=1),
+    ]
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_loading_a_large_mcp_schema_recounts_the_visible_tools_and_replayed_thinking(
     protocol: str, tmp_path: Path,
@@ -109,7 +126,7 @@ async def test_loading_a_large_mcp_schema_recounts_the_visible_tools_and_replaye
     select = batch_events(protocol, (load("load", "docs/search"),))
     if protocol == "anthropic":
         config = replace(config, model="claude-opus-5-5")
-        select[0]["message"]["usage"]["input_tokens"] = 85_000
+        select[0]["message"]["usage"].update(input_tokens=85_000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
         select[2]["delta"]["thinking"] = "推理" * 5000
     else:
         select[-1]["response"]["usage"]["input_tokens"] = 85_000
@@ -133,6 +150,7 @@ async def test_budget_counts_sent_pixels_and_excludes_opaque_reasoning(
     })
     page = batch_events(protocol, (call("page", LOOKUP, key="page"),))
     if protocol == "anthropic":
+        page[0]["message"]["usage"].update(cache_read_input_tokens=0, cache_creation_input_tokens=0)
         page[3]["delta"]["signature"] = "opaque" * 6000
     else:
         page[-1]["response"]["output"][0]["encrypted_content"] = "opaque" * 6000
@@ -159,6 +177,8 @@ async def test_removing_older_images_invalidates_usage_for_the_previous_prefix(t
     more = batch_events(protocol, (call("second", LOOKUP, key="second"),))
     response = more[0]["message"] if protocol == "anthropic" else more[-1]["response"]
     response["usage"]["input_tokens"] = 85_000
+    if protocol == "anthropic":
+        response["usage"].update(cache_read_input_tokens=0, cache_creation_input_tokens=0)
     transport = RecordingTransport([
         tool_response(protocol, load("load", "docs/lookup")), tool_response(protocol, call("first", LOOKUP, key="first")),
         ControlledSSE(more), text_response(protocol, "Done."),

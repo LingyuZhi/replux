@@ -46,14 +46,27 @@ def message_tokens(item: object) -> int:
 
 
 @dataclass(frozen=True)
-class InputUsage:
-    """The prefix actually sent with a completed decision request."""
+class RequestInput:
+    """Native decision input, with its reported token count when available."""
 
     model: str
     system_prompt: str | None
     tools: Sequence[object]
     context: Sequence[object]
-    input_tokens: int | None
+    input_tokens: int | None = None
+
+    def estimate(self, previous: "RequestInput | None") -> int:
+        if (
+            previous is not None and previous.input_tokens is not None
+            and self.model == previous.model and self.system_prompt == previous.system_prompt
+            and self.tools == previous.tools and self.context[:len(previous.context)] == previous.context
+        ):
+            suffix = self.context[len(previous.context):]
+            return previous.input_tokens + sum(message_tokens(item) for item in suffix)
+        tokens = text_tokens(self.system_prompt or "")
+        if self.tools:
+            tokens += json_tokens(self.tools)
+        return tokens + sum(message_tokens(item) for item in self.context)
 
 
 @dataclass(frozen=True)

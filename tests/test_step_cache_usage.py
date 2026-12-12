@@ -57,10 +57,10 @@ async def test_each_request_reports_cache_reads_for_its_tool_reply_or_plan_step(
         (1, 1, ToolFinished), (1, 2, ReplyCompleted), (2, 1, PlanCompleted),
     ]
     assert [e.cache_creation_input_tokens for e in events if isinstance(e, StepCacheUsage)] == (
-        [None, 4, 0] if protocol == "anthropic" else [None, None, None]
+        [None, 4, 0] if protocol == "anthropic" else [0, 0, 8]
     )
     assert [(e.input_tokens, e.output_tokens) for e in events if isinstance(e, (ReplyCompleted, PlanCompleted))] == [
-        (22 if protocol == "anthropic" else 11, 5), (11, 5),
+        (11, 5), (11, 5),
     ]
     first, second, third = transport.requests
     assert result_pairs(protocol, second)[0][1]["output"] == "1\tcached example"
@@ -87,4 +87,4 @@ async def test_cache_reads_survive_a_response_cleanup_error(protocol: str) -> No
             async for event in agent.stream_reply("read"):
                 if isinstance(event, StepCacheUsage):
                     records.append(event)
-    assert records == [StepCacheUsage(5, turn_id=1, step=1)]
+    assert records == [StepCacheUsage(5, 0 if protocol == "openai" else None, turn_id=1, step=1)]

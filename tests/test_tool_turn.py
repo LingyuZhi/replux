@@ -273,8 +273,10 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
         assert not any(isinstance(event, ReplyCompleted) for event in received)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = responses_input(transport.requests[2])
-    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    call, result = history[6:-3]
+    initial = [SESSION_ENVIRONMENT, *turn_input("read it")]
+    follow_up = turn_input("follow-up")
+    assert history[:len(initial)] == initial
+    _, _, call, result = history[len(initial):-len(follow_up)]
     assert call["type"] == "function_call" and call["call_id"] == "call_notes"
     assert call["id"] == "fc_notes"
     assert result == {
@@ -283,7 +285,7 @@ async def test_incomplete_responses_summary_is_not_committed_but_tool_results_ar
             "path": str(tmp_path / "notes.txt"), "start_line": 1, "end_line": 1,
         }).to_json()),
     }
-    assert history[-3:] == turn_input("follow-up")
+    assert history[-len(follow_up):] == follow_up
     assert "你好" not in json.dumps(history, ensure_ascii=False)
 
 
@@ -482,10 +484,12 @@ async def test_another_tool_step_continues_and_keeps_earlier_results(
         assert isinstance(received[-1], ReplyCompleted)
         _ = [event async for event in reply_content(client, "follow-up")]
     history = messages(transport.requests[3])
-    assert history[:4] == [SESSION_ENVIRONMENT, *turn_input("read it")]
-    for offset, call_id in ((4, "toolu_read"), (7, "toolu_again")):
-        call, result, budget = history[offset:offset + 3]
+    initial = [SESSION_ENVIRONMENT, *turn_input("read it")]
+    assert history[:len(initial)] == initial
+    remaining = history[len(initial):]
+    for call_id in ("toolu_read", "toolu_again"):
+        call, result, budget, *remaining = remaining
         assert budget == CONTEXT_BUDGET
         assert call == native_tool_use({"path": "notes.txt"}, call_id=call_id)
         assert result["content"][0]["tool_use_id"] == call_id
-    assert history[10:] == [*native_reply("anthropic"), *turn_input("follow-up")]
+    assert remaining == [*native_reply("anthropic"), *turn_input("follow-up")]
