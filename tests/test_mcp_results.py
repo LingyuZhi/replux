@@ -102,7 +102,11 @@ async def test_one_budget_for_text_and_data_and_read_back_in_same_turn(
         full = path.read_text(encoding="utf-8")
         assert description in full and full.count("entry-") == 900
         preview, final = transport.requests[2:]
-        assert dict(result_pairs(protocol, preview))["page"] == json.loads(result.to_json())
+        sent = dict(result_pairs(protocol, preview))["page"]
+        assert sent["status"] == result.status and sent.get("error_code") == result.error_code
+        assert sent["output"] == "Reference" and "omitted" in sent["details"]
+        assert sent["details"] == {**result.details, "omitted": sent["details"]["omitted"]}
+        assert list(path.parent.iterdir()) == [path]
         assert "last-known-entry" in dict(result_pairs(protocol, final))["tail"]["output"]
     assert not path.parent.exists()
 
@@ -300,14 +304,15 @@ async def test_history_keeps_recent_screenshots_and_respects_signed_prefixes(
             assert after[:len(before)] == before and "tool-signature" in str(after)
 
 
-async def test_tool_details_show_only_recorded_preview_and_original_metadata(tmp_path: Path) -> None:
+@pytest.mark.parametrize("window", [128_000, 32_000])
+async def test_tool_details_show_only_recorded_preview_and_original_metadata(tmp_path: Path, window: int) -> None:
     picture = screenshot(64, 32, "blue")
     config = result_config(tmp_path, "anthropic", page={
         "content": [{"type": "text", "text": "Document snapshot"}, picture],
         "structuredContent": {"entries": ["section"] * 6000 + ["outside the preview"]},
     })
     transport = page_transport("anthropic", text_response("anthropic", "Saved."))
-    agent = create_agent(config, transport=transport, permission_mode="bypassPermissions")
+    agent = create_agent(replace(config, context_window=window), transport=transport, permission_mode="bypassPermissions")
     app = RepluxApp(agent, model=config.model)
     async with app.run_test(size=(140, 42)) as pilot:
         app.query_one("#prompt", TextArea).text = "Show the document."
@@ -316,7 +321,9 @@ async def test_tool_details_show_only_recorded_preview_and_original_metadata(tmp
         await pilot.pause()
         _, view = app.query(ToolCallView).results(ToolCallView)
         assert view.query_one(".tool-preview", Static).content == "└ Truncated · Document snapshot"
-        page = json.loads(native_results(transport.requests[-1])["page"][0]["text"])
+        sent = native_results(transport.requests[-1])["page"]
+        assert isinstance(sent, str) == (window == 32_000)
+        page = json.loads(sent if isinstance(sent, str) else sent[0]["text"])
         path = Path(page["details"]["path"])
         original, = path.parent.glob("*.png")
         raw = base64.b64decode(picture["data"])

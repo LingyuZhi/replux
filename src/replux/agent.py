@@ -33,6 +33,7 @@ from replux.permissions import (
     validate_permission_resolution,
 )
 from replux.permissions.classifier import AutoClassifier
+from replux.tool_budget import budget_tool_results
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
@@ -278,14 +279,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                             results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
 
                 paired = [(call, results[call.id]) for call in response.tool_calls]
-                uncommitted.extend(self._adapter.tool_results(paired))
+                uncommitted.extend(budget_tool_results(
+                    self._adapter, self._context, paired, self._tools.session, self._active_budget.context_window,
+                ))
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
                 executed = executed or bool(durations)
                 if executed or (stop is None and step == MAX_STEPS):
                     self._context.extend(uncommitted)
-                    if any(result.has_images for _, result in paired):
-                        self._adapter.trim_images(self._context)
                     uncommitted = []
                 if stop is not None:
                     if isinstance(stop, asyncio.CancelledError):

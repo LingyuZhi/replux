@@ -24,15 +24,19 @@ class ReadFileParams(ToolParams):
     path: str = Field(min_length=1, description="File path; relative paths start at the Replux startup directory.")
     offset: int = Field(default=1, ge=1, description="First line to read, starting at 1.")
     limit: int = Field(default=MAX_READ_LINES, ge=1, le=MAX_READ_LINES, description="Maximum number of lines to read.")
+    column: int | None = Field(
+        default=None, ge=1, exclude_if=lambda value: value is None,
+        description="Start at this character of the first selected line, counting from 1. Use limit=1 to resume a long line.",
+    )
     tail_lines: int | None = Field(
         default=None, ge=1, le=MAX_READ_LINES, exclude_if=lambda value: value is None,
-        description="Read the last N lines. Omit offset and limit when using tail_lines.",
+        description="Read the last N lines. Omit offset, limit and column when using tail_lines.",
     )
 
     @model_validator(mode="after")
     def check_range(self) -> Self:
-        if self.tail_lines is not None and self.model_fields_set & {"offset", "limit"}:
-            raise ValueError("tail_lines cannot be combined with offset or limit")
+        if self.tail_lines is not None and self.model_fields_set & {"offset", "limit", "column"}:
+            raise ValueError("tail_lines cannot be combined with offset, limit or column")
         return self
 
 
@@ -42,6 +46,7 @@ class ReadFileTool(Tool[ReadFileParams]):
         "Read a UTF-8 text file. Start here to inspect the relevant lines before changing an existing file. "
         "Each output line is '<line number>\\t<content>', numbered from 1. "
         "Use offset and limit to read a range and continue at the returned offset, or tail_lines to read the end. "
+        "For a budget preview, read result_path if provided. Use resume on the same path to continue a partial line. "
         "Output stops at 2000 lines or 50 KiB. If a single line is too large to return, inspect the relevant part "
         "with a read-only command permitted in the current mode. "
         "Binary files and other encodings are not supported."
@@ -74,7 +79,7 @@ def _read(target: Path, params: ReadFileParams, checkpoint: Callable[[], None]) 
         with open(target, "rb") as file:
             if params.tail_lines is not None:
                 return _tail(file, target, params.tail_lines, checkpoint)
-            return _select(file, target, params.offset, params.limit, checkpoint)
+            return _select(file, target, params, checkpoint)
     except UnicodeDecodeError:
         return error_result(
             "unsupported_encoding", f"{target} is not valid UTF-8 text; other encodings are not supported.",
@@ -124,7 +129,8 @@ def _tail(file: BinaryIO, target: Path, limit: int, checkpoint: Callable[[], Non
     return ToolResult("success", output, details=details)
 
 
-def _select(file: BinaryIO, target: Path, offset: int, limit: int, checkpoint: Callable[[], None]) -> ToolResult:
+def _select(file: BinaryIO, target: Path, params: ReadFileParams, checkpoint: Callable[[], None]) -> ToolResult:
+    offset, limit = params.offset, params.limit
     shown: list[str] = []
     used = 0
     number = 0
@@ -141,7 +147,15 @@ def _select(file: BinaryIO, target: Path, offset: int, limit: int, checkpoint: C
             break
         fits = size <= OUTPUT_LIMIT_BYTES
         if fits:
-            formatted = f"{number}\t{content.decode('utf-8')}"
+            text = content.decode("utf-8")
+            if number == offset and params.column is not None:
+                if params.column > len(text):
+                    return error_result(
+                        "column_out_of_range", f"Column {params.column} is beyond line {number} of {target}.",
+                        path=str(target), line=number, line_characters=len(text),
+                    )
+                text = text[params.column - 1:]
+            formatted = f"{number}\t{text}"
             cost = len(formatted.encode()) + (1 if shown else 0)
             fits = used + cost <= OUTPUT_LIMIT_BYTES
         if not fits:
@@ -160,6 +174,8 @@ def _select(file: BinaryIO, target: Path, offset: int, limit: int, checkpoint: C
         )
     end = offset + len(shown) - 1
     details: dict[str, object] = {"path": str(target), "start_line": offset, "end_line": end}
+    if params.column is not None:
+        details["column"] = params.column
     output = "\n".join(shown)
     if truncated_by is not None:
         details |= {"next_offset": end + 1, "truncated_by": truncated_by}

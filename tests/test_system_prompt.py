@@ -60,7 +60,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
     assert {tool["name"]: set(tool["input_schema"]["properties"]) for tool in tools} == {
         "find_files": {"pattern", "path", "limit", "include_hidden", "include_ignored"},
         "search_content": {"pattern", "path", "literal", "include_hidden", "include_ignored", "limit"},
-        "read_file": {"path", "offset", "limit", "tail_lines"},
+        "read_file": {"path", "offset", "limit", "column", "tail_lines"},
         "edit_file": {"path", "edits"},
         "write_file": {"path", "content"},
         "run_command": {"command", "cwd", "timeout_seconds", "tail_lines"},

@@ -35,6 +35,8 @@ class ToolResult:
     error_code: str | None = None
     details: dict[str, object] = field(default_factory=dict)
     content: tuple[str | ToolImage, ...] = ()
+    # Commands always capture a log, even when their own preview fits.
+    log_path: Path | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if self.status not in get_args(ToolStatus):

@@ -232,6 +232,7 @@ def _result(
             f"The log at {log_path} contains only the captured prefix, not the complete command output."
         )
         details["log_path"] = str(log_path)
+        details["log_contents"] = "captured prefix only"
     elif outcome.timed_out:
         status = "error"
         error_code = "timeout"
@@ -282,6 +283,4 @@ def _result(
         else:
             details["truncated_by"] = "bytes"
     output = " ".join(notes) if not shown else " ".join(notes) + "\n\n" + shown
-    if error_code is None:
-        return ToolResult(status, output, details=details)
-    return error_result(error_code, output, **details)
+    return ToolResult(status, output, error_code, details, log_path=log_path)
