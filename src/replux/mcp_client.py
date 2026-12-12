@@ -22,6 +22,9 @@ from replux.tools import ToolRegistry
 from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
 
+_NAME_HINT = "Change the server key or set a unique alias in tool_aliases."
+
+
 @dataclass(frozen=True)
 class MCPServerStatus:
     state: Literal["starting", "ready", "failed", "disabled"]
@@ -57,10 +60,13 @@ class MCPClient:
         if not self.discovery_done.is_set():
             return MCPServerStatus("starting", self.config.transport)
         tools = self.tools
-        duplicates = {tool.name for tool in self._tools if self._names[tool.name] > 1}
+        duplicates = (
+            f"{tool.selection}: Duplicate tool name: {tool.name}. {_NAME_HINT}"
+            for tool in self._tools if self._names[tool.name] > 1
+        )
         return MCPServerStatus(
             "ready", self.config.transport, tuple(tool.original_name for tool in tools),
-            tool_errors=(*self.tool_errors, *(f"Duplicate tool name: {name}." for name in sorted(duplicates))),
+            tool_errors=(*self.tool_errors, *duplicates),
             loaded=tuple(tool.original_name for tool in tools if tool.loaded),
         )
 
@@ -108,9 +114,10 @@ class MCPClient:
                     for definition in tools:
                         tool = MCPToolWrapper(
                             self.name, definition, client.session, self.config.tool_timeout_seconds, redact,
+                            alias=self.config.tool_aliases.get(definition.name, definition.name),
                         )
                         if error := registry.name_error(tool.name):
-                            self.tool_errors.append(error)
+                            self.tool_errors.append(f"{tool.selection}: {error} {_NAME_HINT}")
                         else:
                             self._tools.append(tool)
                             self._names[tool.name] += 1

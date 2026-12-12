@@ -22,7 +22,7 @@ ToolStatus = Literal["success", "error", "cancelled", "skipped"]
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
 OUTPUT_LIMIT_BYTES = 50 * 1024
 
-_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
 
 
 @dataclass(frozen=True)
@@ -171,7 +171,9 @@ class ToolRegistry:
 
     def name_error(self, name: str) -> str | None:
         if not isinstance(name, str) or not _TOOL_NAME.fullmatch(name):
-            return f"Invalid tool name: {name!r}."
+            return f"Invalid tool name: {name!r}. Use only ASCII letters, digits, underscores or hyphens."
+        if len(name) > 64:
+            return f"Tool name {name!r} is too long ({len(name)} characters, maximum 64)."
         if name in self._tools:
             return f"Duplicate tool name: {name}."
         return None

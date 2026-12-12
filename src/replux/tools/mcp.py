@@ -27,9 +27,9 @@ class MCPToolWrapper(RegisteredTool):
 
     def __init__(
         self, server: str, tool: MCPTool, session: ClientSession,
-        timeout_seconds: float, redact: Callable[[str], str],
+        timeout_seconds: float, redact: Callable[[str], str], *, alias: str,
     ) -> None:
-        self.name = f"mcp__{server}__{tool.name}"
+        self.name = f"mcp__{server}__{alias}"
         self.selection = f"{server}/{tool.name}"
         self.load_hint = f"Use load_mcp_tools with {self.selection} and call it in a later Step."
         self.original_name = tool.name

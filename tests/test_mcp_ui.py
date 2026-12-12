@@ -24,25 +24,37 @@ async def wait_for_cancellation(app: RepluxApp) -> None:
 
 async def test_mcp_shows_loaded_tools_and_skipped_definitions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
-    docs = catalog(tmp_path / "docs.jsonl", {"name": "ping", "inputSchema": {"type": "object"}}, {"name": "bad"})
-    path = config_file(tmp_path / "selected.yaml", {"docs": docs})
+    schema = {"type": "object"}
+    ping = {"name": "ping", "inputSchema": schema}
+    docs = catalog(
+        tmp_path / "docs.jsonl", ping, {"name": "bad"},
+        {"name": "lookup", "inputSchema": schema}, {"name": "search", "inputSchema": schema},
+    )
+    docs["tool_aliases"] = {"lookup": "search"}
+    archive = catalog(tmp_path / "archive.jsonl", ping, {"name": "search.v2", "inputSchema": schema})
+    archive["tool_aliases"] = {"search.v2": "search"}
+    path = config_file(tmp_path / "selected.yaml", {"docs": docs, "archive": archive})
     transport = RecordingTransport([
-        tool_response("anthropic", ("load", "load_mcp_tools", ('{"tools":["docs/ping"]}',))),
+        tool_response("anthropic", ("load", "load_mcp_tools", ('{"tools":["docs/ping","archive/search.v2"]}',))),
         text_response("anthropic", "Loaded."),
     ])
     app = create_app(["--config", str(path)], transport=transport)
     async with app.run_test(size=(110, 36)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
-        prompt.text = "Load ping."
+        prompt.text = "Load ping and archive search."
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
-        for command in ("/mcp", "/mcp tools docs"):
+        for command in ("/mcp", "/mcp tools docs", "/mcp tools archive"):
             prompt.text = command
             await pilot.press("enter")
             await pilot.pause()
         text = screen_text(app)
-        assert "1 available, 1 loaded" in text and "ping (loaded)" in text
+        assert "docs (stdio) ready · 1 available, 1 loaded · 3 skipped" in text
+        assert "archive (stdio) ready · 2 available, 1 loaded" in text
+        assert "ping (loaded)" in text and "ping (not loaded)" in text and "search.v2 (loaded)" in text
         assert "bad: missing inputSchema" in text
+        assert "docs/lookup" in text and "docs/search" in text
+        assert "mcp__docs__search" in text and "tool_aliases" in text
     assert len(transport.requests) == 2
 
 

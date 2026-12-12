@@ -103,6 +103,33 @@ async def test_invalid_tool_names_do_not_block_registration_or_overwrite_sibling
     assert b"docs/bad.name" not in request.content and b"docs/duplicate" not in request.content
 
 
+async def test_registration_limits_apply_to_the_full_name_after_aliasing(tmp_path: Path) -> None:
+    boundary = "A-0_" + "x" * 49  # 64 characters including mcp__docs__
+    docs = catalog(tmp_path / "docs.jsonl", *(
+        {"name": name, "inputSchema": {"type": "object"}}
+        for name in ("valid.name", "too_long", "non_ascii")
+    ))
+    docs["tool_aliases"] = {"valid.name": boundary, "too_long": boundary + "x", "non_ascii": "café"}
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "docs": docs, "bad.key": server(tmp_path / "other"),
+    }))
+    transport = RecordingTransport(ControlledSSE())
+    async with create_agent(config, transport=transport) as agent:
+        _ = [event async for event in agent.stream_reply("List tools.")]
+        status = agent.mcp_servers["docs"]
+        assert status.tools == ("valid.name",)
+        assert any("docs/too_long" in error and "64" in error for error in status.tool_errors)
+        assert any("docs/non_ascii" in error and "ASCII" in error for error in status.tool_errors)
+        assert all("tool_aliases" in error for error in status.tool_errors)
+        invalid = agent.mcp_servers["bad.key"]
+        assert not invalid.tools
+        error, = invalid.tool_errors
+        assert "bad.key/lookup" in error and "server key" in error
+    request, = transport.requests
+    assert b"docs/valid.name" in request.content
+    assert b"too_long" not in request.content and b"non_ascii" not in request.content and b"bad.key" not in request.content
+
+
 async def wait_blocked(log: Path) -> None:
     async with asyncio.timeout(4):
         while not log.with_suffix(".blocked").exists():

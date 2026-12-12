@@ -73,6 +73,7 @@ class MCPServerConfig(BaseModel):
     env_headers: dict[str, str] = Field(default_factory=dict)
     startup_timeout_seconds: float = Field(default=10, gt=0)
     tool_timeout_seconds: float = Field(default=60, gt=0)
+    tool_aliases: dict[str, str] = Field(default_factory=dict)
 
     @property
     def transport(self) -> Literal["stdio", "http"]:

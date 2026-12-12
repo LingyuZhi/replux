@@ -1,5 +1,6 @@
 """Lazy MCP tools as seen by the model, user and stdio server."""
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ from replux.agent import create_agent
 from replux.config import load_config
 from replux.events import PermissionRequested, ToolFinished, ToolStarted
 from tests.support import RecordingTransport
-from tests.test_mcp_discovery import catalog, config_file, records
+from tests.test_mcp_discovery import catalog, config_file, records, server, wait_blocked
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_tool_batch import ToolRequest, result_pairs
 
@@ -59,6 +60,104 @@ def native_calls(body: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
         (item["call_id"], item["name"], json.loads(item["arguments"]))
         for item in body["input"] if item.get("type") == "function_call"
     ]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_partial_load_keeps_same_named_tools_on_separate_servers_across_turns(
+    tmp_path: Path, protocol: str,
+) -> None:
+    learn_log, archive_log = tmp_path / "learn.jsonl", tmp_path / "archive.jsonl"
+    schema = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    search = {"name": "microsoft_docs_search", "inputSchema": schema}
+    learn = catalog(learn_log, search, {"name": "hidden.bad", "inputSchema": {"type": "object"}})
+    learn["tool_aliases"] = {"microsoft_docs_search": "search"}
+    archive = catalog(archive_log, search, legacy=True)
+    config = load_config(config_file(tmp_path / "config.yaml", {"learn": learn, "archive": archive}, protocol))
+    rules = tmp_path / "permissions.yaml"
+    rules.write_text("allow: [mcp__learn__search]\n", encoding="utf-8")
+    selected = {
+        "learn/microsoft_docs_search": "mcp__learn__search",
+        "archive/microsoft_docs_search": "mcp__archive__microsoft_docs_search",
+    }
+    transport = RecordingTransport([
+        tool_response(
+            protocol, load("select", "learn/microsoft_docs_search", "learn/search", "archive/microsoft_docs_search"),
+            call("later", "mcp__learn__search", query="skip"),
+        ),
+        tool_response(protocol, load("repeat", *selected)),
+        text_response(protocol, "Both tools loaded."),
+        tool_response(
+            protocol, call("current", "mcp__learn__search", query="today"),
+            call("past", "mcp__archive__microsoft_docs_search", query="yesterday"),
+        ),
+        text_response(protocol, "Compared."),
+    ])
+    async with create_agent(config, transport=transport, local_path=rules) as agent:
+        await complete_turn(agent, "Load both searches.")
+        for log in (learn_log, archive_log):
+            assert not any(m.get("method") == "tools/call" for m in records(log))
+        events = await complete_turn(agent, "Compare the results.", past="allow_once")
+    first, second, loaded, replay, final = [json.loads(r.content) for r in transport.requests]
+    loader = first["tools"][-1]
+    assert loader["name"] == "load_mcp_tools"
+    assert all(selection in loader["description"] for selection in selected)
+    assert "learn/search" not in loader["description"] and "hidden.bad" not in str(first)
+    assert not any(tool["name"].startswith("mcp__") for tool in first["tools"])
+    definitions = [tool for tool in second["tools"] if tool["name"].startswith("mcp__")]
+    assert [tool["name"] for tool in definitions] == list(selected.values())
+    assert all(tool["input_schema" if protocol == "anthropic" else "parameters"] == schema for tool in definitions)
+    assert second["tools"] == loaded["tools"] == replay["tools"] == final["tools"]
+    (select_id, partial), (later_id, skipped) = result_pairs(protocol, transport.requests[1])
+    assert select_id == "select" and partial["status"] == "error"
+    assert partial["details"] == {"loaded": selected, "unavailable": ["learn/search"]}
+    assert "hidden.bad" not in str(partial)
+    assert later_id == "later" and skipped["status"] == "skipped"
+    results = dict(result_pairs(protocol, transport.requests[-1]))
+    assert results["repeat"]["status"] == "success" and results["repeat"]["details"]["loaded"] == selected
+    assert [e.tool_name for e in events if isinstance(e, PermissionRequested)] == ["mcp__archive__microsoft_docs_search"]
+    for log, call_id, query in ((learn_log, "current", "today"), (archive_log, "past", "yesterday")):
+        params, = [m["params"] for m in records(log) if m.get("method") == "tools/call"]
+        assert params["name"] == "microsoft_docs_search" and params["arguments"] == {"query": query}
+        assert json.loads(results[call_id]["output"]) == {"query": query}
+
+
+@pytest.mark.parametrize("slow,fast", [("docs", "docs__v2"), ("docs__v2", "docs")])
+async def test_discovery_order_cannot_assign_a_conflicting_permission_to_either_server(
+    tmp_path: Path, slow: str, fast: str,
+) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "docs": server(tmp_path / "docs", "pages", "gate", tool_aliases={"lookup": "v2__lookup"}),
+        "docs__v2": server(tmp_path / "docs__v2", "pages", "gate"),
+    }))
+    rules = tmp_path / "permissions.yaml"
+    rules.write_text("allow: [mcp__docs__v2__lookup]\n", encoding="utf-8")
+    transport = RecordingTransport([
+        tool_response("anthropic", load("select", "docs/browse", "docs/lookup", "docs__v2/browse")),
+        tool_response("anthropic", call("guess", "mcp__docs__v2__lookup")),
+        text_response("anthropic", "Unavailable."),
+    ])
+    async with create_agent(config, transport=transport, local_path=rules) as agent:
+        await wait_blocked(tmp_path / slow)
+        (tmp_path / fast).with_suffix(".release").touch()
+        async with asyncio.timeout(3):
+            while agent.mcp_servers[fast].state == "starting":
+                await asyncio.sleep(0.01)
+        (tmp_path / slow).with_suffix(".release").touch()
+        await complete_turn(agent, "Try the lookup.")
+        for name, status in agent.mcp_servers.items():
+            assert status.tools == status.loaded == ("browse",)
+            error, = status.tool_errors
+            assert f"{name}/lookup" in error and "mcp__docs__v2__lookup" in error
+            assert not any(m.get("method") == "tools/call" for m in records(tmp_path / name))
+    first, second, last = transport.requests
+    assert b"/lookup" not in first.content
+    assert b"docs__v2/lookup" not in second.content
+    results = dict(result_pairs("anthropic", last))
+    assert results["select"]["details"] == {
+        "loaded": {"docs/browse": "mcp__docs__browse", "docs__v2/browse": "mcp__docs__v2__browse"},
+        "unavailable": ["docs/lookup"],
+    }
+    assert results["guess"]["error_code"] == "unknown_tool"
 
 
 @pytest.mark.parametrize("protocol,legacy", [("anthropic", False), ("openai", True)])
