@@ -23,7 +23,8 @@ from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, T
 from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
-    AgentEvent, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta, ThinkingDelta as ThinkingDelta,
+    AgentEvent, CompactionUsage, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta,
+    ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
 from replux.permissions import PermissionMode, PermissionResolution
@@ -65,7 +66,8 @@ class ModelResponse(Generic[ContextItem]):
             raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
 
 
-ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | ModelResponse[ContextItem]
+RequestPurpose = Literal["decision", "summary", "classifier"]
+ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | CompactionUsage | ModelResponse[ContextItem]
 
 
 class LLMError(RuntimeError):
@@ -220,6 +222,10 @@ class LLMClient(ABC):
         """
 
     @abstractmethod
+    def compact(self, focus: str = "") -> ReplyStream:
+        """Summarize older committed Steps while idle, without starting a Turn."""
+
+    @abstractmethod
     def context_budget(self, draft: str = "") -> ContextBudget:
         """The active Step's budget, or the next request's estimate including an idle draft."""
 
@@ -261,6 +267,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def _replay(self, context: list[ContextItem], tools: Sequence[ToolDefinition]) -> list[ContextItem]:
         return context
 
+    @abstractmethod
+    def after_prefix_change(self, context: list[ContextItem]) -> list[ContextItem]:
+        """Return the native items that remain valid after replacing earlier messages."""
+
+    def reset_replay(self) -> None:
+        """Release the previous request when the Agent commits a new prefix."""
+        self._last_input = None
+
     @property
     def image_input(self) -> bool:
         return self._config.image_input
@@ -289,10 +303,11 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
             self._last_input = None
 
     def context_budget(
-        self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
+        self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition], *, calibrate: bool = True,
     ) -> ContextBudget:
         current = RequestInput(self._config.model, system_prompt, self._definitions(tools), self._replay(context, tools))
-        return ContextBudget.including_feedback(current.estimate(self._last_input), self._config.context_window)
+        tokens = current.estimate(self._last_input if calibrate else None)
+        return ContextBudget.including_feedback(tokens, self._config.context_window)
 
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
@@ -300,18 +315,20 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
 
     def stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None = None,
+        system_prompt: str | None = None, purpose: Literal["decision", "summary"] = "decision",
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
         """Yield deltas and cumulative cache reads, then ModelResponse after the stream is complete and closed.
 
-        Tool definitions stay in every request; tools_allowed controls whether the model may call them.
+        Summaries reuse decision settings and leave replay state unchanged.
         """
-        return self._stream_response(context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt)
+        return self._stream_response(
+            context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt, purpose=purpose,
+        )
 
     async def classifier_text(self, instructions: str, user_message: str) -> str:
         """Return only the completed text of an isolated tool-free classification request."""
         request = self._stream_response(
-            [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, classifier=True,
+            [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, purpose="classifier",
         )
         async with aclosing(request) as stream:
             async for event in stream:
@@ -332,7 +349,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     @abstractmethod
     def _stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, classifier: bool = False,
+        system_prompt: str | None, purpose: RequestPurpose,
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
         """Stream one provider response using the request's generation settings."""
 
@@ -385,8 +402,11 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         thinking_from = self._thinking_start(context, tools)
         if not thinking_from:
             return context
+        return self.after_prefix_change(context[:thinking_from]) + context[thinking_from:]
+
+    def after_prefix_change(self, context: list[MessageParam]) -> list[MessageParam]:
         messages: list[MessageParam] = []
-        for message in context[:thinking_from]:
+        for message in context:
             content = message["content"]
             if message["role"] != "assistant" or isinstance(content, str):
                 messages.append(message)
@@ -394,7 +414,12 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             blocks = [block for block in content if not isinstance(block, (ThinkingBlock, RedactedThinkingBlock))]
             if blocks:
                 messages.append({"role": "assistant", "content": blocks})
-        return messages + context[thinking_from:]
+        return messages
+
+    def reset_replay(self) -> None:
+        super().reset_replay()
+        self._thinking_from = 0
+        self._previous_tools = None
 
     def _image_outputs(self, context: list[MessageParam]) -> Iterable[list[ResultContent]]:
         if self._signed_prefix:
@@ -407,8 +432,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
 
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, classifier: bool = False,
+        system_prompt: str | None, purpose: RequestPurpose,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
+        classifier = purpose == "classifier"
         config = self._request_config(classifier)
         bound = not classifier and bool(config.mcp_servers) and self._signed_prefix
         try:
@@ -474,7 +500,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             cache_read = cached
                         if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
                             cache_creation = created
-                        if cached is not None or created is not None:
+                        if purpose == "summary":
+                            yield CompactionUsage(input_tokens, output_tokens, cache_read, cache_creation)
+                        elif cached is not None or created is not None:
                             yield StepCacheUsage(cache_read, cache_creation)
                     elif event.type == "content_block_start":
                         if event.content_block.type == "server_tool_use":
@@ -488,6 +516,8 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             _raise_if_cancelled()
             if not started or not stopped or stop_reason is None:
                 raise IncompleteReplyError("Reply incomplete: the final completion signal is missing.")
+            if purpose == "summary" and stop_reason == "refusal":
+                raise IncompleteReplyError("The model refused the summary request.")
             if stop_reason not in {"end_turn", "stop_sequence", "refusal", "tool_use"}:
                 raise IncompleteReplyError("Reply incomplete: the output limit was reached or the stop reason is not supported.")
             if (stop_reason == "tool_use") != bool(arguments):
@@ -508,10 +538,10 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
                 "".join(block.text for block in content if block.type == "text"),
             )
-            if bound:
+            if bound and purpose == "decision":
                 self._thinking_from = self._thinking_start(context, tools)
                 self._previous_tools = tuple(tools)
-            if not classifier:
+            if purpose == "decision":
                 # Preserve the provider's counters on events. Only a complete
                 # input total can replace the estimate for the replayed prefix.
                 total = None
@@ -566,6 +596,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
     def user_message(self, user_input: str) -> ResponseInputItemParam:
         return {"role": "user", "content": user_input}
 
+    def after_prefix_change(self, context: list[ResponseInputItemParam]) -> list[ResponseInputItemParam]:
+        return [item for item in context if item.get("type") != "reasoning"]
+
     def _definitions(self, tools: Sequence[ToolDefinition]) -> list[FunctionToolParam]:
         return [
             {
@@ -583,8 +616,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
 
     async def _stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, classifier: bool = False,
+        system_prompt: str | None, purpose: RequestPurpose,
     ) -> AsyncGenerator[ResponseEvent[ResponseInputItemParam], None]:
+        classifier = purpose == "classifier"
         config = self._request_config(classifier)
         effort: ThinkingEffort | Literal["none"] | None = config.thinking_effort
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
@@ -601,23 +635,30 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 input=context,
                 instructions=system_prompt if system_prompt is not None else openai.omit,
                 tools=definitions or openai.omit,
-                tool_choice="none" if definitions and not tools_allowed else openai.omit,
+                tool_choice="none" if definitions and (not tools_allowed or purpose == "summary") else openai.omit,
                 store=False,
                 stream=True,
             ) as stream:
                 async for event in stream:
                     _raise_if_cancelled()
+                    if event.type in {"response.completed", "response.incomplete", "response.failed"}:
+                        usage = event.response.usage
+                        details = getattr(usage, "input_tokens_details", None)
+                        cached = getattr(details, "cached_tokens", None)
+                        created = getattr(details, "cache_write_tokens", None)
+                        if purpose == "summary":
+                            yield CompactionUsage(
+                                getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
+                                cached, created,
+                            )
+                        elif event.type == "response.completed" and (cached is not None or created is not None):
+                            yield StepCacheUsage(cached, created)
                     if event.type in {"response.output_text.delta", "response.refusal.delta"}:
                         yield TextDelta(event.delta)
                     elif event.type == "response.function_call_arguments.delta":
                         arguments.setdefault(event.output_index, []).append(event.delta)
                     elif event.type == "response.completed":
                         final = event.response
-                        details = getattr(final.usage, "input_tokens_details", None)
-                        cached = getattr(details, "cached_tokens", None)
-                        created = getattr(details, "cache_write_tokens", None)
-                        if cached is not None or created is not None:
-                            yield StepCacheUsage(cached, created)
                         break
                     elif event.type == "response.incomplete":
                         raise IncompleteReplyError("Reply incomplete: the output limit was reached or the response was interrupted.")
@@ -630,11 +671,15 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                             retry_after=stream.response.headers.get("retry-after"),
                         )
                     elif event.type in {"response.output_item.added", "response.output_item.done"}:
-                        if event.item.type not in {"message", "reasoning", "function_call"}:
+                        if event.item.type == "function_call":
+                            arguments.setdefault(event.output_index, [])
+                        elif event.item.type not in {"message", "reasoning"}:
                             raise IncompleteReplyError("Reply incomplete: tool requests are not supported.")
             _raise_if_cancelled()
             if final is None or final.status != "completed":
                 raise IncompleteReplyError("Reply incomplete: the final completion signal is missing.")
+            if purpose == "summary" and arguments:
+                raise IncompleteReplyError("The summary contained a tool call.")
             calls: list[ToolCall] = []
             for index, item in enumerate(final.output):
                 if item.type == "function_call":
@@ -648,13 +693,16 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 elif item.type == "message":
                     if item.status != "completed":
                         raise IncompleteReplyError("Reply incomplete: the reply text is unfinished.")
-                    if classifier and any(part.type == "refusal" for part in item.content):
-                        raise IncompleteReplyError("The classifier did not return a text decision.")
+                    if any(part.type == "refusal" for part in item.content):
+                        if purpose == "summary":
+                            raise IncompleteReplyError("The model refused the summary request.")
+                        if classifier:
+                            raise IncompleteReplyError("The classifier did not return a text decision.")
                 elif item.type != "reasoning":
                     raise IncompleteReplyError("Reply incomplete: tool requests are not supported.")
             usage = final.usage
             input_tokens = getattr(usage, "input_tokens", None)
-            if not classifier:
+            if purpose == "decision":
                 self._last_input = RequestInput(config.model, system_prompt, definitions, context, input_tokens)
             yield ModelResponse(
                 # Only replay output items; response metadata is not conversation input.

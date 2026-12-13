@@ -20,8 +20,9 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted,
-    StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason,
+    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
+    PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
+    ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import IncompleteReplyError, LLMClient
 from replux.permission_panel import PermissionPanel
@@ -594,7 +595,10 @@ class RepluxApp(App[None]):
         self._generating = True
         prompt.clear()
         self.query_one(TurnActivity).start()
-        self._run_reply(user_input)
+        if parts[0] == "/compact":
+            self._run_request(command.removeprefix("/compact").strip(), compact=True)
+        else:
+            self._run_request(user_input)
 
     def action_cancel_or_quit(self) -> None:
         if not self._generating:
@@ -615,9 +619,10 @@ class RepluxApp(App[None]):
         if not self._cancelling and self._permission_panel is None:
             self.query_one(TurnActivity).show_action(action)
 
-    @work(name="reply", description="Stream the current reply")
-    async def _run_reply(self, user_input: str) -> None:
-        reply = self._reply_task = asyncio.create_task(self._show_reply(user_input))
+    @work(name="reply", description="Show Agent activity")
+    async def _run_request(self, text: str, *, compact: bool = False) -> None:
+        activity_task = self._show_compaction(text) if compact else self._show_reply(text)
+        reply = self._reply_task = asyncio.create_task(activity_task)
         try:
             await asyncio.shield(reply)
         except asyncio.CancelledError:
@@ -642,6 +647,26 @@ class RepluxApp(App[None]):
                 activity = self.query_one(TurnActivity)
                 activity.stop()
                 activity.update_budget(self.query_one("#prompt", TextArea).text)
+
+    async def _show_compaction(self, focus: str) -> None:
+        async with aclosing(self._agent.compact(focus)) as events:
+            if self._cancelling:
+                self._agent.cancel()
+            async for event in events:
+                if isinstance(event, CompactionStarted):
+                    self._show_activity("Compacting context…")
+                elif isinstance(event, CompactionFinished) and self.is_running:
+                    if event.reason == "completed":
+                        message = f"Context compacted (manual) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
+                    elif event.reason == "cancelled":
+                        message = "Compaction cancelled."
+                    else:
+                        message = f"Compaction {event.reason}. {event.detail}"
+                    async with self.query_one(TranscriptScroll).preserve_reading_position():
+                        self._follow_transcript()
+                        await self.query_one("#transcript-content", Vertical).mount(
+                            Static(message, classes="turn-outcome", markup=False),
+                        )
 
     async def _show_reply(self, user_input: str) -> None:
         transcript = self.query_one("#transcript-content", Vertical)

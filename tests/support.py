@@ -71,6 +71,9 @@ class ScriptedAgent(LLMClient):
     def context_budget(self, draft: str = "") -> ContextBudget:
         return ContextBudget(48_000, 128_000)
 
+    def compact(self, focus: str = "") -> AsyncGenerator[AgentEvent, None]:
+        raise NotImplementedError
+
     @property
     def mode(self) -> AgentMode:
         return self._mode

@@ -48,6 +48,29 @@ class StepCacheUsage(EventLocation):
 
 
 @dataclass(frozen=True)
+class CompactionStarted(EventLocation):
+    """The Agent is preparing an independent summary request."""
+
+
+@dataclass(frozen=True)
+class CompactionUsage(EventLocation):
+    """Provider counters for one summary request, separate from decision Steps."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    cache_creation_input_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class CompactionFinished(EventLocation):
+    reason: Literal["completed", "skipped", "failed", "cancelled"]
+    detail: str = ""
+    before_tokens: int | None = None
+    after_tokens: int | None = None
+
+
+@dataclass(frozen=True)
 class PermissionRequested(EventLocation):
     """A Tool Call requires user confirmation before execution can start."""
 
@@ -122,6 +145,6 @@ class TurnFinished(EventLocation):
 
 AgentEvent = (
     UserMessageAccepted | MCPWaitChanged | TextDelta | ThinkingDelta | StepCacheUsage | PermissionRequested
-    | ToolStarted | ToolFinished
+    | ToolStarted | ToolFinished | CompactionStarted | CompactionUsage | CompactionFinished
     | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )
