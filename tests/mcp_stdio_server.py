@@ -54,6 +54,9 @@ for line in sys.stdin:
             "serverInfo": info,
         })
     elif method == "tools/list":
+        if log.with_suffix(".offline").exists():
+            send(id=message["id"], error={"code": -32603, "message": "Service unavailable."})
+            continue
         if "catalog" in args:
             tools = json.loads(log.with_suffix(".json").read_text(encoding="utf-8"))
             send(id=message["id"], result={**metadata, "tools": tools})
@@ -64,7 +67,7 @@ for line in sys.stdin:
             send(id=message["id"], error={"code": -32603, "message": os.environ["KEY"]})
             continue
         cursor = message.get("params", {}).get("cursor")
-        if cursor is not None and "gate" in args:
+        if cursor is not None and ("gate" in args or log.with_suffix(".gate").exists()):
             log.with_suffix(".blocked").touch()
             while not log.with_suffix(".release").exists():
                 if select.select([sys.stdin], [], [], 0.01)[0]:
@@ -72,17 +75,30 @@ for line in sys.stdin:
             if not log.with_suffix(".release").exists():
                 continue
         name = "lookup" if cursor is None else "browse"
+        if "issues" in args:
+            name = "create_issue" if cursor is None else "list_issues"
         page = {**metadata, "tools": [{"name": name, "inputSchema": {"type": "object"}}]}
         if "pages" in args and cursor is None:
             page["nextCursor"] = "opaque token"
             send(method="notifications/tools/list_changed")
             send(id="unrelated", result={**metadata, "tools": [{"name": "unrelated"}]})
         send(id=message["id"], result=page)
+        if log.with_suffix(".exit").exists():
+            sys.exit()
         if "pause-input" in args:
             while not log.with_suffix(".release").exists():
                 time.sleep(0.01)
     elif method == "tools/call":
         arguments = message["params"]["arguments"]
+        if "issues" in args:
+            issues = log.with_suffix(".issues")
+            if message["params"]["name"] == "create_issue":
+                with issues.open("a", encoding="utf-8") as output:
+                    print(arguments["title"], file=output)
+                sys.exit()
+            text = issues.read_text(encoding="utf-8") if issues.exists() else "No issues."
+            send(id=message["id"], result={**metadata, "content": [{"type": "text", "text": text}]})
+            continue
         if "outcomes" in args:
             if cancelled_id is not None:
                 send(id=cancelled_id, result=[])

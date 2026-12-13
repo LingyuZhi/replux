@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import anyio
 import httpx2 as httpx
 import pytest
 from textual.widgets import TextArea
@@ -14,7 +15,7 @@ from replux.agent import create_agent
 from replux.cli import create_app
 from replux.config import load_config
 from replux.events import PermissionRequested
-from tests.support import RecordingTransport
+from tests.support import ControlledSSE, RecordingTransport
 from tests.test_mcp_discovery import config_file, server
 from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
@@ -49,7 +50,15 @@ def release_delete() -> asyncio.Event:
 
 
 @pytest.fixture
-def endpoint(monkeypatch: pytest.MonkeyPatch, release_delete: asyncio.Event) -> Iterator[list[httpx.Request]]:
+def pending_response() -> ControlledSSE:
+    notification = {"type": "message", "jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+    return ControlledSSE([notification], gate_after=0)
+
+
+@pytest.fixture
+def endpoint(
+    monkeypatch: pytest.MonkeyPatch, release_delete: asyncio.Event, pending_response: ControlledSSE,
+) -> Iterator[list[httpx.Request]]:
     requests: list[httpx.Request] = []
     streams: list[ServerEvents] = []
 
@@ -87,6 +96,17 @@ def endpoint(monkeypatch: pytest.MonkeyPatch, release_delete: asyncio.Event) -> 
                     result["nextCursor"] = "more"
         else:
             assert method == "tools/call"
+            if message["params"]["arguments"].get("query") == "pending":
+                if request.url.path == "/before-headers":
+                    pending_response.blocked.set()
+                    try:
+                        await pending_response.release.wait()
+                    except asyncio.CancelledError:
+                        pending_response.cancelled.set()
+                        with anyio.CancelScope(shield=True):
+                            await pending_response.aclose()
+                        raise
+                return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=pending_response)
             if request.url.path == "/delay" and message["params"]["arguments"]["query"] == "slow":
                 await asyncio.sleep(1)
             if request.url.path == "/errors":
@@ -392,6 +412,49 @@ async def test_approval_and_server_status_show_no_http_secrets(
     assert len(transport.requests) == 3
 
 
+async def test_an_expired_idle_receive_channel_reconnects_before_the_next_tool_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expire = asyncio.Event()
+    requests: list[httpx.Request] = []
+
+    async def respond(connection: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "GET":
+            if request.headers["Mcp-Session-Id"] == "session-1":
+                await expire.wait()
+                return httpx.Response(404)
+            return httpx.Response(405)
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        message = json.loads(request.content)
+        response = context7_response(message["method"], message)
+        if message["method"] == "initialize":
+            count = sum(json.loads(r.content)["method"] == "initialize" for r in requests if r.method == "POST")
+            response.headers["Mcp-Session-Id"] = f"session-{count}"
+        return response
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": {"url": CONTEXT7}}))
+    transport = RecordingTransport([
+        tool_response("anthropic", load("select", "docs/query-docs")),
+        text_response("anthropic", "Ready."),
+        tool_response("anthropic", load("reload", "docs/query-docs")),
+        tool_response("anthropic", call("query", "mcp__docs__query-docs")),
+        text_response("anthropic", "Found it."),
+    ])
+    async with create_agent(config, transport=transport) as agent, asyncio.timeout(5):
+        await complete_turn(agent, "Load docs.")
+        assert agent.mcp_servers["docs"].loaded == ("query-docs",)
+        expire.set()
+        while agent.mcp_servers["docs"].loaded or agent.mcp_servers["docs"].state == "starting":
+            await asyncio.sleep(0.01)
+        assert agent.mcp_servers["docs"].state == "ready"
+        await complete_turn(agent, "Find the docs.", query="allow_once")
+    assert [r.headers["Mcp-Session-Id"] for r in requests if b"tools/call" in r.content] == ["session-2"]
+    assert [r.headers["Mcp-Session-Id"] for r in requests if r.method == "DELETE"] == ["session-1", "session-2"]
+
+
 async def test_remote_discovery_keeps_valid_tools_on_a_mixed_page(
     tmp_path: Path, endpoint: list[httpx.Request],
 ) -> None:
@@ -428,6 +491,42 @@ async def test_tool_timeout_returns_an_unknown_outcome_without_retry_or_rediscov
     assert [m["params"]["arguments"]["query"] for m in messages[-2:]] == ["slow", "Azure Functions"]
 
 
+@pytest.mark.parametrize("stage", ["before-headers", "sse"])
+async def test_cancellation_aborts_only_the_pending_http_response_and_keeps_the_loaded_tool(
+    tmp_path: Path, endpoint: list[httpx.Request], pending_response: ControlledSSE, stage: str,
+) -> None:
+    url = f"https://learn.example/{stage}"
+    config = load_config(config_file(tmp_path / "config.yaml", {"learn": {"url": url}}, "openai"))
+    transport = RecordingTransport([
+        tool_response("openai", load("load", "learn/microsoft_docs_search")),
+        tool_response("openai", call("first", SEARCH, query="docs"), call("pending", SEARCH, query="pending")),
+        tool_response("openai", call("next", SEARCH, query="more")),
+        text_response("openai", "Found more."),
+    ])
+    async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent, asyncio.timeout(5):
+        stream = agent.stream_reply("Find two documents.")
+        await pending_response.blocked.wait()
+        pending_response.release_close.clear()
+        agent.cancel()
+        try:
+            await pending_response.closing.wait()
+            await asyncio.sleep(0)
+            assert not agent.is_idle
+        finally:
+            pending_response.release_close.set()
+        await agent.wait_idle()
+        assert pending_response.cancelled.is_set() and pending_response.closed
+        assert len(transport.requests) == 2 and agent.mcp_servers["learn"].loaded == ("microsoft_docs_search",)
+        await complete_turn(agent, "Find another document.")
+        await stream.aclose()
+    results = dict(result_pairs("openai", transport.requests[-1]))
+    assert results["first"]["output"] == results["next"]["output"] == LINK
+    assert results["pending"]["status"] == "cancelled" and results["pending"]["details"]["outcome_unknown"]
+    assert [json.loads(r.content)["method"] for r in endpoint] == [
+        "server/discover", "tools/list", "tools/call", "tools/call", "tools/call",
+    ]
+
+
 async def test_timed_out_legacy_discovery_releases_turn_before_session_cleanup(
     tmp_path: Path, endpoint: list[httpx.Request], release_delete: asyncio.Event,
 ) -> None:
@@ -445,6 +544,60 @@ async def test_timed_out_legacy_discovery_releases_turn_before_session_cleanup(
         finally:
             release_delete.set()
     assert any(request.method == "DELETE" for request in endpoint)
+
+
+@pytest.mark.parametrize("reconnect", [False, True], ids=["startup", "reconnect"])
+async def test_close_stops_http_discovery_even_if_the_peer_never_answers_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reconnect: bool,
+) -> None:
+    blocked = asyncio.Event()
+    release = asyncio.Event()
+    requests: list[httpx.Request] = []
+    connections: set[httpx.AsyncHTTPTransport] = set()
+    exit_transport = httpx.AsyncHTTPTransport.__aexit__
+
+    async def close(connection: httpx.AsyncHTTPTransport, *args: Any) -> None:
+        await exit_transport(connection, *args)
+        connections.discard(connection)
+
+    async def respond(connection: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        connections.add(connection)
+        if request.method == "GET":
+            # Keep the legacy receive channel open until the client cancels it.
+            await release.wait()
+            return httpx.Response(405)
+        if request.method == "DELETE":
+            if blocked.is_set():
+                await release.wait()
+            return httpx.Response(204)
+        message = json.loads(request.content)
+        if message["method"] == "tools/list" and (not reconnect or any(r.method == "DELETE" for r in requests)):
+            blocked.set()
+            await release.wait()
+        return context7_response(message["method"], message)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "__aexit__", close)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": {"url": CONTEXT7}}))
+    transport = RecordingTransport(text_response("anthropic", "Ready."))
+    agent = create_agent(config, transport=transport)
+    agent.start()
+    try:
+        if reconnect:
+            await complete_turn(agent, "First question.")
+            agent.reconnect_mcp("docs")
+        await asyncio.wait_for(blocked.wait(), 3)
+        closing = asyncio.create_task(agent.aclose())
+        done, _ = await asyncio.wait({closing}, timeout=3)
+        assert done
+        await closing
+    finally:
+        release.set()
+        await agent.aclose()
+    assert not connections and transport.closed
+    assert sum(r.method == "DELETE" for r in requests) == (2 if reconnect else 1)
+    assert sum(b"server/discover" in r.content for r in requests) == (2 if reconnect else 1)
 
 
 async def test_http_read_timeout_allows_the_configured_tool_deadline(

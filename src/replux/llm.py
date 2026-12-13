@@ -203,6 +203,10 @@ class LLMClient(ABC):
         """Current server status and discovered names, without credentials."""
         return {}
 
+    def reconnect_mcp(self, name: str) -> None:
+        """Start discovery again for one configured server while idle."""
+        raise ValueError(f"Unknown MCP server: {name}")
+
     @property
     @abstractmethod
     def mode(self) -> AgentMode:

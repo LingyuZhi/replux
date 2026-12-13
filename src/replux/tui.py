@@ -508,9 +508,15 @@ class RepluxApp(App[None]):
                     line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
                 lines.append(line)
             return "\n".join(lines)
-        if len(parts) != 3 or parts[1] != "tools":
-            return "Usage: /mcp or /mcp tools <server>"
+        if len(parts) != 3 or parts[1] not in {"tools", "reconnect"}:
+            return "Usage: /mcp, /mcp tools <server> or /mcp reconnect <server>"
         name = parts[2]
+        if parts[1] == "reconnect":
+            try:
+                self._agent.reconnect_mcp(name)
+            except ValueError as error:
+                return str(error)
+            return f"Reconnecting to {name}…"
         if name not in servers:
             return f"Unknown MCP server: {name}"
         status = servers[name]

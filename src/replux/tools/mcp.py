@@ -106,6 +106,7 @@ class MCPToolWrapper(RegisteredTool):
     def __init__(
         self, server: str, tool: MCPTool, session: ClientSession, directory: SessionDirectory,
         timeout_seconds: float, redact: Callable[[str], str], *, alias: str, plan_allowed: bool,
+        disconnected: Callable[[], None], response_closed: asyncio.Event | None,
     ) -> None:
         self.name = f"mcp__{server}__{alias}"
         self.directory = directory
@@ -116,6 +117,8 @@ class MCPToolWrapper(RegisteredTool):
         description = (tool.description or "").strip() or f"Call {tool.name} on {server}."
         self._definition = ToolDefinition(self.name, redact(description), tool.input_schema)
         self.session = session
+        self.disconnected = disconnected
+        self.response_closed = response_closed
         self.timeout_seconds = timeout_seconds
         self.redact = redact
         validator = input_validator_class(tool.input_schema)
@@ -161,6 +164,7 @@ class MCPToolWrapper(RegisteredTool):
         # server errors. Preserve explicit rejections, including custom -320xx codes.
         message = error.message
         if error.code == CONNECTION_CLOSED and (message == "Connection closed" or message.startswith("SSE stream ")):
+            self.disconnected()
             return _unknown_outcome("mcp_connection_error", "MCP connection closed.")
         if error.code == PARSE_ERROR and message.startswith((
             "Invalid JSON-RPC response.", "Failed to parse JSON response:", "Failed to parse SSE message:",
@@ -188,11 +192,13 @@ class MCPToolWrapper(RegisteredTool):
         try:
             async with deadline:
                 result = await self.session.call_tool(self.original_name, arguments=params, allow_input_required=True)
-        except TimeoutError:
-            if not deadline.expired():
+        except (TimeoutError, asyncio.CancelledError) as error:
+            if isinstance(error, TimeoutError) and not deadline.expired():
                 raise
-            return _unknown_outcome("timeout", "MCP call timed out.")
-        except asyncio.CancelledError:
+            if self.response_closed is not None:
+                await self.response_closed.wait()
+            if isinstance(error, TimeoutError):
+                return _unknown_outcome("timeout", "MCP call timed out.")
             return ToolResult("cancelled", "MCP call cancelled. Outcome unknown.", details={"outcome_unknown": True})
         except ResponseValidationError:
             return _unknown_outcome("mcp_protocol_error", "Invalid MCP tool response.")
@@ -260,7 +266,10 @@ class LoadMCPTools(Tool[LoadMCPToolsParams]):
     category = "read"
     params_model = LoadMCPToolsParams
 
-    def __init__(self, servers: dict[str, tuple[str, tuple[MCPToolWrapper, ...]]]) -> None:
+    def __init__(self) -> None:
+        self.replace_catalog({})
+
+    def replace_catalog(self, servers: dict[str, tuple[str, tuple[MCPToolWrapper, ...]]]) -> None:
         self.description, self.tools = _catalog(servers, read_only=False)
         self.plan_description, self._plan_tools = _catalog(servers, read_only=True)
 

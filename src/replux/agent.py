@@ -38,6 +38,7 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
+from replux.tools.base import RegisteredTool
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 
@@ -179,6 +180,12 @@ class Agent(LLMClient, Generic[ContextItem]):
     @property
     def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
         return self._mcp.statuses(read_only=self._mode == "plan") if self._mcp is not None else {}
+
+    def reconnect_mcp(self, name: str) -> None:
+        self._require_idle("Cancel the active Turn and wait for cleanup before using /mcp.")
+        if self._mcp is None:
+            raise ValueError(f"Unknown MCP server: {name}")
+        self._mcp.reconnect(name)
 
     def start(self) -> None:
         self._require_idle("A reply is already in progress.")
@@ -473,6 +480,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                             "Send a shorter request or reduce the conversation with /compact."
                         )
                     step += 1
+                    # A server can reconnect while the model is deciding or the user is approving.
+                    offered = self._tools.offered_tools(payload["tools"])
                     request = self._adapter.stream_response(**payload)
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
@@ -542,7 +551,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                 shown: set[str] = set()
                 stop: asyncio.CancelledError | GeneratorExit | None = None
                 try:
-                    offered = tuple(tool.name for tool in payload["tools"])
                     batch = self._run_batch(response.tool_calls, offered, results, durations, pending, classifier)
                     async with aclosing(batch) as tool_events:
                         async for tool_event in tool_events:
@@ -710,7 +718,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
-        offered: tuple[str, ...],
+        offered: dict[str, RegisteredTool],
         results: dict[str, ToolResult],
         durations: dict[str, float],
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
@@ -748,6 +756,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                             prepared = denied
                     elif decision.effect != "allow":
                         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
+                    if not isinstance(prepared, ToolResult):
+                        prepared = self._tools.unavailable(call.name, offered, read_only=self._mode == "plan") or prepared
             except asyncio.CancelledError:
                 reason = (
                     "Not run because the user cancelled while waiting for permission."

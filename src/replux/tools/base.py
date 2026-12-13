@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from functools import partial
 import json
@@ -215,7 +215,7 @@ class ToolRegistry:
 
     def __init__(self, session: SessionDirectory | None = None, *, root: Path | None = None) -> None:
         self._tools: dict[str, RegisteredTool] = {}
-        self._definitions: list[ToolDefinition] = []
+        self._definitions: dict[str, ToolDefinition] = {}
         self.session = session or SessionDirectory()
         self.root = root
 
@@ -237,14 +237,21 @@ class ToolRegistry:
         if tool.category not in get_args(ToolCategory):
             raise ValueError(f"Tool {tool.name} has an unknown category: {tool.category!r}.")
         self._tools[tool.name] = tool
-        self._definitions.append(definition)
+        self._definitions[tool.name] = definition
+
+    def unregister(self, name: str) -> None:
+        del self._tools[name]
+        del self._definitions[name]
 
     def get(self, name: str) -> RegisteredTool:
         return self._tools[name]
 
+    def offered_tools(self, definitions: Iterable[ToolDefinition]) -> dict[str, RegisteredTool]:
+        return {item.name: self._tools[item.name] for item in definitions}
+
     def definitions(self, *, read_only: bool = False) -> list[ToolDefinition]:
         visible = []
-        for item in self._definitions:
+        for item in self._definitions.values():
             tool = self._tools[item.name]
             if not tool.loaded or (read_only and not tool.plan_allowed):
                 continue
@@ -258,20 +265,29 @@ class ToolRegistry:
         tool = self._tools.get(name)
         return tool is not None and tool.category == "read" and tool.parallel_safe
 
-    async def prepare(
-        self, name: str, arguments: str, *, read_only: bool = False, offered: tuple[str, ...] | None = None,
-    ) -> PreparedToolCall | ToolResult:
-        """Validate without starting work; return a prepared call or a rejection."""
-        if offered is None:
-            offered = tuple(item.name for item in self.definitions(read_only=read_only))
+    def unavailable(
+        self, name: str, offered: dict[str, RegisteredTool], *, read_only: bool,
+    ) -> ToolResult | None:
         tool = self._tools.get(name)
         if tool is None:
             available = ", ".join(offered) or "none"
             return error_result("unknown_tool", f"Unknown tool: {name}. Available tools: {available}.")
-        # Mode restrictions go through prepare so built-ins still validate before refusing a call.
-        if name not in offered and (not read_only or tool.plan_allowed):
+        if offered.get(name) is not tool:
+            if read_only and not tool.plan_allowed:
+                # Unoffered built-ins validate arguments before refusing a call.
+                return tool.plan_denied() if name in offered else None
             return error_result("unknown_tool", f"{name} is unavailable in this Step. {tool.load_hint}")
-        return await tool.prepare(arguments, read_only=read_only)
+        return None
+
+    async def prepare(
+        self, name: str, arguments: str, *, read_only: bool = False, offered: dict[str, RegisteredTool] | None = None,
+    ) -> PreparedToolCall | ToolResult:
+        """Validate without starting work; return a prepared call or a rejection."""
+        if offered is None:
+            offered = self.offered_tools(self.definitions(read_only=read_only))
+        if rejection := self.unavailable(name, offered, read_only=read_only):
+            return rejection
+        return await self.get(name).prepare(arguments, read_only=read_only)
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""

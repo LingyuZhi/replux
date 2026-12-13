@@ -12,6 +12,7 @@ from replux.cli import create_app
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport
 from tests.test_mcp_discovery import catalog, config_file, records, server, wait_blocked
+from tests.test_mcp_reconnect import assert_processes_reaped
 from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.tui_support import screen_text
@@ -286,7 +287,58 @@ async def test_ctrl_c_keeps_the_draft_until_the_pending_mcp_call_is_cleaned_up(t
     assert check["params"]["arguments"] == {"query": "status"}
 
 
-async def test_mcp_tools_stays_in_the_prompt_during_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_manual_reconnect_after_initial_failure_is_local_and_idle_exit_reaps_both_servers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    docs, archive = tmp_path / "docs", tmp_path / "archive"
+    docs.with_suffix(".offline").touch()
+    path = config_file(tmp_path / "selected.yaml", {
+        "docs": server(docs, "pages", "gate"), "archive": server(archive),
+        "off": server(tmp_path / "disabled", enabled=False),
+    })
+    transport = RecordingTransport([text_response("anthropic", "First reply."), text_response("anthropic", "Done.")])
+    app = create_app(["--config", str(path)], transport=transport)
+    async with app.run_test(size=(110, 40)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "First question."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=4)
+        for command in ("/mcp", "/mcp reconnect off", "/mcp reconnect missing"):
+            prompt.text = command
+            await pilot.press("enter")
+        text = screen_text(app)
+        assert "docs (stdio) failed" in text and "protocol error" in text
+        assert "disabled: off" in text and "Unknown MCP server: missing" in text
+        assert sum("pid" in entry for entry in records(docs)) == 1
+        docs.with_suffix(".offline").unlink()
+        prompt.text = "/mcp reconnect docs"
+        await pilot.press("enter")
+        await wait_blocked(docs)
+        assert not prompt.text and len(transport.requests) == 1
+        docs.with_suffix(".release").touch()
+        prompt.text = "Second question."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=4)
+        prompt.text = "/mcp tools docs"
+        await pilot.press("enter")
+        assert "browse (not loaded)" in screen_text(app)
+        assert len(app.query(".user-message")) == 2
+        await pilot.press("ctrl+c")
+        assert not app.is_running
+    assert transport.closed and not (tmp_path / "disabled").exists()
+    first, second = transport.requests
+    assert b"docs/lookup" not in first.content and b"docs/browse" in second.content
+    assert b"First reply." in second.content and b"/mcp" not in second.content
+    for log, count in ((docs, 2), (archive, 1)):
+        assert records(log)[-1] == {"eof": True}
+        assert_processes_reaped(log, starts=count)
+
+
+@pytest.mark.parametrize("command", ["/mcp tools docs", "/mcp reconnect docs"])
+async def test_mcp_command_stays_in_the_prompt_during_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: str,
+) -> None:
     monkeypatch.chdir(tmp_path)
     path = config_file(tmp_path / "selected.yaml", {"docs": server(tmp_path / "docs")})
     pending = ControlledSSE(gate_after=0)
@@ -301,15 +353,16 @@ async def test_mcp_tools_stays_in_the_prompt_during_cleanup(tmp_path: Path, monk
             await asyncio.wait_for(pending.blocked.wait(), timeout=3)
             await pilot.press("ctrl+c")
             await asyncio.wait_for(pending.closing.wait(), timeout=3)
-            prompt.text = "/mcp tools docs"
+            prompt.text = command
             await pilot.press("enter")
             await pilot.pause()
-            assert prompt.text == "/mcp tools docs" and "Cancel the active Turn" in screen_text(app)
+            assert prompt.text == command and "Cancel the active Turn" in screen_text(app)
             assert "lookup (not loaded)" not in screen_text(app)
         finally:
             pending.release_close.set()
         await wait_for_cancellation(app)
         await pilot.press("enter")
         await pilot.pause()
-        assert not prompt.text and "lookup (not loaded)" in screen_text(app)
+        expected = "Reconnecting" if "reconnect" in command else "lookup (not loaded)"
+        assert not prompt.text and expected in screen_text(app)
     assert len(transport.requests) == 1
