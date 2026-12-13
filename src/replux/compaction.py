@@ -1,5 +1,6 @@
 """Instructions and output format for summarizing committed Steps."""
 
+from itertools import pairwise
 from pathlib import Path
 import re
 
@@ -75,22 +76,21 @@ def extract_summary(text: str, *, prefix: tuple[str, ...], current_request: str 
     if draft.rfind("<analysis>") > draft.rfind("</analysis>"):
         return None
     body = lines[start + 1:end]
-    content = [line.strip() for line in body if line.strip()]
-    if any(line.startswith(("<analysis>", "</analysis>")) for line in content):
+    if any(line.lstrip().startswith(("<analysis>", "</analysis>")) for line in body):
         return None
-    titles = [i for i, line in enumerate(content) if line in HEADINGS]
-    if tuple(content[i] for i in titles) != HEADINGS or titles[0] != 0:
+    titles = [i for i, line in enumerate(body) if line.strip() in HEADINGS]
+    if tuple(body[i].strip() for i in titles) != HEADINGS or any(line.strip() for line in body[:titles[0]]):
         return None
-    if any(i + 1 == len(content) or content[i + 1] in HEADINGS for i in titles):
-        return None
-    # Match complete entries in All User Messages, not phrases within a request.
-    first = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[5]) + 1
-    last = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[6])
-    messages = "\n".join(body[first:last])
-    for item in prefix:
-        if item.strip() in messages:
-            messages = re.sub(_quoted_entry(item) + r"\n?", "", messages)
-    if current_request:
-        messages = re.sub(_quoted_entry(current_request), "Current request follows.", messages)
-    body[first:last] = [messages if messages.strip() else "None"]
-    return "\n".join(body).strip()
+    summary: list[str] = []
+    for first, last in pairwise([*titles, len(body)]):
+        section = "\n".join(body[first + 1:last])
+        if not section.strip():
+            return None
+        # A summary may quote individual AGENTS.md files as separate entries.
+        for item in prefix:
+            if item.strip() in section:
+                section = re.sub(_quoted_entry(item) + r"\n?", "", section)
+        if current_request and first == titles[5]:
+            section = re.sub(_quoted_entry(current_request), "Current request follows.", section)
+        summary.extend((body[first], section if section.strip() else "None"))
+    return "\n".join(summary).strip()

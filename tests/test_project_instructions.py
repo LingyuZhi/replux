@@ -57,18 +57,44 @@ async def test_first_request_loads_instructions_from_nearest_directory_to_user_w
     assert results["parent"]["details"]["denied_by"] == "path_sandbox"
 
 
-async def test_a_linked_worktree_uses_its_own_root_and_does_not_load_visited_directories(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+@pytest.fixture
+def main_checkout(tmp_path: Path) -> Path:
     main = tmp_path / "main"
-    checkout = tmp_path / "checkout"
     subprocess.run(["git", "init", "-q", str(main)], check=True)
     subprocess.run(
         ["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
          "commit", "--allow-empty", "-qm", "Initial commit"], cwd=main, check=True,
     )
-    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(checkout)], cwd=main, check=True)
-    (main / "AGENTS.md").write_text("Main checkout.")
+    return main
+
+
+async def test_each_git_root_resolves_includes_from_the_declaring_file(
+    main_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", str(main_checkout), str(clone)], check=True)
+    for root in (main_checkout, clone):
+        monkeypatch.chdir(root)
+        docs = root / "docs"
+        docs.mkdir()
+        (root / "AGENTS.md").symlink_to("docs/base.md")
+        (docs / "base.md").write_text("@include checks.md")
+        (docs / "checks.md").write_text(f"Check {root.name}.")
+        (root / "checks.md").write_text("Wrong directory.")
+        transport = RecordingTransport(text_response("anthropic", "Ready."))
+        async with create_agent(provider_config(), transport=transport) as agent:
+            await complete_turn(agent, "Begin.")
+        _, instructions, *turn = json.loads(transport.requests[0].content)["messages"]
+        assert instructions["content"] == f"Check {root.name}."
+        assert turn == turn_input("Begin.")
+
+
+async def test_a_linked_worktree_uses_its_own_root_and_does_not_load_visited_directories(
+    main_checkout: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "checkout"
+    subprocess.run(["git", "worktree", "add", "-q", "--detach", str(checkout)], cwd=main_checkout, check=True)
+    (main_checkout / "AGENTS.md").write_text("Main checkout.")
     (checkout / "AGENTS.md").write_text("Linked checkout.")
     nested = checkout / "src" / "docs"
     nested.mkdir(parents=True)
@@ -181,6 +207,9 @@ async def test_compaction_keeps_the_original_instructions_once_until_the_next_se
     (tmp_path / "AGENTS.md").write_text("@include rules.md")
     rules = tmp_path / "rules.md"
     rules.write_text("Use the original rules.")
+    user = Path.home() / ".replux"
+    user.mkdir()
+    (user / "AGENTS.md").write_text("Keep replies short.")
     config = replace(provider_config(protocol), context_window=32_000)
     transport = RecordingTransport([text_response(protocol, OLD_REPLY * 3), text_response(protocol, "Recent.")])
     async with create_agent(config, transport=transport) as agent:
@@ -191,7 +220,10 @@ async def test_compaction_keeps_the_original_instructions_once_until_the_next_se
             transport.enqueue(tool_response(protocol, call("compact", "compact_context", focus="Keep API names.")))
         if source == "recovery":
             transport.enqueue(overflow(protocol))
-        echoed = RESPONSE.replace("6. All User Messages\n", '6. All User Messages\n- "Use the original rules."\n')
+        echoed = RESPONSE.replace("Keep the API stable.", "Keep replies short.\nKeep the API stable.")
+        echoed = echoed.replace(
+            "6. All User Messages\n", '6. All User Messages\n- "Use the original rules."\n- "Keep replies short."\n',
+        )
         transport.enqueue(text_response(protocol, echoed), text_response(protocol, "Done."))
         request = "文" * 25_600 if source == "auto" else "Continue."
         if source == "manual":
@@ -205,7 +237,7 @@ async def test_compaction_keeps_the_original_instructions_once_until_the_next_se
     field = "messages" if protocol == "anthropic" else "input"
     first, *_, summary, resumed = [json.loads(r.content) for r in transport.requests]
     prefix = first[field][:2]
-    assert prefix[1]["content"] == "Use the original rules."
+    assert prefix[1]["content"] == "Use the original rules.\n\nKeep replies short."
     assert summary[field][:2] == prefix
     assert "AGENTS.md" in summary[field][-1]["content"]
     assert resumed[field][:2] == prefix and resumed[field][2]["content"] == SUMMARY
@@ -217,7 +249,7 @@ async def test_compaction_keeps_the_original_instructions_once_until_the_next_se
     async with create_agent(config, transport=fresh) as agent:
         await complete_turn(agent, "Begin.")
     _, instructions, *turn = json.loads(fresh.requests[0].content)[field]
-    assert instructions["content"] == "Use the revised rules."
+    assert instructions["content"] == "Use the revised rules.\n\nKeep replies short."
     assert turn == turn_input("Begin.")
 
 

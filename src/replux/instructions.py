@@ -13,7 +13,8 @@ def _fenced_lines(text: str) -> set[int]:
     }
 
 
-def load_instructions(directory: Path, project_root: Path) -> tuple[str, tuple[str, ...]]:
+def load_instructions(directory: Path, project_root: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Return each expanded entry in priority order and any startup warnings."""
     directory = directory.resolve()
     if not directory.is_relative_to(project_root):
         project_root = directory
@@ -57,7 +58,7 @@ def load_instructions(directory: Path, project_root: Path) -> tuple[str, tuple[s
                 continue
             match = re.fullmatch(r"@include[ \t]+(\S+)", line.strip())
             if match:
-                body = expand(path.parent / match[1], root, (*parents, target))
+                body = expand(target.parent / match[1], root, (*parents, target))
                 if body and line.endswith("\n") and not body.endswith("\n"):
                     body += "\n"
                 lines[index] = body
@@ -70,4 +71,4 @@ def load_instructions(directory: Path, project_root: Path) -> tuple[str, tuple[s
         if base == project_root:
             break
     parts.append(expand(user_root / "AGENTS.md", user_root))
-    return "\n\n".join(part for part in parts if part.strip()), tuple(warnings)
+    return tuple(part for part in parts if part.strip()), tuple(warnings)

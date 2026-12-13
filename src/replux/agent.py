@@ -114,8 +114,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         instructions, self.startup_warnings = load_instructions(root, project_root)
         if instructions:
             environment += "\n\nThe next message contains AGENTS.md instructions, highest priority first."
-        self._prefix_text = (environment, instructions) if instructions else (environment,)
-        self._prefix = [adapter.user_message(text) for text in self._prefix_text]
+        self._prefix_text = (environment, *instructions)
+        self._prefix = [adapter.user_message(environment)]
+        if instructions:
+            self._prefix.append(adapter.user_message("\n\n".join(instructions)))
         self._context = self._prefix.copy()
         self._step_starts: list[int] = []
         self._committed_steps = 0
