@@ -15,7 +15,7 @@ from replux.tools import ToolRegistry, create_default_registry
 from replux.tools.run_command import RunCommandTool
 from tests.support import EXPECTED_STEP_LIMIT, RecordingTransport, provider_config
 from tests.test_context_budget import budgets
-from tests.test_mcp_results import LOOKUP, native_results, page_transport, result_config, screenshot
+from tests.test_mcp_results import LOOKUP, indexed_results, native_results, page_transport, result_config, screenshot
 from tests.test_mcp_tool_calls import call, load
 from tests.test_parallel_reads import ControlledRead
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
@@ -173,7 +173,10 @@ async def test_command_budget_reuses_the_log_and_keeps_exit_and_capture_facts(
         assert run["error_code"] == ("output_limit_exceeded" if limited else "command_failed")
         details = run["details"]
         log = Path(details["log_path"])
-        assert list(log.parent.iterdir()) == [log]
+        entry, = indexed_results(log)
+        assert entry["log_path"] == str(log) and entry["status"] == "error"
+        assert entry["error_code"] == run["error_code"] and entry["exit_code"] == details["exit_code"]
+        assert entry.get("log_contents") == ("captured prefix only" if limited else None)
         assert log.read_text(encoding="utf-8") == captured
         assert "omitted" in details and run["output"].endswith(captured.splitlines()[-1])
         assert details["side_effects"] == "kept"
@@ -218,7 +221,9 @@ async def test_mcp_budget_combines_redacted_text_and_distinct_data_and_reuses_th
         results = dict(result_pairs(protocol, transport.requests[-1]))
         assert results["page"] == page and results["all"]["details"]["path"] == str(saved)
         assert "metric-0543 0.120543" in results["row"]["output"]
-        assert list(saved.parent.iterdir()) == [saved]
+        entry, = indexed_results(saved)
+        assert entry["path"] == str(saved) and entry["error_code"] == "mcp_tool_error"
+        assert "secret-value" not in str(entry) and "metric-0543" not in str(entry)
     assert not saved.exists()
 
 
@@ -255,7 +260,8 @@ async def test_read_file_pages_through_one_long_json_line_without_copying_it(
             args = result["details"]["resume"]
             assert args == {"offset": 2, "limit": 1, "column": len(recovered) + 1}
         assert recovered == line and "0.1200543" in recovered
-        assert list(path.parent.iterdir()) == [path]
+        entry, = indexed_results(path)
+        assert entry["path"] == str(path) and "0.1200543" not in str(entry)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -287,7 +293,8 @@ async def test_read_file_can_page_past_50_kib_on_a_single_command_log_line(
         results = dict(result_pairs(protocol, transport.requests[-1]))
         assert results["first"]["details"]["resume"]["column"] == len(results["first"]["output"][2:]) + 1
         assert results["last"]["output"] == "1\t" + line[len(prefix):]
-        assert list(log.parent.iterdir()) == [log]
+        entry, = indexed_results(log)
+        assert entry["log_path"] == str(log) and "log_contents" not in entry
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -303,7 +310,8 @@ async def test_image_over_budget_reuses_only_the_original_and_respects_image_inp
         result = next(e.result for e in events if isinstance(e, ToolFinished) and e.call_id == "page")
         original, = [part.path for part in result.content if not isinstance(part, str)]
         assert original.read_bytes() == base64.b64decode(picture["data"])
-        assert list(original.parent.iterdir()) == [original]
+        entry, = indexed_results(original)
+        assert entry["image_paths"] == [str(original)] and picture["data"] not in str(entry)
         sent = native_results(transport.requests[-1])["page"]
         assert isinstance(sent, str) and str(original) in sent and picture["data"] not in sent
         assert ("budget" if image_input else "Image input is disabled") in sent
@@ -391,12 +399,13 @@ async def test_saved_read_and_search_preserve_only_the_selected_rows_and_limits(
             protocol, call("read", "read_file", path="metrics", offset=11, limit=100),
             call("search", "search_content", path="metrics", pattern="row-"),
         ),
+        tool_response(protocol, call("read", "read_file", path="metrics", offset=51, limit=100)),
         text_response(protocol, "Done."),
     ])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         events = await complete_turn(agent, "Read and search.")
-        originals = {e.call_id: e.result.output for e in events if isinstance(e, ToolFinished)}
-        read, search = [r["details"] for _, r in result_pairs(protocol, transport.requests[-1])]
+        originals = {e.call_id: e.result.output for e in events if isinstance(e, ToolFinished) and e.step == 1}
+        read, search, later = [r["details"] for _, r in result_pairs(protocol, transport.requests[-1])]
         assert read["truncated_by"] == "lines" and read["next_offset"] == 111
         assert search["truncated_by"] == "count" and search["count"] == 100
         assert "row-010" in originals["read"] and "row-009" not in originals["read"]
@@ -414,6 +423,13 @@ async def test_saved_read_and_search_preserve_only_the_selected_rows_and_limits(
         first_missing = 15 + len(page["output"].splitlines())
         assert page["details"]["resume"] == {"offset": first_missing, "limit": 100 - first_missing}
         assert "result_path" not in page["details"]
+        entries = indexed_results(Path(path), Path(search["result_path"]), Path(later["result_path"]))
+        assert [(e["step"], e["call"], e["call_id"], e["result_path"]) for e in entries] == [
+            (1, 1, "read", path), (1, 2, "search", search["result_path"]), (2, 1, "read", later["result_path"]),
+        ]
+        assert [e.get("truncated_by") for e in entries] == ["lines", "count", None]
+        assert [(e["start_line"], e["end_line"]) for e in entries[::2]] == [(11, 110), (51, 150)]
+        assert Path(entries[2]["result_path"]).read_text(encoding="utf-8").startswith("51\trow-050")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -448,6 +464,8 @@ async def test_next_turn_keeps_the_last_batch_even_without_a_follow_up_decision(
         assert (tmp_path / "saved").read_text(encoding="utf-8") == "written"
         path = Path(results["large"]["details"]["result_path"])
         assert path.read_text(encoding="utf-8") == "1\t" + "x" * 30000
+        entry, = indexed_results(path)
+        assert (entry["step"], entry["call"], entry["result_path"]) == (steps, 2, str(path))
         if reason == "cancelled":
             assert results["blocked"]["status"] == "cancelled" and results["later"]["status"] == "skipped"
             assert not (tmp_path / "later").exists()

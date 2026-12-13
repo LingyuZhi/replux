@@ -28,6 +28,13 @@ from tests.test_tool_batch import result_pairs
 LOOKUP = "mcp__docs__lookup"
 
 
+def indexed_results(path: Path, *others: Path) -> list[dict[str, Any]]:
+    """Check the exact set of saved files, including the single session index."""
+    index = path.with_name("results.jsonl")
+    assert set(path.parent.iterdir()) == {index, path, *others}
+    return [json.loads(line) for line in index.read_text(encoding="utf-8").splitlines()]
+
+
 def result_config(root: Path, protocol: str, *, image_input: bool = True, **results: object) -> ProviderConfig:
     (root / "docs.json").write_text(json.dumps(results), encoding="utf-8")
     docs = server(root / "docs", "results", env={"KEY": "secret-value"})
@@ -106,7 +113,10 @@ async def test_one_budget_for_text_and_data_and_read_back_in_same_turn(
         assert sent["status"] == result.status and sent.get("error_code") == result.error_code
         assert sent["output"] == "Reference" and "omitted" in sent["details"]
         assert sent["details"] == {**result.details, "omitted": sent["details"]["omitted"]}
-        assert list(path.parent.iterdir()) == [path]
+        entry, = indexed_results(path)
+        assert entry["path"] == str(path) and entry["tool"] == LOOKUP
+        assert entry["status"] == result.status and entry.get("error_code") == result.error_code
+        assert "truncated_by" not in entry and "last-known-entry" not in str(entry)
         assert "last-known-entry" in dict(result_pairs(protocol, final))["tail"]["output"]
     assert not path.parent.exists()
 
@@ -127,6 +137,8 @@ async def test_read_file_reaches_the_end_of_a_single_long_json_value(tmp_path: P
         await complete_turn(agent, "Read the rest.")
         assert "end-of-document" in dict(result_pairs("openai", transport.requests[-1]))["tail"]["output"]
         assert json.loads(Path(details["original_path"]).read_text(encoding="utf-8")) == document
+        entry, = indexed_results(Path(details["path"]), Path(details["original_path"]))
+        assert entry["path"] == details["path"] and entry["original_path"] == details["original_path"]
 
 
 @pytest.mark.parametrize("data", ["broken", "bm90IGFuIGltYWdl"])
@@ -210,6 +222,8 @@ async def test_screenshots_stay_with_their_call_in_order_across_turns(tmp_path: 
         originals = [part.path for part in result.content if not isinstance(part, str)]
         assert [p.read_bytes() for p in originals] == [base64.b64decode(item["data"]) for item in (wide, small)]
         assert all(str(p) in text for p in originals)
+        entry, = indexed_results(*originals)
+        assert entry["image_paths"] == [str(p) for p in originals] and "Project report" not in str(entry)
     assert all(not p.parent.exists() for p in originals)
 
 
@@ -328,6 +342,8 @@ async def test_tool_details_show_only_recorded_preview_and_original_metadata(tmp
         original, = path.parent.glob("*.png")
         raw = base64.b64decode(picture["data"])
         assert original.read_bytes() == raw and "outside the preview" in path.read_text(encoding="utf-8")
+        entry, = indexed_results(path, original)
+        assert entry["path"] == str(path) and entry["image_paths"] == [str(original)]
         path.write_text("Changed after execution.", encoding="utf-8")
         await pilot.click(view.query_one(".tool-heading"))
         assert view.query_one(".tool-details").display

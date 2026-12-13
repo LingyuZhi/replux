@@ -1,6 +1,6 @@
 """Limit one Tool Batch before it enters the Conversation Context."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -13,6 +13,10 @@ from replux.tools.read_file import resume_read
 from replux.tools.session import SessionDirectory
 
 
+def _image_paths(result: ToolResult) -> list[str]:
+    return [str(part.path) for part in result.content if isinstance(part, ToolImage)]
+
+
 def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, image_input: bool) -> ToolResult:
     details = dict(result.details)
     if result.log is not None:
@@ -21,7 +25,7 @@ def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, imag
         return replace(result, output=output, details=details)
     text = result.output
     if result.has_images:
-        details["image_paths"] = [str(part.path) for part in result.content if isinstance(part, ToolImage)]
+        details["image_paths"] = _image_paths(result)
         if image_input:
             details["omitted"] = "images not sent due to the tool result budget"
         else:
@@ -111,10 +115,41 @@ def _blocks(items: list[ContextItem]) -> Sequence[object]:
     return items
 
 
+def result_index_entries(
+    selected: Sequence[tuple[ToolCall, ToolResult]], *, turn_id: int, step: int,
+) -> Iterator[dict[str, object]]:
+    """Describe saved files in call order, excluding arguments, output and ordinary project paths."""
+    for position, (call, result) in enumerate(selected, 1):
+        details = result.details
+        if result.log is not None:
+            # The command preview can be shorter than the log even without a capture limit.
+            files: dict[str, object] = {"log_path": result.log.path, "exit_code": details["exit_code"]}
+            if "log_contents" in details:
+                files["log_contents"] = details["log_contents"]
+        elif "result_path" in details:
+            keys = ("result_path", "start_line", "end_line", "column", "truncated_by")
+            files = {key: details[key] for key in keys if key in details}
+        elif call.name.startswith("mcp__"):
+            files = {key: details[key] for key in ("path", "original_path", "image_paths") if key in details}
+            if result.has_images:
+                files["image_paths"] = _image_paths(result)
+            if not files:
+                continue
+        else:
+            continue
+        entry: dict[str, object] = {
+            "turn": turn_id, "step": step, "call": position, "call_id": call.id,
+            "tool": call.name, "status": result.status, **files,
+        }
+        if result.error_code:
+            entry["error_code"] = result.error_code
+        yield entry
+
+
 def budget_tool_results(
     adapter: ProtocolAdapter[ContextItem], history: list[ContextItem], paired: Sequence[tuple[ToolCall, ToolResult]],
     session: SessionDirectory, window: int,
-) -> list[ContextItem]:
+) -> list[tuple[ToolCall, ToolResult]]:
     single = min(window // 16, 8000)
     batch = min(window // 8, 16_000)
     target = min(single // 8, 1000)
@@ -169,4 +204,4 @@ def budget_tool_results(
         if total <= batch:
             break
         show(index, sizes[index] - (total - batch))
-    return adapter.tool_results(selected)
+    return selected

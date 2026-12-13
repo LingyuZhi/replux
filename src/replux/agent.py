@@ -15,7 +15,7 @@ from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
-from replux.compaction import BOUNDARY, extract_summary, summary_prompt
+from replux.compaction import compaction_boundary, extract_summary, summary_prompt
 from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
 from replux.context_budget import ContextBudget, message_tokens
 from replux.environment import session_environment
@@ -35,7 +35,7 @@ from replux.permissions import (
     validate_permission_resolution,
 )
 from replux.permissions.classifier import AutoClassifier
-from replux.tool_budget import budget_tool_results
+from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
@@ -236,7 +236,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         summary = extract_summary(response.text, current_request=request.user_input if request else None)
         if summary is None:
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
-        candidate = [self._context[0], self._adapter.user_message(summary), self._adapter.user_message(BOUNDARY)]
+        boundary = compaction_boundary(self._tools.session.result_index)
+        candidate = [self._context[0], self._adapter.user_message(summary), self._adapter.user_message(boundary)]
         if self._latest_plan is not None and self._latest_plan.step <= self._committed_steps - len(recent):
             candidate.extend(self._latest_plan.items)
         if request is not None:
@@ -373,10 +374,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
             pending_steps: list[list[ContextItem]] = []
+            pending_entries: list[dict[str, object]] = []
             committed = False
 
             def commit_steps() -> None:
                 nonlocal committed
+                self._tools.session.append_results(pending_entries)
+                pending_entries.clear()
                 if not committed:
                     self._latest_request = _PinnedMessages(
                         self._committed_steps + 1, self._request_messages(user_input), user_input,
@@ -460,9 +464,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                             results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
 
                 paired = [(call, results[call.id]) for call in response.tool_calls]
-                current.extend(budget_tool_results(
+                selected = budget_tool_results(
                     self._adapter, self._context, paired, self._tools.session, self._active_budget.context_window,
-                ))
+                )
+                current.extend(self._adapter.tool_results(selected))
+                pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=step))
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
                 if committed or durations or (stop is None and step == MAX_STEPS):

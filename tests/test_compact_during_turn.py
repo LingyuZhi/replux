@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import aclosing
+from dataclasses import replace
 import json
 from pathlib import Path
 
@@ -178,7 +179,9 @@ async def test_rejected_step_counts_toward_the_budget_but_stays_pending(
         text_response(protocol, OLD_REPLY), text_response(protocol, "Recent."), denied,
         text_response(protocol, RESPONSE), answer, text_response(protocol, "Next."),
     ])
-    async with create_agent(provider_config(protocol), transport=transport) as agent:
+    # Force the rejection itself to be saved before the next decision.
+    config = replace(provider_config(protocol), context_window=1024)
+    async with create_agent(config, transport=transport) as agent:
         await complete_turn(agent, "Review.")
         await complete_turn(agent, "Check.")
         agent.switch_mode("plan")
@@ -195,10 +198,14 @@ async def test_rejected_step_counts_toward_the_budget_but_stays_pending(
         [result] = [e for e in events if isinstance(e, CompactionFinished)]
         assert result.reason == "completed"
         assert events[-1] == TurnFinished("cancelled" if cancel else "completed", turn_id=3, step=2)
+        rejection = dict(result_pairs(protocol, transport.requests[-1]))["blocked"]
+        saved = Path(rejection["details"]["result_path"])
+        assert saved.with_name("results.jsonl").exists() == (not cancel)
         await complete_turn(agent, "Next task.")
     _, _, _, summary, resumed, following = transport.requests
     assert task.encode() not in summary.content and not result_pairs(protocol, summary)
     assert b"Plan Mode is active" not in summary.content and not (tmp_path / "notes").exists()
+    assert b"results.jsonl" not in resumed.content
     assert budgets(json.loads(resumed.content))[-1][0] == result.after_tokens
     assert resumed.content.count(task.encode()) == resumed.content.count(b"Plan Mode is active") == 1
     assert b"tool-signature" not in resumed.content and b"opaque-offline-data" not in resumed.content

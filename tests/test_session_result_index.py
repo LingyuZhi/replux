@@ -1,0 +1,109 @@
+"""Recover saved Tool Results after compaction through the Agent's read_file tool."""
+
+from dataclasses import replace
+import json
+from pathlib import Path
+
+import pytest
+
+from replux.agent import create_agent
+from replux.events import CompactionFinished, ToolFinished
+from tests.support import RecordingTransport, provider_config
+from tests.test_manual_compaction import OLD_REPLY, RESPONSE
+from tests.test_mcp_results import indexed_results
+from tests.test_mcp_tool_calls import call
+from tests.test_permission_acceptance import complete_turn, text_response, tool_response
+from tests.test_tool_batch import read_call, result_pairs
+from tests.test_write_file import write_call
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_read_the_original_log_after_two_compactions_without_rerunning_the_command(
+    protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    metrics = tmp_path / "metrics"
+    data = "start\nloss=0.1200542\nloss=0.1200543\nfinished\n"
+    metrics.write_text(data, encoding="utf-8")
+    command = call("measure", "run_command", command="echo ran >> runs; cat metrics", tail_lines=1)
+    transport = RecordingTransport([
+        text_response(protocol, OLD_REPLY * 3),
+        tool_response(protocol, command), text_response(protocol, "Collected measurements."),
+        text_response(protocol, RESPONSE), text_response(protocol, "Review ready."),
+        text_response(protocol, RESPONSE), text_response(protocol, "Checking the log."),
+    ])
+    config = replace(provider_config(protocol), context_window=32_000)
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Review the experiment.")
+        await complete_turn(agent, "Run the measurements.", measure="allow_once")
+        _, preview = result_pairs(protocol, transport.requests[-1])[0]
+        assert "finished" in preview["output"] and "loss=" not in preview["output"]
+        log = Path(preview["details"]["log_path"])
+        for prompt in ("Review the results.", "Verify the second loss value."):
+            assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
+            await complete_turn(agent, prompt)
+
+        first, second = transport.requests[4], transport.requests[6]
+        assert result_pairs(protocol, first) == [("measure", preview)]
+        assert not result_pairs(protocol, second) and str(log) not in second.content.decode()
+        field = "messages" if protocol == "anthropic" else "input"
+        boundary = json.loads(second.content)[field][2]["content"]
+        assert "read_file" in boundary and "index" in boundary
+        index = Path(boundary.splitlines()[-1])
+        assert index.is_file() and index.parent == log.parent
+        assert str(index) in first.content.decode() and second.content.decode().count(str(index)) == 1
+        assert not any(b"loss=" in request.content for request in transport.requests)
+
+        transport.enqueue(tool_response(protocol, read_call("index", str(index))), text_response(protocol, "Found it."))
+        await complete_turn(agent, "Find the original log.")
+        _, listing = result_pairs(protocol, transport.requests[-1])[-1]
+        entry = json.loads(listing["output"].split("\t", 1)[1])
+        assert (entry["turn"], entry["step"], entry["call"], entry["call_id"]) == (2, 1, 1, "measure")
+        assert entry["tool"] == "run_command" and entry["status"] == "success"
+        path = entry["log_path"]
+        assert Path(path) == log and log.read_text(encoding="utf-8") == data
+        offset = 1
+        for page in ("first", "second"):
+            transport.enqueue(
+                tool_response(protocol, call(page, "read_file", path=path, offset=offset, limit=2)),
+                text_response(protocol, "Read."),
+            )
+            await complete_turn(agent, "Read the next page.")
+            _, result = result_pairs(protocol, transport.requests[-1])[-1]
+            if page == "first":
+                offset = result["details"]["next_offset"]
+        assert result["output"] == "3\tloss=0.1200543\n4\tfinished"
+        assert indexed_results(log) == [entry]
+    assert not index.parent.exists()
+    assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
+    assert metrics.read_text(encoding="utf-8") == data
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_short_command_logs_have_a_read_only_index_subject_to_permissions(
+    protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes").write_text("Example", encoding="utf-8")
+    transport = RecordingTransport([
+        tool_response(protocol, read_call("notes", "notes"), call("run", "run_command", command="printf 0.125")),
+        text_response(protocol, "Measured."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = await complete_turn(agent, "Check the value.", run="allow_once")
+        run = next(e.result for e in events if isinstance(e, ToolFinished) and e.call_id == "run")
+        assert run.log is not None and "log_path" not in run.details
+        entry, = indexed_results(Path(run.log.path))
+        assert entry["call"] == 2 and entry["log_path"] == run.log.path and "0.125" not in str(entry)
+
+        index = Path(run.log.path).with_name("results.jsonl")
+        agent.switch_permission_mode("strict")
+        transport.enqueue(
+            tool_response(protocol, read_call("inspect", str(index)), write_call("overwrite", str(index), "changed")),
+            text_response(protocol, "Read only."),
+        )
+        await complete_turn(agent, "Check index access.", inspect="allow_once")
+        read, write = [result for _, result in result_pairs(protocol, transport.requests[-1])[-2:]]
+        assert read["status"] == "success" and run.log.path in read["output"]
+        assert write["error_code"] == "permission_denied" and write["details"]["denied_by"] == "path_sandbox"
+        assert json.loads(index.read_text(encoding="utf-8")) == entry

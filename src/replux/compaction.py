@@ -1,5 +1,6 @@
 """Instructions and output format for summarizing committed Steps."""
 
+from pathlib import Path
 import re
 
 
@@ -15,10 +16,19 @@ HEADINGS = (
     "9. Next Step",
 )
 
-BOUNDARY = (
-    "The summary above covers earlier Steps. The following messages resume the conversation. "
-    "For code details, re-read files before making changes. Verify tool data against the original files."
-)
+
+def compaction_boundary(result_index: Path | None) -> str:
+    message = (
+        "The summary above covers earlier Steps. The following messages resume the conversation. "
+        "For code details, re-read files before making changes. Verify tool data against the original files."
+    )
+    if result_index is not None:
+        message += (
+            " Use read_file on the session result index below to find a call by Turn and Step. "
+            "Page through the listed text files with offset and limit.\n"
+            f"{result_index}"
+        )
+    return message
 
 
 def summary_prompt(focus: str, *, resume_request: bool = False) -> str:
