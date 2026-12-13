@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 
 TurnReason = Literal["completed", "step_limit", "cancelled", "failed"]
-CompactionSource = Literal["manual", "model", "auto"]
+CompactionSource = Literal["manual", "model", "auto", "recovery"]
 
 
 @dataclass(frozen=True, kw_only=True)

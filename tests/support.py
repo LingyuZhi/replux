@@ -3,7 +3,7 @@
 import asyncio
 from abc import abstractmethod
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 import json
@@ -487,22 +487,25 @@ class ControlledSSE(httpx.AsyncByteStream):
 
 
 class RecordingTransport(httpx.MockTransport):
-    def __init__(self, stream: ControlledSSE | list[ControlledSSE], status_code: int = 200) -> None:
+    def __init__(self, stream: ControlledSSE | Sequence[ControlledSSE | httpx.Response], status_code: int = 200) -> None:
         self.requests: list[httpx.Request] = []
         self.closed = False
-        self._streams = deque(stream if isinstance(stream, list) else [stream])
+        self._streams = deque([stream] if isinstance(stream, ControlledSSE) else stream)
 
         def respond(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
+            response = self._streams.popleft()
+            if isinstance(response, httpx.Response):
+                return response
             return httpx.Response(
                 status_code,
                 headers={"content-type": "text/event-stream"},
-                stream=self._streams.popleft(),
+                stream=response,
             )
 
         super().__init__(respond)
 
-    def enqueue(self, *streams: ControlledSSE) -> None:
+    def enqueue(self, *streams: ControlledSSE | httpx.Response) -> None:
         """Script later responses once an earlier Turn has produced its results."""
         self._streams.extend(streams)
 

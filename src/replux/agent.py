@@ -22,11 +22,11 @@ from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
-    MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished, ToolStarted,
+    MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
     TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.llm import (
-    AgentMode, AnthropicAdapter, ContextItem, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
+    AgentMode, AnthropicAdapter, ContextItem, InputTooLongError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
 from replux.permissions import (
@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
 MAX_STEPS = 60
 MAX_PARALLEL_READS = 4
+NO_OLDER_STEPS = "No older Steps to compact."
+COMPACTION_PAUSED = "Auto-Compact and model-initiated compaction are paused. Use /compact to try again."
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._retained_step_count = 0
         self._compact_focus: str | None = None
         self._compacting = False
+        self._compaction_failures = 0
         self._active_budget: ContextBudget | None = None
         self._turn_id = 0
         self._hitl_lock = asyncio.Lock()
@@ -214,6 +217,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._compact_focus = focus
         return True
 
+    @property
+    def _compaction_paused(self) -> bool:
+        return self._compaction_failures >= 3
+
     def _recent_steps(self, *, early: bool) -> deque[list[ContextItem]]:
         """Return the retained suffix, or an empty deque when there is no older prefix."""
         if len(self._step_starts) <= max(1, self._retained_step_count):
@@ -228,7 +235,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return recent
             recent.appendleft(step)
             end = start
-        # Only a user or model request can shorten a suffix that fits in full.
+        # Only Auto-Compact leaves the entire suffix alone when it fits the retention target.
         return deque([recent[-1]]) if early else deque()
 
     def _apply_summary(
@@ -263,22 +270,41 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _compact_events(
         self, final_events: deque[AgentEvent], pending: _PendingInput[ContextItem] | None = None, *,
-        turn_id: int | None = None, step: int | None = None, model_focus: str = "",
+        turn_id: int | None = None, step: int | None = None, model_focus: str = "", source: CompactionSource = "manual",
     ) -> AsyncGenerator[AgentEvent, None]:
+        paused = self._compaction_paused and source != "manual"
+        recent = deque() if paused else self._recent_steps(early=source != "auto")
+        if source == "auto" and not recent:
+            return
+        if source == "recovery" and not recent:
+            if self._compact_focus is not None:
+                self._compact_focus = None
+                final_events.append(CompactionFinished("skipped", NO_OLDER_STEPS, turn_id=turn_id, step=step))
+            raise LLMError(f"The input exceeds the context window. {NO_OLDER_STEPS} Send a shorter request.")
+        if source in {"auto", "recovery"} and pending is not None and pending.messages:
+            # Even dropping all history cannot shrink the new request and environment.
+            _, minimum = self._step_input(pending, history=self._context[:1])
+            if minimum.input_tokens >= minimum.context_window:
+                raise LLMError("This request alone fills the context window. Send a shorter request.")
+
         focus = self._compact_focus
-        source: CompactionSource = "manual" if focus is not None else "model" if model_focus else "auto"
         self._compacting = True
         result = CompactionFinished("cancelled")
         try:
-            recent = self._recent_steps(early=source != "auto")
             if not recent:
-                if source == "auto":
-                    return
-                result = CompactionFinished("skipped", "No older Steps to compact.")
+                result = CompactionFinished("skipped", COMPACTION_PAUSED if paused else NO_OLDER_STEPS)
             else:
                 yield CompactionStarted(source, turn_id=turn_id, step=step)
                 next_input = pending or _PendingInput([], self._request_messages(""))
-                usage, result = await self._summarize(focus or "", model_focus, next_input, recent)
+                usage, result = await self._summarize(
+                    focus or "", "" if self._compaction_paused else model_focus, next_input, recent,
+                )
+                if result.reason == "completed":
+                    self._compaction_failures = 0
+                elif result.reason == "failed":
+                    self._compaction_failures += 1
+                    if self._compaction_paused:
+                        result = replace(result, detail=f"{result.detail} {COMPACTION_PAUSED}")
                 if usage is not None:
                     yield replace(usage, turn_id=turn_id, step=step)
         except (asyncio.CancelledError, GeneratorExit):
@@ -300,6 +326,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             yield replace(result, source=source, turn_id=turn_id, step=step)
             if result.reason == "cancelled":
                 raise asyncio.CancelledError
+            if source == "recovery" and result.reason != "completed":
+                raise LLMError("Context window recovery could not shorten the input. Send a shorter request.")
 
     async def _summarize(
         self, focus: str, model_focus: str, pending: _PendingInput[ContextItem], recent: deque[list[ContextItem]],
@@ -380,6 +408,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
     ) -> AsyncGenerator[AgentEvent, None]:
         step = 0
+        rejected_step: int | None = None
         reason: TurnReason = "step_limit"
         pending_usage: StepCacheUsage | None = None
         classifier = AutoClassifier(user_input, self._adapter.classifier_text)
@@ -415,14 +444,26 @@ class Agent(LLMClient, Generic[ContextItem]):
 
             while step < MAX_STEPS:
                 response: ModelResponse[ContextItem] | None = None
+                replied = False
                 try:
                     payload, self._active_budget = self._step_input(next_input)
-                    if self._active_budget.should_compact or model_focus or (step and self._compact_focus is not None):
+                    source: CompactionSource | None = None
+                    if step == rejected_step:
+                        source = "recovery"
+                    elif self._compact_focus is not None and (step or self._active_budget.should_compact):
+                        source = "manual"
+                    elif model_focus:
+                        source = "model"
+                    elif self._active_budget.should_compact:
+                        source = "auto"
+                    if source is not None:
                         async with aclosing(self._compact_events(
-                            final_events, next_input, turn_id=turn_id, step=step or None, model_focus=model_focus,
+                            final_events, next_input, turn_id=turn_id, step=step or None,
+                            model_focus=model_focus, source=source,
                         )) as compaction:
                             async for progress in compaction:
                                 yield progress
+                        model_focus = ""
                         if self._active_budget is None:
                             payload, self._active_budget = self._step_input(next_input)
                     if self._active_budget.input_tokens >= self._active_budget.context_window:
@@ -432,10 +473,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                             "Send a shorter request or reduce the conversation with /compact."
                         )
                     step += 1
-                    # Only the new budget feedback and messages belong to this Step.
-                    current = payload["context"][-1 - len(next_input.messages):]
-                    next_input.steps.append(current)
-                    next_input.messages.clear()
                     request = self._adapter.stream_response(**payload)
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
@@ -446,9 +483,23 @@ class Agent(LLMClient, Generic[ContextItem]):
                             elif isinstance(event, StepCacheUsage):
                                 pending_usage = replace(event, turn_id=turn_id, step=step)
                             else:
+                                if isinstance(event, TextDelta) and event.text:
+                                    replied = True
                                 yield replace(event, turn_id=turn_id, step=step)
                     assert response is not None
                 except LLMError as error:
+                    if isinstance(error, InputTooLongError):
+                        if rejected_step is not None:
+                            error = InputTooLongError(
+                                "The input still exceeds the context window after compaction. Send a shorter request.",
+                                status_code=error.status_code,
+                            )
+                        elif not replied and not self._compaction_paused and step < MAX_STEPS:
+                            assert pending_usage is not None
+                            rejected_step = step
+                            usage, pending_usage = pending_usage, None
+                            yield usage
+                            continue
                     reason = "failed"
                     try:
                         if pending_usage is not None:
@@ -457,6 +508,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                         pending_usage = None
                         final_events.append(AgentFailed(error, turn_id=turn_id, step=step))
                     break
+                # Rejected decisions consume a Step but add no messages or budget feedback.
+                current = payload["context"][-1 - len(next_input.messages):]
+                next_input.steps.append(current)
+                next_input.messages.clear()
                 current.extend(response.context_items)
                 if not response.tool_calls:
                     # Commit only the complete native response, before publishing it.

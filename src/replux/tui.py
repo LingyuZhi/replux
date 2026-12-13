@@ -675,7 +675,8 @@ class RepluxApp(App[None]):
             return
         self._show_activity("Working…")
         if event.reason == "completed":
-            message = f"Context compacted ({event.source}) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
+            source = "overflow recovery" if event.source == "recovery" else event.source
+            message = f"Context compacted ({source}) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
         elif event.reason == "cancelled":
             message = "Compaction cancelled."
         else:

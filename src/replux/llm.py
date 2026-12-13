@@ -96,6 +96,10 @@ class NetworkError(LLMError):
     """The connection failed or a network operation timed out."""
 
 
+class InputTooLongError(LLMError):
+    """The service explicitly rejected the input for exceeding its context window."""
+
+
 class IncompleteReplyError(LLMError):
     """The stream ended without a supported, complete reply."""
 
@@ -114,13 +118,14 @@ def _request_error(
     response = getattr(error, "response", None)
     return _response_error(
         status_code=status_code, code=code if isinstance(code, str) else None,
+        server_message=details.get("message") if isinstance(details, dict) else None,
         retry_after=response.headers.get("retry-after") if response is not None else None,
         thinking=thinking,
     )
 
 
 def _response_error(
-    *, status_code: int | None, code: str | None = None,
+    *, status_code: int | None, code: str | None = None, server_message: str | None = None,
     retry_after: str | None = None, thinking: bool = False,
 ) -> LLMError:
     # Interpret known codes, but never display server bodies or invent HTTP status.
@@ -128,6 +133,17 @@ def _response_error(
         return AuthenticationError("Authentication failed. Check api_key.", status_code=status_code)
     if status_code == 429 or code in {"rate_limit_error", "rate_limit_exceeded"}:
         return RateLimitError("Rate limit reached. Try again later.", status_code=status_code, retry_after=retry_after)
+    if status_code in {200, 400} and (
+        code == "context_length_exceeded"
+        or (
+            code == "invalid_request_error" and isinstance(server_message, str)
+            and server_message.lower().startswith(("prompt is too long", "context too long"))
+        )
+    ):
+        return InputTooLongError(
+            "The input exceeds the model's context window. Send a shorter request or use /compact.",
+            status_code=status_code,
+        )
     if status_code == 400:
         message = (
             "The model rejected the request. Check the thinking configuration and other request parameters." if thinking
@@ -699,11 +715,11 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                     elif event.type == "response.incomplete":
                         raise IncompleteReplyError("Reply incomplete: the output limit was reached or the response was interrupted.")
                     elif event.type in {"response.failed", "error"}:
-                        code = event.code if event.type == "error" else (
-                            event.response.error.code if event.response.error is not None else None
-                        )
+                        failure = event if event.type == "error" else event.response.error
                         raise _response_error(
-                            status_code=stream.response.status_code, code=code,
+                            status_code=stream.response.status_code,
+                            code=failure.code if failure is not None else None,
+                            server_message=failure.message if failure is not None else None,
                             retry_after=stream.response.headers.get("retry-after"),
                         )
                     elif event.type in {"response.output_item.added", "response.output_item.done"}:
