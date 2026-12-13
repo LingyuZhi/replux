@@ -417,7 +417,7 @@ class RepluxApp(App[None]):
         self._model = model
         self._generating = False
         self._cancelling = False
-        self._reply_task: asyncio.Task[None] | None = None
+        self._activity_task: asyncio.Task[None] | None = None
         self._permission_panel: PermissionPanel | None = None
 
     def compose(self) -> ComposeResult:
@@ -619,27 +619,27 @@ class RepluxApp(App[None]):
         if not self._cancelling and self._permission_panel is None:
             self.query_one(TurnActivity).show_action(action)
 
-    @work(name="reply", description="Show Agent activity")
+    @work(name="request", description="Show Agent activity")
     async def _run_request(self, text: str, *, compact: bool = False) -> None:
-        activity_task = self._show_compaction(text) if compact else self._show_reply(text)
-        reply = self._reply_task = asyncio.create_task(activity_task)
+        operation = self._show_compaction(text) if compact else self._show_reply(text)
+        task = self._activity_task = asyncio.create_task(operation)
         try:
-            await asyncio.shield(reply)
+            await asyncio.shield(task)
         except asyncio.CancelledError:
             # Textual also cancels workers on exit. Forward cancellation once so
             # exiting during an existing cancellation cannot interrupt cleanup.
             self._agent.cancel()
-            if not reply.cancelling():
-                reply.cancel()
-            while not reply.done():
+            if not task.cancelling():
+                task.cancel()
+            while not task.done():
                 try:
-                    await asyncio.shield(reply)
+                    await asyncio.shield(task)
                 except asyncio.CancelledError:
                     pass
-            reply.result()
+            task.result()
             raise
         finally:
-            self._reply_task = None
+            self._activity_task = None
             self._generating = False
             self._cancelling = False
             if self.is_running:

@@ -55,7 +55,7 @@ class _PendingPermission:
 
 
 class Agent(LLMClient, Generic[ContextItem]):
-    """Own one Conversation Context, its mode, and its active Turn.
+    """Own one Conversation Context, its mode, and its active Turn or compaction.
 
     Each Turn runs in its own task, for up to 60 model requests including its final text response.
     """
@@ -71,7 +71,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> None:
         self._adapter = adapter
         self._tools = tools
-        self._turn: TurnEvents | None = None
+        self._active_stream: TurnEvents | None = None
         self._streams: WeakSet[TurnEvents] = WeakSet()
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
@@ -102,8 +102,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             raise RuntimeError("The Agent is closed.")
         if not self.is_idle:
             raise RuntimeError(busy_message)
-        if self._turn is not None:
-            self._turn.raise_if_failed()
+        if self._active_stream is not None:
+            self._active_stream.raise_if_failed()
 
     @property
     def mode(self) -> AgentMode:
@@ -145,7 +145,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     @property
     def is_idle(self) -> bool:
-        return not self._closed and (self._turn is None or self._turn.done)
+        return not self._closed and (self._active_stream is None or self._active_stream.done)
 
     @property
     def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
@@ -164,15 +164,16 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.start()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
-        self._turn = TurnEvents(self._reply_events(user_input, self._turn_id, final_events), final_events=final_events)
-        self._streams.add(self._turn)
-        return self._turn
+        events = self._reply_events(user_input, self._turn_id, final_events)
+        self._active_stream = TurnEvents(events, final_events=final_events)
+        self._streams.add(self._active_stream)
+        return self._active_stream
 
     def compact(self, focus: str = "") -> TurnEvents:
         self._require_idle("Wait for the active Turn to finish before compacting.")
-        self._turn = TurnEvents(self._compact_events(focus))
-        self._streams.add(self._turn)
-        return self._turn
+        self._active_stream = TurnEvents(self._compact_events(focus))
+        self._streams.add(self._active_stream)
+        return self._active_stream
 
     def _recent_steps(self, window: int) -> deque[list[ContextItem]]:
         remaining = min(window // 5, 20_000)
@@ -246,8 +247,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         yield result
 
     def cancel(self) -> None:
-        if self._turn is not None:
-            self._turn.cancel()
+        if self._active_stream is not None:
+            self._active_stream.cancel()
         self._cancel_pending_permissions()
 
     def _step_input(
@@ -273,8 +274,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         return self._step_input((), draft)[1]
 
     async def wait_idle(self) -> None:
-        if self._turn is not None:
-            await self._turn.wait()
+        if self._active_stream is not None:
+            await self._active_stream.wait()
 
     async def _reply_events(
         self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
@@ -295,6 +296,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                     yield MCPWaitChanged(False, turn_id=turn_id)
             uncommitted: list[ContextItem] = []
             pending_starts: list[int] = []
+
+            def commit_steps() -> None:
+                self._context.extend(uncommitted)
+                self._step_starts.extend(pending_starts)
+                uncommitted.clear()
+                pending_starts.clear()
+
             executed = False
             for step in range(1, MAX_STEPS + 1):
                 response: ModelResponse[ContextItem] | None = None
@@ -323,10 +331,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                         pending_usage = None
                         final_events.append(AgentFailed(error, turn_id=turn_id, step=step))
                     break
+                uncommitted.extend(response.context_items)
                 if not response.tool_calls:
                     # Commit only the complete native response, before publishing it.
-                    self._context.extend([*uncommitted, *response.context_items])
-                    self._step_starts.extend(pending_starts)
+                    commit_steps()
                     reason = "completed"
                     plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
                     if plan.text is not None:
@@ -344,7 +352,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                     break
                 usage, pending_usage = pending_usage, None
                 yield usage
-                uncommitted.extend(response.context_items)
                 results: dict[str, ToolResult] = {}
                 durations: dict[str, float] = {}
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
@@ -372,12 +379,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
                 executed = executed or bool(durations)
                 if executed or (stop is None and step == MAX_STEPS):
-                    self._context.extend(uncommitted)
-                    self._step_starts.extend(pending_starts)
-                    pending_starts.clear()
+                    commit_steps()
                     if any(result.has_images for _, result in paired):
                         self._adapter.trim_images(self._context)
-                    uncommitted = []
                 if stop is not None:
                     if isinstance(stop, asyncio.CancelledError):
                         # Concurrent operations may have entered or finished while
@@ -422,7 +426,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         return (
             owner.cancelling() > 0
             or (current is not None and current.cancelling() > 0)
-            or (self._turn is not None and self._turn.cancel_requested)
+            or (self._active_stream is not None and self._active_stream.cancel_requested)
         )
 
     async def _check_permission(

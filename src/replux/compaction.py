@@ -24,7 +24,8 @@ def summary_prompt(focus: str) -> str:
     emphasis = f"\nFocus: {focus}\n" if focus else ""
     return f"""Do not call tools.
 Summarize the preceding conversation for the next Steps. First write a brief draft of facts to check
-and open tasks inside <analysis>...</analysis>. Then write the final summary inside <summary>...</summary>.
+and open tasks inside <analysis>...</analysis>. Then write the final summary between <summary> and
+</summary>. Put each summary tag on a line of its own. Keep quoted tags inline.
 Use these exact headings in order, each on its own line.
 
 {headings}
@@ -41,12 +42,18 @@ Do not call tools."""
 
 def extract_summary(text: str) -> str | None:
     """Keep only the formal body of one complete, ordered nine-section summary."""
-    if text.count("<summary>") != 1 or text.count("</summary>") != 1:
+    lines = text.splitlines()
+    markers = [i for i, line in enumerate(lines) if line.strip() in {"<summary>", "</summary>"}]
+    if [lines[i].strip() for i in markers] != ["<summary>", "</summary>"]:
         return None
-    body, end, _ = text.partition("<summary>")[2].partition("</summary>")
-    lines = [line.strip() for line in body.strip().splitlines() if line.strip()]
-    if not end or not lines or lines[0] != HEADINGS[0]:
+    start, end = markers
+    body = lines[start + 1:end]
+    content = [line.strip() for line in body if line.strip()]
+    if any(line.startswith(("<analysis>", "</analysis>")) for line in content):
         return None
-    if tuple(line for line in lines if line in HEADINGS) != HEADINGS or len(lines) == len(HEADINGS):
+    titles = [i for i, line in enumerate(content) if line in HEADINGS]
+    if tuple(content[i] for i in titles) != HEADINGS or titles[0] != 0:
         return None
-    return body.strip()
+    if any(i + 1 == len(content) or content[i + 1] in HEADINGS for i in titles):
+        return None
+    return "\n".join(body).strip()

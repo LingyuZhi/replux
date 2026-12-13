@@ -31,7 +31,7 @@ None
 5. Problem Solving
 Confirmed the public interface.
 6. All User Messages
-"Review the API."
+"Translate <summary>Details</summary>."
 7. Pending Tasks
 Check callers.
 8. Current Work
@@ -62,7 +62,7 @@ async def test_manual_compaction_reuses_the_prefix_and_only_commits_the_summary(
         ControlledSSE(summary), text_response(protocol, "Continued."),
     ])
     async with create_agent(config, transport=transport) as agent:
-        await complete_turn(agent, "Review the API.")
+        await complete_turn(agent, "Translate <summary>Details</summary>.")
         await complete_turn(agent, "Recent request.")
         started, usage, result = [event async for event in agent.compact(focus)]
         assert started == CompactionStarted()
@@ -194,12 +194,16 @@ async def test_rejected_plan_mode_summary_does_not_change_work_mode_replay(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("failure", ["refusal", "truncated", "empty", "missing", "unclosed", "long"])
+@pytest.mark.parametrize("failure", [
+    "refusal", "truncated", "empty", "missing", "empty_section", "nested_draft", "unclosed", "long",
+])
 async def test_failed_summary_preserves_original_history_and_usage_calibration(
     protocol: str, failure: str,
 ) -> None:
     text = {
         "empty": "", "missing": RESPONSE.replace("4. Errors and Fixes", ""),
+        "empty_section": RESPONSE.replace("Check callers.", " "),
+        "nested_draft": RESPONSE.replace("Check callers.", "<analysis>private draft</analysis>"),
         "unclosed": RESPONSE.removesuffix("</summary>"), "long": RESPONSE.replace("api.py", OLD_REPLY * 2),
     }.get(failure, RESPONSE)
     invalid = reply_events(protocol, refusal=failure == "refusal", text=text)
