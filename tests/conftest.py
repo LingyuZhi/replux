@@ -9,7 +9,9 @@ import pytest
 def _isolate_startup(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.chdir(tmp_path_factory.mktemp("workspace"))
+    workspace = home / "workspace"
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
 
 
 @pytest.fixture
