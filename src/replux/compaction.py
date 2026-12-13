@@ -47,6 +47,9 @@ def extract_summary(text: str) -> str | None:
     if [lines[i].strip() for i in markers] != ["<summary>", "</summary>"]:
         return None
     start, end = markers
+    draft = "\n".join(lines[:start])
+    if draft.rfind("<analysis>") > draft.rfind("</analysis>"):
+        return None
     body = lines[start + 1:end]
     content = [line.strip() for line in body if line.strip()]
     if any(line.startswith(("<analysis>", "</analysis>")) for line in content):

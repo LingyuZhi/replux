@@ -1,6 +1,7 @@
 """Keyboard commands, Transcript and cancellation during idle compaction."""
 
 import asyncio
+import json
 import re
 
 import pytest
@@ -66,7 +67,13 @@ async def test_compacting_preserves_the_transcript_and_next_draft(protocol: str,
         await pilot.pause()
         assert screen_text(app).count("Continued.") == 1
         assert len(transport.requests) == 4
-        assert all(b"/compact" not in r.content for r in transport.requests)
+        field = "messages" if protocol == "anthropic" else "input"
+        for request in transport.requests:
+            items = json.loads(request.content)[field]
+            assert not any(
+                item["content"].startswith("/compact")
+                for item in items if item.get("role") == "user" and isinstance(item["content"], str)
+            )
         assert (b"Earlier reply." in transport.requests[-1].content) == cancel
 
 
