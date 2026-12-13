@@ -60,6 +60,7 @@ class _PinnedMessages(Generic[ContextItem]):
 
     step: int
     items: list[ContextItem]
+    user_input: str | None = None
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -125,6 +126,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         if mode not in {"work", "plan"}:
             raise ValueError(f"Unknown Agent mode: {mode!r}.")
         self._require_idle("Cancel the active Turn and wait for cleanup before switching modes.")
+        if self._mode == "work" and mode == "plan":
+            # The previous Plan stays in history but is no longer pinned for implementation.
+            self._latest_plan = None
         self._mode = mode
 
     @property
@@ -184,6 +188,9 @@ class Agent(LLMClient, Generic[ContextItem]):
     def compact(self, focus: str = "") -> TurnEvents:
         self._require_idle("Wait for the active Turn to finish before compacting.")
         self._compact_focus = focus
+        return self._start_compaction()
+
+    def _start_compaction(self) -> TurnEvents:
         final_events: deque[AgentEvent] = deque()
         self._active_stream = TurnEvents(self._compact_events(final_events), final_events=final_events)
         self._streams.add(self._active_stream)
@@ -222,17 +229,18 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _apply_summary(
         self, response: ModelResponse[ContextItem], recent: deque[list[ContextItem]], before: ContextBudget,
-        pending: list[list[ContextItem]] | None,
+        pending: list[list[ContextItem]] | None, request: _PinnedMessages[ContextItem] | None,
     ) -> CompactionFinished:
         if response.tool_calls:
             return CompactionFinished("failed", "The summary contained a tool call.")
-        summary = extract_summary(response.text)
+        summary = extract_summary(response.text, current_request=request.user_input if request else None)
         if summary is None:
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
         candidate = [self._context[0], self._adapter.user_message(summary), self._adapter.user_message(BOUNDARY)]
-        for pinned in (self._latest_plan, self._latest_request):
-            if pinned is not None and pinned.step <= self._committed_steps - len(recent):
-                candidate.extend(pinned.items)
+        if self._latest_plan is not None and self._latest_plan.step <= self._committed_steps - len(recent):
+            candidate.extend(self._latest_plan.items)
+        if request is not None:
+            candidate.extend(request.items)
         starts = []
         for step in recent:
             starts.append(len(candidate))
@@ -288,8 +296,12 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._active_budget = self._compaction_budget(self._context, pending)
             recent = self._recent_steps(self._active_budget.context_window)
             cut = self._step_starts[-len(recent)]
+            request = self._latest_request
+            if request is not None and request.step > self._committed_steps - len(recent):
+                request = None
+            prompt = summary_prompt(focus, resume_request=request is not None)
             payload = assembleAPIPayload(
-                self._mode, self._tools, self._context[:cut], [self._adapter.user_message(summary_prompt(focus))],
+                self._mode, self._tools, self._context[:cut], [self._adapter.user_message(prompt)],
             )
             usage = CompactionUsage()
             response: ModelResponse[ContextItem] | None = None
@@ -300,7 +312,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     elif isinstance(event, ModelResponse):
                         response = event
             assert response is not None
-            result = self._apply_summary(response, recent, self._active_budget, pending)
+            result = self._apply_summary(response, recent, self._active_budget, pending, request)
         except LLMError as error:
             result = CompactionFinished("failed", str(error))
         except asyncio.CancelledError:
@@ -314,6 +326,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._active_stream.cancel()
         self._cancel_pending_permissions()
 
+    def _request_messages(self, user_input: str) -> list[ContextItem]:
+        return [self._adapter.user_message(mode_reminder(self._mode)), self._adapter.user_message(user_input)]
+
     def _step_input(
         self, pending: Sequence[ContextItem], user_input: str | None, *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
@@ -321,10 +336,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         context = payload["context"]
         feedback_at = len(context)
         if user_input is not None:
-            context.extend((
-                self._adapter.user_message(mode_reminder(self._mode)),
-                self._adapter.user_message(user_input),
-            ))
+            context.extend(self._request_messages(user_input))
         budget = self._adapter.context_budget(
             payload["system_prompt"], context, payload["tools"], calibrate=history is None,
         )
@@ -337,8 +349,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         return self._step_input((), draft)[1]
 
     async def wait_idle(self) -> None:
-        if self._active_stream is not None:
-            await self._active_stream.wait()
+        stream = self._active_stream
+        if stream is not None:
+            await stream.wait()
+            if stream.follow_up is not None:
+                await stream.follow_up.wait()
 
     async def _reply_events(
         self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
@@ -363,8 +378,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             def commit_steps() -> None:
                 nonlocal committed
                 if not committed:
-                    # The first Step starts with budget feedback, Mode Reminder and user input.
-                    self._latest_request = _PinnedMessages(self._committed_steps + 1, pending_steps[0][1:3])
+                    self._latest_request = _PinnedMessages(
+                        self._committed_steps + 1, self._request_messages(user_input), user_input,
+                    )
                     committed = True
                 self._committed_steps += len(pending_steps)
                 for items in pending_steps:
@@ -480,9 +496,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                     )) as compaction:
                         async for progress in compaction:
                             yield progress
-            if self._compact_focus is not None and pending_usage is not None:
-                usage, pending_usage = pending_usage, None
-                yield usage
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
@@ -490,26 +503,15 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._active_budget = None
             if pending_usage is not None:
                 final_events.append(pending_usage)
-        terminal = TurnFinished(reason, turn_id=turn_id, step=step)
-        if self._compact_focus is None:
-            final_events.append(terminal)
-            return
-        if reason in {"cancelled", "failed"} or (self._active_stream and self._active_stream.cancel_requested):
-            self._compact_focus = None
-            final_events.append(CompactionFinished("cancelled", turn_id=turn_id, step=step))
-            final_events.append(terminal)
-            return
-        # Finish the Turn first. A manual request still waiting after the last
-        # decision runs as an idle compaction on the same single-consumer stream.
-        try:
-            yield terminal
-            async with aclosing(self._compact_events(final_events)) as compaction:
-                async for progress in compaction:
-                    yield progress
-        except asyncio.CancelledError:
-            if self._compact_focus is not None:
+        if self._compact_focus is not None:
+            turn = self._active_stream
+            assert turn is not None
+            if reason in {"cancelled", "failed"} or turn.cancel_requested:
                 self._compact_focus = None
-                final_events.append(CompactionFinished("cancelled"))
+                final_events.append(CompactionFinished("cancelled", turn_id=turn_id, step=step))
+            else:
+                turn.follow_up = self._start_compaction()
+        final_events.append(TurnFinished(reason, turn_id=turn_id, step=step))
 
     @staticmethod
     def _permission_denied(denied_by: str, message: str, reason: str) -> ToolResult:

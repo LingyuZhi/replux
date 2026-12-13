@@ -41,6 +41,8 @@ class TurnEvents:
         self._signalled = False
         self._error_reported = False
         self._final: deque[AgentEvent] = deque() if final_events is None else final_events
+        self.follow_up: TurnEvents | None = None
+        self._reading_follow_up = False
         self._task = asyncio.create_task(self._run(), name="agent-turn")
         self._task.add_done_callback(lambda _: self._ready.set())
 
@@ -104,6 +106,9 @@ class TurnEvents:
                     if self._final:
                         return self._final.popleft()
                     self._result()
+                    if self.follow_up is not None:
+                        self._reading_follow_up = True
+                        return await anext(self.follow_up)
                     self._closed = True
                     break
                 await self._ready.wait()
@@ -150,6 +155,10 @@ class TurnEvents:
         self.cancel()
         try:
             await self.wait()
+            # A consumer that stops at TurnFinished has finished its Turn.
+            # Continuing past it attaches the consumer to the independent request.
+            if self.follow_up is not None and (self._final or self._reading_follow_up):
+                await self.follow_up.aclose()
         finally:
             self._final.clear()
             while not self._queue.empty():

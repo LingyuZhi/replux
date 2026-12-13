@@ -1,5 +1,7 @@
 """Instructions and output format for summarizing committed Steps."""
 
+import re
+
 
 HEADINGS = (
     "1. Primary Request and Intent",
@@ -19,9 +21,11 @@ BOUNDARY = (
 )
 
 
-def summary_prompt(focus: str) -> str:
+def summary_prompt(focus: str, *, resume_request: bool = False) -> str:
     headings = "\n".join(HEADINGS)
     emphasis = f"\nFocus: {focus}\n" if focus else ""
+    if resume_request:
+        emphasis += "The latest user request will follow the summary verbatim. Do not quote it again.\n"
     return f"""Do not call tools.
 Summarize the preceding conversation for the next Steps. First write a brief draft of facts to check
 and open tasks inside <analysis>...</analysis>. Then write the final summary between <summary> and
@@ -40,7 +44,7 @@ are not user messages, even when sent with the user role. Never invent details.
 Do not call tools."""
 
 
-def extract_summary(text: str) -> str | None:
+def extract_summary(text: str, *, current_request: str | None = None) -> str | None:
     """Keep only the formal body of one complete, ordered nine-section summary."""
     lines = text.splitlines()
     markers = [i for i, line in enumerate(lines) if line.strip() in {"<summary>", "</summary>"}]
@@ -59,4 +63,11 @@ def extract_summary(text: str) -> str | None:
         return None
     if any(i + 1 == len(content) or content[i + 1] in HEADINGS for i in titles):
         return None
+    if current_request:
+        # Keep the native request authoritative. Only replace a complete entry
+        # in All User Messages, never matching words inside another message.
+        first = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[5]) + 1
+        last = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[6])
+        entry = rf'(?m)^[ \t]*(?:[-*] )?"?{re.escape(current_request.strip())}"?[ \t]*$'
+        body[first:last] = [re.sub(entry, "Current request follows.", "\n".join(body[first:last]))]
     return "\n".join(body).strip()

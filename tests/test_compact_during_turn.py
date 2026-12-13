@@ -90,15 +90,16 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
     changes = "Updated notes. " * 100
     write = ControlledSSE(batch_events(protocol, (write_call("edit", "notes.txt", changes),)), gate_after=6)
     check = ControlledSSE(batch_events(protocol, (read_call("verify", "notes.txt"),)), gate_after=6)
+    task = "Apply the reviewed plan."
+    quoted = RESPONSE.replace("Translate <summary>Details</summary>.", task)
     transport = RecordingTransport([
         tool_response(protocol, load("load", "docs/lookup")), text_response(protocol, OLD_REPLY),
         text_response(protocol, PLAN_RESPONSE), tool_response(protocol, read_call("inspect", "notes.txt")),
-        write, text_response(protocol, RESPONSE.replace("api.py", "first-summary")),
+        write, text_response(protocol, quoted.replace("api.py", "first-summary")),
         tool_response(protocol, read_call("guide", "guide")), check,
-        text_response(protocol, RESPONSE.replace("api.py", "second-summary")),
+        text_response(protocol, quoted.replace("api.py", "second-summary")),
         text_response(protocol, "Verified."), text_response(protocol, "Next."),
     ])
-    task = "Apply the reviewed plan."
     async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent:
         await complete_turn(agent, "Load references.")
         agent.switch_mode("plan")
@@ -124,6 +125,7 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
             assert name in [t["name"] for t in json.loads(request.content)["tools"]]
     assert [k for k, _ in result_pairs(protocol, first)] == ["load", "inspect"]
     assert b"Initial notes." in first.content and b"Updated notes." not in first.content
+    assert b"Do not quote it again." in first.content
     assert [k for k, _ in result_pairs(protocol, second)] == ["edit", "guide"]
     assert b"Use metric units." in second.content and b"Initial notes." not in second.content
     assert second.content.count(b"first-summary") == 1 and b"second-summary" not in second.content
@@ -132,6 +134,7 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
         items = body[field]
         assert items[0] == environment and items.count(environment) == 1
         assert items.count({"role": "user", "content": task}) == 1
+        assert request.content.count(task.encode()) == 1
         assert items.count({"role": "user", "content": mode_reminder("work")}) == (2 if request is following else 1)
         assert json.dumps(items).count(json.dumps(PLAN_RESPONSE)) == 1
         assert request.content.count(b"first-summary") == (1 if request is resumed else 0)
@@ -139,6 +142,27 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
         assert [k for k, _, _ in native_calls(body)] == [key]
         assert [(k, r["status"]) for k, r in result_pairs(protocol, request)] == [(key, "success")]
         assert b"tool-signature" not in request.content and b"opaque-offline-data" not in request.content
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_a_new_planning_session_releases_the_prior_work_plan(protocol: str) -> None:
+    transport = RecordingTransport([
+        text_response(protocol, PLAN_RESPONSE), text_response(protocol, OLD_REPLY),
+        text_response(protocol, "Which endpoint?"), text_response(protocol, RESPONSE),
+        text_response(protocol, "New proposal."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        agent.switch_mode("plan")
+        await complete_turn(agent, "Plan a notes update.")
+        agent.switch_mode("work")
+        await complete_turn(agent, "Finish the notes.")
+        agent.switch_mode("plan")
+        await complete_turn(agent, "Start a new plan for an API change.")
+        assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
+        await complete_turn(agent, "The lookup endpoint.")
+    assert b"Update the notes." in transport.requests[-2].content
+    assert b"Update the notes." not in transport.requests[-1].content
+    assert b"Which endpoint?" in transport.requests[-1].content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -202,6 +226,7 @@ async def test_manual_request_runs_independently_after_the_last_decision(
     ])
     async with create_agent(provider_config(protocol), transport=transport, permission_mode="bypassPermissions") as agent:
         await complete_turn(agent, "Earlier work.")
+
         async def submit() -> None:
             await last.blocked.wait()
             assert agent.queue_compaction("Remember the last decision")
@@ -212,6 +237,8 @@ async def test_manual_request_runs_independently_after_the_last_decision(
             events = []
             async for event in stream:
                 events.append(event)
+                if isinstance(event, TurnFinished):
+                    assert stream.done
                 if isinstance(event, CompactionStarted):
                     await summary.blocked.wait()
                     assert not agent.queue_compaction()
@@ -234,6 +261,27 @@ async def test_manual_request_runs_independently_after_the_last_decision(
         assert result_pairs(protocol, following)[-1][0] == "last"
     else:
         assert b"Finished." in following.content and OLD_REPLY.encode() in following.content
+
+
+async def test_closing_a_finished_turn_does_not_cancel_the_separate_manual_request() -> None:
+    summary = ControlledSSE(reply_events(text=RESPONSE), gate_after=2)
+    transport = RecordingTransport([
+        text_response("anthropic", OLD_REPLY), text_response("anthropic", "Finished."),
+        summary, text_response("anthropic", "Next."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        await complete_turn(agent, "Before.")
+        async with aclosing(agent.stream_reply("Finish.")) as stream:
+            assert agent.queue_compaction()
+            async for event in stream:
+                if isinstance(event, TurnFinished):
+                    break
+        await summary.blocked.wait()
+        assert not agent.is_idle and not summary.cancelled.is_set()
+        summary.release.set()
+        await agent.wait_idle()
+        await complete_turn(agent, "Continue.")
+    assert b"Primary Request and Intent" in transport.requests[-1].content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
