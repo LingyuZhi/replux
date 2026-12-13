@@ -226,6 +226,13 @@ class LLMClient(ABC):
         """Summarize older committed Steps while idle, without starting a Turn."""
 
     @abstractmethod
+    def queue_compaction(self, focus: str = "") -> bool:
+        """Queue one request on the active Turn. Its stream delivers the result.
+
+        Return False if no Turn can accept it or a compaction is already pending.
+        """
+
+    @abstractmethod
     def context_budget(self, draft: str = "") -> ContextBudget:
         """The active Step's budget, or the next request's estimate including an idle draft."""
 

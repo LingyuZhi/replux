@@ -74,6 +74,9 @@ class ScriptedAgent(LLMClient):
     def compact(self, focus: str = "") -> AsyncGenerator[AgentEvent, None]:
         raise NotImplementedError
 
+    def queue_compaction(self, focus: str = "") -> bool:
+        raise NotImplementedError
+
     @property
     def mode(self) -> AgentMode:
         return self._mode

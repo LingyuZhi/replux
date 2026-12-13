@@ -6,7 +6,7 @@ from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing
 from typing import Protocol
 
-from replux.events import AgentEvent, CompactionFinished, TurnFinished
+from replux.events import AgentEvent
 
 
 EVENT_QUEUE_CAPACITY = 256
@@ -71,9 +71,6 @@ class TurnEvents:
                 except StopAsyncIteration:
                     return
                 stop_paused = False
-                if isinstance(event, (TurnFinished, CompactionFinished)):
-                    self._final.append(event)
-                    continue
                 if self._cancel_requested:
                     self._final.append(event)
                     # A task cancelled before its first entry still needs to

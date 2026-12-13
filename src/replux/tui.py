@@ -417,6 +417,7 @@ class RepluxApp(App[None]):
         self._model = model
         self._generating = False
         self._cancelling = False
+        self._compaction_queued = False
         self._activity_task: asyncio.Task[None] | None = None
         self._permission_panel: PermissionPanel | None = None
 
@@ -590,15 +591,24 @@ class RepluxApp(App[None]):
             else:
                 self.notify(f"Permission mode set to {self._agent.permission_mode}.", markup=False)
             return
-        if self._generating or not self._agent.is_idle or not user_input.strip():
+        if not parts or self._cancelling:
+            return
+        compact = parts[0] == "/compact"
+        text = command.removeprefix("/compact").strip() if compact else user_input
+        if self._generating or not self._agent.is_idle:
+            if compact and not self._agent.is_idle:
+                prompt.clear()
+                if self._agent.queue_compaction(text):
+                    self._compaction_queued = True
+                    self.query_one(TurnActivity).show_action("Compaction queued…")
+                else:
+                    status = "queued" if self._compaction_queued else "in progress"
+                    self.notify(f"Compaction already {status}.")
             return
         self._generating = True
         prompt.clear()
         self.query_one(TurnActivity).start()
-        if parts[0] == "/compact":
-            self._run_request(command.removeprefix("/compact").strip(), compact=True)
-        else:
-            self._run_request(user_input)
+        self._run_request(text, compact=compact)
 
     def action_cancel_or_quit(self) -> None:
         if not self._generating:
@@ -617,7 +627,7 @@ class RepluxApp(App[None]):
 
     def _show_activity(self, action: str) -> None:
         if not self._cancelling and self._permission_panel is None:
-            self.query_one(TurnActivity).show_action(action)
+            self.query_one(TurnActivity).show_action("Compaction queued…" if self._compaction_queued else action)
 
     @work(name="request", description="Show Agent activity")
     async def _run_request(self, text: str, *, compact: bool = False) -> None:
@@ -642,6 +652,7 @@ class RepluxApp(App[None]):
             self._activity_task = None
             self._generating = False
             self._cancelling = False
+            self._compaction_queued = False
             if self.is_running:
                 self._dismiss_permission()
                 activity = self.query_one(TurnActivity)
@@ -653,20 +664,26 @@ class RepluxApp(App[None]):
             if self._cancelling:
                 self._agent.cancel()
             async for event in events:
-                if isinstance(event, CompactionStarted):
-                    self._show_activity("Compacting context…")
-                elif isinstance(event, CompactionFinished) and self.is_running:
-                    if event.reason == "completed":
-                        message = f"Context compacted (manual) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
-                    elif event.reason == "cancelled":
-                        message = "Compaction cancelled."
-                    else:
-                        message = f"Compaction {event.reason}. {event.detail}"
-                    async with self.query_one(TranscriptScroll).preserve_reading_position():
-                        self._follow_transcript()
-                        await self.query_one("#transcript-content", Vertical).mount(
-                            Static(message, classes="turn-outcome", markup=False),
-                        )
+                if isinstance(event, (CompactionStarted, CompactionFinished)) and self.is_running:
+                    await self._show_compaction_event(event)
+
+    async def _show_compaction_event(self, event: CompactionStarted | CompactionFinished) -> None:
+        self._compaction_queued = False
+        if isinstance(event, CompactionStarted):
+            self._show_activity("Compacting context…")
+            return
+        self._show_activity("Working…")
+        if event.reason == "completed":
+            message = f"Context compacted (manual) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
+        elif event.reason == "cancelled":
+            message = "Compaction cancelled."
+        else:
+            message = f"Compaction {event.reason}. {event.detail}"
+        async with self.query_one(TranscriptScroll).preserve_reading_position():
+            self._follow_transcript()
+            await self.query_one("#transcript-content", Vertical).mount(
+                Static(message, classes="turn-outcome", markup=False),
+            )
 
     async def _show_reply(self, user_input: str) -> None:
         transcript = self.query_one("#transcript-content", Vertical)
@@ -684,6 +701,12 @@ class RepluxApp(App[None]):
         terminal_reason: TurnReason | None = None
         plan_mode = self._agent.mode == "plan"
 
+        async def show_outcome() -> None:
+            if outcome is not None and self.is_running:
+                elapsed = self.query_one(TurnActivity).elapsed
+                self._follow_transcript()
+                await transcript.mount(Static(f"{outcome} {elapsed:.1f}s", classes="turn-outcome", markup=False))
+
         async def update_reply(*, complete: bool) -> None:
             nonlocal reply, displayed_text
             display_text = plan_display_text(text, complete=complete) if plan_mode else text
@@ -700,7 +723,9 @@ class RepluxApp(App[None]):
         async def show(event: AgentEvent) -> None:
             if not self.is_running or isinstance(event, StepCacheUsage):
                 return
-            if isinstance(event, (TextDelta, ReplyCompleted, PlanCompleted)):
+            if isinstance(event, (CompactionStarted, CompactionFinished)):
+                await self._show_compaction_event(event)
+            elif isinstance(event, (TextDelta, ReplyCompleted, PlanCompleted)):
                 # Finish displaying the returned text before forwarding cancellation.
                 rendering = asyncio.create_task(render_event(event))
                 try:
@@ -800,6 +825,7 @@ class RepluxApp(App[None]):
                 }[event.reason]
                 if event.reason == "step_limit":
                     await transcript.mount(Static("Step limit reached", classes="turn-status", markup=False))
+                await show_outcome()
 
         try:
             self._follow_transcript()
@@ -835,10 +861,8 @@ class RepluxApp(App[None]):
         finally:
             for control in thinking_controls:
                 control.title = "Thoughts"
-            if outcome is not None and self.is_running:
-                elapsed = self.query_one(TurnActivity).elapsed
-                self._follow_transcript()
-                await transcript.mount(Static(f"{outcome} {elapsed:.1f}s", classes="turn-outcome", markup=False))
+            if terminal_reason is None:
+                await show_outcome()
 
     async def on_unmount(self) -> None:
         try:
