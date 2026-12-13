@@ -94,7 +94,9 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     assert "<system-reminder>" in prompt and "Work Mode" not in prompt and "Plan Mode" not in prompt
     work_tools = bodies[0]["tools"]
     plan_tools = bodies[1]["tools"]
-    assert {tool["name"] for tool in plan_tools} == {"read_file", "find_files", "search_content", "run_command"}
+    assert {tool["name"] for tool in plan_tools} == {
+        "read_file", "find_files", "search_content", "run_command", "compact_context",
+    }
     assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
     assert plan_tools == [tool for tool in work_tools if tool["name"] not in {"write_file", "edit_file"}]
     for index, body in enumerate(bodies):

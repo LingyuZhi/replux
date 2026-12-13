@@ -226,9 +226,10 @@ async def test_timeout_starts_after_approval_and_only_cancels_the_pending_reques
 
 async def test_call_timeout_includes_waiting_for_the_server_to_read_stdin(tmp_path: Path) -> None:
     log = tmp_path / "docs"
+    # Replaying the 512 KiB argument alone takes about 175k tokens.
     config = load_config(config_file(tmp_path / "config.yaml", {
         "docs": server(log, "pause-input", tool_timeout_seconds=0.2),
-    }))
+    }, context_window=256_000))
     transport = RecordingTransport([
         tool_response("anthropic", load("load", "docs/lookup")),
         tool_response("anthropic", call("send", LOOKUP, query="x" * (512 * 1024))),

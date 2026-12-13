@@ -241,7 +241,9 @@ async def test_ctrl_c_only_cancels_the_waiting_turn(tmp_path: Path, monkeypatch:
 
 async def test_ctrl_c_keeps_the_draft_until_the_pending_mcp_call_is_cleaned_up(tmp_path: Path) -> None:
     log = tmp_path / "docs"
-    path = config_file(tmp_path / "config.yaml", {"docs": server(log, "outcomes", "pause-input")})
+    path = config_file(
+        tmp_path / "config.yaml", {"docs": server(log, "outcomes", "pause-input")}, context_window=256_000,
+    )
     lookup = "mcp__docs__lookup"
     # A full stdin pipe holds the SDK's cancellation notification until the server resumes reading.
     transport = RecordingTransport([

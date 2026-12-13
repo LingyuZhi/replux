@@ -286,6 +286,10 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def image_input(self) -> bool:
         return self._config.image_input
 
+    @property
+    def context_window(self) -> int:
+        return self._config.context_window
+
     @abstractmethod
     def _image_outputs(self, context: list[ContextItem]) -> Iterable[list[Any]]:
         """Yield native Tool Result content lists eligible for image removal."""
@@ -309,12 +313,32 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
         if history is None:
             self._last_input = None
 
+    def _request_input(
+        self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
+    ) -> RequestInput:
+        return RequestInput(self._config.model, system_prompt, self._definitions(tools), self._replay(context, tools))
+
     def context_budget(
         self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition], *, calibrate: bool = True,
     ) -> ContextBudget:
-        current = RequestInput(self._config.model, system_prompt, self._definitions(tools), self._replay(context, tools))
+        current = self._request_input(system_prompt, context, tools)
         tokens = current.estimate(self._last_input if calibrate else None)
         return ContextBudget.including_feedback(tokens, self._config.context_window)
+
+    def _summary_output_limit(self) -> int:
+        # Reserve the same headroom as Auto-Compact for the draft and final summary.
+        limit = self._config.context_window // 5
+        thinking = self._config.thinking
+        if thinking is not None and thinking["type"] == "enabled":
+            limit += thinking["budget_tokens"]
+        return min(limit, self._config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS)
+
+    def summary_fits(
+        self, system_prompt: str, context: list[ContextItem], tools: Sequence[ToolDefinition],
+    ) -> bool:
+        # The summary replaces the new budget feedback with its own instructions.
+        tokens = self._request_input(system_prompt, context, tools).estimate(None)
+        return tokens + self._summary_output_limit() <= self._config.context_window
 
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
@@ -345,8 +369,10 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
                     return event.text
         raise IncompleteReplyError("The classifier response did not finish.")
 
-    def _request_config(self, classifier: bool) -> ProviderConfig:
-        if not classifier:
+    def _request_config(self, purpose: RequestPurpose) -> ProviderConfig:
+        if purpose == "summary":
+            return replace(self._config, max_output_tokens=self._summary_output_limit())
+        if purpose == "decision":
             return self._config
         return replace(
             self._config, model=self._config.classifier_model or self._config.model,
@@ -442,7 +468,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         system_prompt: str | None, purpose: RequestPurpose,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         classifier = purpose == "classifier"
-        config = self._request_config(classifier)
+        config = self._request_config(purpose)
         bound = not classifier and bool(config.mcp_servers) and self._signed_prefix
         try:
             content: list[ContentBlock] = []
@@ -450,6 +476,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             input_tokens: int | None = None
             cache_read: int | None = None
             cache_creation: int | None = None
+            cost: float | None = None
             output_tokens: int | None = None
             stop_reason: str | None = None
             started = False
@@ -508,7 +535,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                         if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
                             cache_creation = created
                         if purpose == "summary":
-                            yield CompactionUsage(input_tokens, output_tokens, cache_read, cache_creation)
+                            if (reported := getattr(usage, "cost", None)) is not None:
+                                cost = reported
+                            yield CompactionUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
                         elif cached is not None or created is not None:
                             yield StepCacheUsage(cache_read, cache_creation)
                     elif event.type == "content_block_start":
@@ -626,7 +655,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         system_prompt: str | None, purpose: RequestPurpose,
     ) -> AsyncGenerator[ResponseEvent[ResponseInputItemParam], None]:
         classifier = purpose == "classifier"
-        config = self._request_config(classifier)
+        config = self._request_config(purpose)
         effort: ThinkingEffort | Literal["none"] | None = config.thinking_effort
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
@@ -656,7 +685,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         if purpose == "summary":
                             yield CompactionUsage(
                                 getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
-                                cached, created,
+                                cached, created, getattr(usage, "cost", None),
                             )
                         elif event.type == "response.completed" and (cached is not None or created is not None):
                             yield StepCacheUsage(cached, created)

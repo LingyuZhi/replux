@@ -21,7 +21,7 @@ from replux.context_budget import ContextBudget, message_tokens
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, CompactionUsage,
+    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished, ToolStarted,
     TurnFinished, TurnReason, UserMessageAccepted,
 )
@@ -37,6 +37,7 @@ from replux.permissions import (
 from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
+from replux.tools.compact_context import CompactionRequest
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 
@@ -61,6 +62,14 @@ class _PinnedMessages(Generic[ContextItem]):
     step: int
     items: list[ContextItem]
     user_input: str | None = None
+
+
+@dataclass
+class _PendingInput(Generic[ContextItem]):
+    """Uncommitted Steps and new messages for the next decision."""
+
+    steps: list[list[ContextItem]]
+    messages: list[ContextItem]
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -104,6 +113,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._latest_plan: _PinnedMessages[ContextItem] | None = None
         self._retained_step_count = 0
         self._compact_focus: str | None = None
+        self._compacting = False
         self._active_budget: ContextBudget | None = None
         self._turn_id = 0
         self._hitl_lock = asyncio.Lock()
@@ -199,13 +209,16 @@ class Agent(LLMClient, Generic[ContextItem]):
     def queue_compaction(self, focus: str = "") -> bool:
         if self._active_stream is None or self._active_stream.done or self._active_stream.cancel_requested:
             return False
-        if self._compact_focus is not None:
+        if self._compact_focus is not None or self._compacting:
             return False
         self._compact_focus = focus
         return True
 
-    def _recent_steps(self, window: int) -> deque[list[ContextItem]]:
-        remaining = min(window // 5, 20_000)
+    def _recent_steps(self, *, early: bool) -> deque[list[ContextItem]]:
+        """Return the retained suffix, or an empty deque when there is no older prefix."""
+        if len(self._step_starts) <= max(1, self._retained_step_count):
+            return deque()
+        remaining = min(self._adapter.context_window // 5, 20_000)
         recent: deque[list[ContextItem]] = deque()
         end = len(self._context)
         for start in reversed(self._step_starts):
@@ -215,21 +228,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return recent
             recent.appendleft(step)
             end = start
-        # An early manual request can fit the entire history in the retention target.
-        return deque([recent[-1]])
-
-    def _compaction_budget(
-        self, history: Sequence[ContextItem], pending: list[list[ContextItem]] | None,
-    ) -> ContextBudget:
-        # An idle comparison estimates the start of a new Turn. Between Steps,
-        # the next request already has its Mode Reminder and user input.
-        if pending is None:
-            return self._step_input((), "", history=history)[1]
-        return self._step_input([item for step in pending for item in step], None, history=history)[1]
+        # Only a user or model request can shorten a suffix that fits in full.
+        return deque([recent[-1]]) if early else deque()
 
     def _apply_summary(
         self, response: ModelResponse[ContextItem], recent: deque[list[ContextItem]], before: ContextBudget,
-        pending: list[list[ContextItem]] | None, request: _PinnedMessages[ContextItem] | None,
+        pending: _PendingInput[ContextItem], request: _PinnedMessages[ContextItem] | None,
     ) -> CompactionFinished:
         if response.tool_calls:
             return CompactionFinished("failed", "The summary contained a tool call.")
@@ -246,64 +250,80 @@ class Agent(LLMClient, Generic[ContextItem]):
         for step in recent:
             starts.append(len(candidate))
             candidate.extend(step)
-        replay = None if pending is None else [self._adapter.after_prefix_change(step) for step in pending]
-        after = self._compaction_budget(candidate, replay)
+        replay = [self._adapter.after_prefix_change(step) for step in pending.steps]
+        _, after = self._step_input(replace(pending, steps=replay), history=candidate)
         if after.input_tokens >= before.input_tokens:
             return CompactionFinished("failed", "The summary did not shorten the context.")
         self._context = candidate
         self._step_starts = starts
         self._retained_step_count = len(starts)
-        if pending is not None and replay is not None:
-            pending[:] = replay
+        pending.steps[:] = replay
         self._adapter.reset_replay()
         return CompactionFinished("completed", before_tokens=before.input_tokens, after_tokens=after.input_tokens)
 
     async def _compact_events(
-        self, final_events: deque[AgentEvent], pending: list[list[ContextItem]] | None = None, *,
-        turn_id: int | None = None, step: int | None = None,
+        self, final_events: deque[AgentEvent], pending: _PendingInput[ContextItem] | None = None, *,
+        turn_id: int | None = None, step: int | None = None, model_focus: str = "",
     ) -> AsyncGenerator[AgentEvent, None]:
         focus = self._compact_focus
-        assert focus is not None
+        source: CompactionSource = "manual" if focus is not None else "model" if model_focus else "auto"
+        self._compacting = True
         result = CompactionFinished("cancelled")
         try:
-            if len(self._step_starts) <= max(1, self._retained_step_count):
+            recent = self._recent_steps(early=source != "auto")
+            if not recent:
+                if source == "auto":
+                    return
                 result = CompactionFinished("skipped", "No older Steps to compact.")
             else:
-                yield CompactionStarted(turn_id=turn_id, step=step)
-                usage, result = await self._summarize(focus, pending)
+                yield CompactionStarted(source, turn_id=turn_id, step=step)
+                next_input = pending or _PendingInput([], self._request_messages(""))
+                usage, result = await self._summarize(focus or "", model_focus, next_input, recent)
                 if usage is not None:
                     yield replace(usage, turn_id=turn_id, step=step)
         except (asyncio.CancelledError, GeneratorExit):
             # Delivery of Started or Usage was blocked. Report the outcome
             # already committed, or cancellation if no summary ran.
-            final_events.append(replace(result, turn_id=turn_id, step=step))
+            final_events.append(replace(result, source=source, turn_id=turn_id, step=step))
             return
         finally:
             self._compact_focus = None
+            self._compacting = False
         if pending is None:
             final_events.append(result)
         else:
-            yield replace(result, turn_id=turn_id, step=step)
+            if model_focus and result.reason == "skipped":
+                pending.messages.append(self._adapter.user_message(
+                    f"<context-compaction>Skipped. {result.detail}</context-compaction>"
+                ))
+                self._active_budget = None
+            yield replace(result, source=source, turn_id=turn_id, step=step)
             if result.reason == "cancelled":
                 raise asyncio.CancelledError
 
     async def _summarize(
-        self, focus: str, pending: list[list[ContextItem]] | None,
+        self, focus: str, model_focus: str, pending: _PendingInput[ContextItem], recent: deque[list[ContextItem]],
     ) -> tuple[CompactionUsage | None, CompactionFinished]:
         usage: CompactionUsage | None = None
         try:
             await self.wait_for_mcp()
             # Compare fresh estimates on both sides of the prefix change.
-            self._active_budget = self._compaction_budget(self._context, pending)
-            recent = self._recent_steps(self._active_budget.context_window)
-            cut = self._step_starts[-len(recent)]
-            request = self._latest_request
-            if request is not None and request.step > self._committed_steps - len(recent):
-                request = None
-            prompt = summary_prompt(focus, resume_request=request is not None)
-            payload = assembleAPIPayload(
-                self._mode, self._tools, self._context[:cut], [self._adapter.user_message(prompt)],
-            )
+            _, self._active_budget = self._step_input(pending, history=self._context)
+            while True:
+                cut = self._step_starts[-len(recent)]
+                request = self._latest_request
+                if request is not None and request.step > self._committed_steps - len(recent):
+                    request = None
+                prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
+                payload = assembleAPIPayload(
+                    self._mode, self._tools, self._context[:cut], [self._adapter.user_message(prompt)],
+                )
+                if self._adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
+                    break
+                if len(recent) + 1 == len(self._step_starts):
+                    return None, CompactionFinished("skipped", "No complete older Step fits the summary budget.")
+                start = self._step_starts[-len(recent) - 1]
+                recent.appendleft(self._adapter.after_prefix_change(self._context[start:cut]))
             usage = CompactionUsage()
             response: ModelResponse[ContextItem] | None = None
             async with aclosing(self._adapter.stream_response(**payload, purpose="summary")) as stream:
@@ -331,13 +351,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         return [self._adapter.user_message(mode_reminder(self._mode)), self._adapter.user_message(user_input)]
 
     def _step_input(
-        self, pending: Sequence[ContextItem], user_input: str | None, *, history: Sequence[ContextItem] | None = None,
+        self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
-        payload = assembleAPIPayload(self._mode, self._tools, self._context if history is None else history, pending)
+        items = [item for step in pending.steps for item in step]
+        payload = assembleAPIPayload(self._mode, self._tools, self._context if history is None else history, items)
         context = payload["context"]
         feedback_at = len(context)
-        if user_input is not None:
-            context.extend(self._request_messages(user_input))
+        context.extend(pending.messages)
         budget = self._adapter.context_budget(
             payload["system_prompt"], context, payload["tools"], calibrate=history is None,
         )
@@ -347,7 +367,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     def context_budget(self, draft: str = "") -> ContextBudget:
         if self._active_budget is not None:
             return self._active_budget
-        return self._step_input((), draft)[1]
+        return self._step_input(_PendingInput([], self._request_messages(draft)))[1]
 
     async def wait_idle(self) -> None:
         stream = self._active_stream
@@ -373,7 +393,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 await self.wait_for_mcp()
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
-            pending_steps: list[list[ContextItem]] = []
+            next_input = _PendingInput([], self._request_messages(user_input))
+            model_focus = ""
             pending_entries: list[dict[str, object]] = []
             committed = False
 
@@ -386,19 +407,35 @@ class Agent(LLMClient, Generic[ContextItem]):
                         self._committed_steps + 1, self._request_messages(user_input), user_input,
                     )
                     committed = True
-                self._committed_steps += len(pending_steps)
-                for items in pending_steps:
+                self._committed_steps += len(next_input.steps)
+                for items in next_input.steps:
                     self._step_starts.append(len(self._context))
                     self._context.extend(items)
-                pending_steps.clear()
+                next_input.steps.clear()
 
-            for step in range(1, MAX_STEPS + 1):
+            while step < MAX_STEPS:
                 response: ModelResponse[ContextItem] | None = None
                 try:
-                    uncommitted = [item for items in pending_steps for item in items]
-                    payload, self._active_budget = self._step_input(uncommitted, user_input if step == 1 else None)
-                    current = payload["context"][len(self._context) + len(uncommitted):]
-                    pending_steps.append(current)
+                    payload, self._active_budget = self._step_input(next_input)
+                    if self._active_budget.should_compact or model_focus or (step and self._compact_focus is not None):
+                        async with aclosing(self._compact_events(
+                            final_events, next_input, turn_id=turn_id, step=step or None, model_focus=model_focus,
+                        )) as compaction:
+                            async for progress in compaction:
+                                yield progress
+                        if self._active_budget is None:
+                            payload, self._active_budget = self._step_input(next_input)
+                    if self._active_budget.input_tokens >= self._active_budget.context_window:
+                        raise LLMError(
+                            f"The estimated input fills the context window "
+                            f"({self._active_budget.input_tokens} / {self._active_budget.context_window} tokens). "
+                            "Send a shorter request or reduce the conversation with /compact."
+                        )
+                    step += 1
+                    # Only the new budget feedback and messages belong to this Step.
+                    current = payload["context"][-1 - len(next_input.messages):]
+                    next_input.steps.append(current)
+                    next_input.messages.clear()
                     request = self._adapter.stream_response(**payload)
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
@@ -496,12 +533,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 call.arguments, turn_id=turn_id, step=step,
                             )
                     raise stop
-                if self._compact_focus is not None and step < MAX_STEPS:
-                    async with aclosing(self._compact_events(
-                        final_events, pending_steps, turn_id=turn_id, step=step,
-                    )) as compaction:
-                        async for progress in compaction:
-                            yield progress
+                model_focus = "\n".join(result.focus for _, result in paired if isinstance(result, CompactionRequest))
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"

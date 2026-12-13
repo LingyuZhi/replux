@@ -11,6 +11,7 @@ if TYPE_CHECKING:
 
 
 TurnReason = Literal["completed", "step_limit", "cancelled", "failed"]
+CompactionSource = Literal["manual", "model", "auto"]
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -51,6 +52,8 @@ class StepCacheUsage(EventLocation):
 class CompactionStarted(EventLocation):
     """The Agent is preparing an independent summary request."""
 
+    source: CompactionSource = "manual"
+
 
 @dataclass(frozen=True)
 class CompactionUsage(EventLocation):
@@ -60,6 +63,7 @@ class CompactionUsage(EventLocation):
     output_tokens: int | None = None
     cache_read_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
+    cost: float | None = None
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class CompactionFinished(EventLocation):
     detail: str = ""
     before_tokens: int | None = None
     after_tokens: int | None = None
+    source: CompactionSource = "manual"
 
 
 @dataclass(frozen=True)

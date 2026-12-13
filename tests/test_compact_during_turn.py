@@ -23,6 +23,7 @@ from tests.test_mcp_discovery import config_file, server
 from tests.test_mcp_tool_calls import load, native_calls
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_write_file import write_call
 
@@ -173,14 +174,15 @@ async def test_rejected_step_counts_toward_the_budget_but_stays_pending(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     task = "Plan the pending edit. " * 150
-    denied = ControlledSSE(batch_events(protocol, (write_call("blocked", "notes", "no"),)), gate_after=0)
+    # The rejected option exceeds the single-result budget while the decision still fits.
+    command = command_call("blocked", "ls --" + "invalid" * 500 + " notes")
+    denied = ControlledSSE(batch_events(protocol, (command,)), gate_after=0)
     answer = ControlledSSE(reply_events(protocol, text="Need clarification."), gate_after=3)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY), text_response(protocol, "Recent."), denied,
         text_response(protocol, RESPONSE), answer, text_response(protocol, "Next."),
     ])
-    # Force the rejection itself to be saved before the next decision.
-    config = replace(provider_config(protocol), context_window=1024)
+    config = replace(provider_config(protocol), context_window=16_000)
     async with create_agent(config, transport=transport) as agent:
         await complete_turn(agent, "Review.")
         await complete_turn(agent, "Check.")

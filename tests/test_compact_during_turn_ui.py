@@ -1,6 +1,7 @@
 """Submit manual compaction while the terminal is showing a real command."""
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -10,11 +11,49 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_manual_compaction import RESPONSE
+from tests.test_manual_compaction import OLD_REPLY, RESPONSE
+from tests.test_mcp_tool_calls import call
+from tests.test_model_and_auto_compaction import decision_batch
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_run_command import command_call, wait_for_text
-from tests.test_tool_batch import result_pairs
+from tests.test_tool_batch import read_call, result_pairs
 from tests.tui_support import screen_text
+
+
+@pytest.mark.parametrize("source", ["manual", "model", "auto"])
+async def test_transcript_shows_one_compaction_with_the_highest_priority_source(
+    source: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "notes").write_text("Ready.")
+    tool = read_call("read", "notes") if source == "auto" else call("model", "compact_context", focus="Keep tests.")
+    pending = ControlledSSE(decision_batch("anthropic", 9_600, tool), gate_after=0)
+    transport = RecordingTransport([
+        text_response("anthropic", OLD_REPLY), pending,
+        text_response("anthropic", RESPONSE), text_response("anthropic", "Continued."),
+    ])
+    config = replace(provider_config(), context_window=12_000)
+    app = RepluxApp(create_agent(config, transport=transport), model="test")
+    async with app.run_test(size=(110, 45)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "Review."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        prompt.text = "Continue."
+        try:
+            await pilot.press("enter")
+            await asyncio.wait_for(pending.blocked.wait(), 3)
+            if source == "manual":
+                prompt.text = "/compact Keep paths."
+                await pilot.press("enter")
+        finally:
+            pending.release.set()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        await pilot.pause()
+        screen = screen_text(app)
+        assert screen.count("Context compacted") == 1 and f"Context compacted ({source})" in screen
+        assert "private draft" not in screen and screen.count("Continued.") == 1
+        assert len(transport.requests) == 4
 
 
 @pytest.mark.parametrize("cancel", [False, True])

@@ -45,6 +45,7 @@ _TOOL_ACTIONS = {
     "read_file": ("Read", "Reading…"), "write_file": ("Write", "Writing…"),
     "edit_file": ("Edit", "Editing…"), "find_files": ("Find", "Finding…"),
     "search_content": ("Search", "Searching…"), "run_command": ("Run", "Running…"),
+    "compact_context": ("Request compaction", "Requesting compaction…"),
 }
 
 
@@ -674,7 +675,7 @@ class RepluxApp(App[None]):
             return
         self._show_activity("Working…")
         if event.reason == "completed":
-            message = f"Context compacted (manual) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
+            message = f"Context compacted ({event.source}) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
         elif event.reason == "cancelled":
             message = "Compaction cancelled."
         else:

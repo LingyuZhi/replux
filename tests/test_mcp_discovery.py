@@ -26,10 +26,14 @@ def server(log: Path, *args: str, **settings: object) -> dict[str, object]:
     }
 
 
-def config_file(path: Path, servers: dict[str, object], protocol: str = "anthropic") -> Path:
+def config_file(
+    path: Path, servers: dict[str, object], protocol: str = "anthropic", *, context_window: int | None = None,
+) -> Path:
+    provider = PROVIDERS_YAML.replace("protocol: anthropic", f"protocol: {protocol}")
+    if context_window is not None:
+        provider += f"    context_window: {context_window}\n"
     path.write_text(
-        PROVIDERS_YAML.replace("protocol: anthropic", f"protocol: {protocol}")
-        + yaml.safe_dump({"mcp_servers": servers}, sort_keys=False),
+        provider + yaml.safe_dump({"mcp_servers": servers}, sort_keys=False),
         encoding="utf-8",
     )
     return path

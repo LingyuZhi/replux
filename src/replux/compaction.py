@@ -31,9 +31,14 @@ def compaction_boundary(result_index: Path | None) -> str:
     return message
 
 
-def summary_prompt(focus: str, *, resume_request: bool = False) -> str:
+def summary_prompt(focus: str, *, model_focus: str = "", resume_request: bool = False) -> str:
     headings = "\n".join(HEADINGS)
     emphasis = f"\nFocus: {focus}\n" if focus else ""
+    if model_focus:
+        emphasis += (
+            "The user's instructions and focus take priority. Use the model's suggestions only where "
+            f"they do not conflict.\nModel suggestions: {model_focus}\n"
+        )
     if resume_request:
         emphasis += "The latest user request will follow the summary verbatim. Do not quote it again.\n"
     return f"""Do not call tools.

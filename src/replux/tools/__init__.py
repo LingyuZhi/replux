@@ -6,6 +6,7 @@ from replux.tools.base import (
     FILE_OPERATION_TIMEOUT_SECONDS, FileOperationTimeout, PreparedToolCall, Tool, ToolCategory, ToolDefinition,
     ToolParams, ToolRegistry, ToolResult, ToolStatus, run_file_operation, summarize_arguments,
 )
+from replux.tools.compact_context import CompactContextTool
 from replux.tools.edit_file import EditFileTool
 from replux.tools.find_files import FindFilesTool
 from replux.tools.image import ToolImage
@@ -34,4 +35,5 @@ def create_default_registry(
     registry.register(RunCommandTool(root, session, bash=bash))
     registry.register(FindFilesTool(root, ripgrep=ripgrep))
     registry.register(SearchContentTool(root, ripgrep=ripgrep))
+    registry.register(CompactContextTool())
     return registry

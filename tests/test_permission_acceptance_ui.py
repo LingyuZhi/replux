@@ -89,6 +89,9 @@ async def test_permission_choices_and_mode_switches_in_one_app(permission_projec
         await pilot.wait_for_scheduled_animations()
         assert transcript.scroll_y < bottom and "Review context line" in screen_text(app)
         assert "Target: once.txt" in screen_text(app)
+        await pilot.press("pagedown")
+        await pilot.wait_for_scheduled_animations()
+        assert transcript.is_vertical_scroll_end
         await pilot.press("1")
         await pilot.pause()
         assert (root / "once.txt").read_text() == "first" and "Target: session.txt" in screen_text(app)

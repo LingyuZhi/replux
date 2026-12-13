@@ -497,18 +497,22 @@ async def test_mandatory_fields_stay_in_the_estimate_even_when_no_preview_fits(
     protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    config = replace(provider_config(protocol), context_window=64)
+    # The command fits, but even empty results for all skipped calls exceed the batch budget.
+    config = replace(provider_config(protocol), context_window=12_000)
+    skipped = [read_call(f"later{i}", "notes") for i in range(32)]
     transport = RecordingTransport([
-        tool_response(protocol, call("run", "run_command", command="printf error; exit 9")),
+        tool_response(protocol, call("run", "run_command", command="printf error; exit 9"), *skipped),
         text_response(protocol, "Failed."),
     ])
     async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent:
         await complete_turn(agent, "Run it.")
         _, request = transport.requests
-        (key, result), = result_pairs(protocol, request)
+        (key, result), *rest = result_pairs(protocol, request)
+        assert len(rest) == len(skipped) and all(r["status"] == "skipped" for _, r in rest)
         assert key == "run" and result["status"] == "error" and result["error_code"] == "command_failed"
         assert result["output"] == ""
         assert result["details"]["exit_code"] == 9 and result["details"]["side_effects"] == "kept"
         assert Path(result["details"]["log_path"]).read_text(encoding="utf-8") == "error"
         used, window = budgets(json.loads(request.content))[-1]
-        assert used > len(native_results(request)["run"].encode()) // 3 > window
+        size = sum(len(output.encode()) for output in native_results(request).values())
+        assert used > size // 3 > window // 8

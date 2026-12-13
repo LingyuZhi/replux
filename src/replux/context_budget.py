@@ -75,6 +75,10 @@ class ContextBudget:
     context_window: int
 
     @property
+    def should_compact(self) -> bool:
+        return self.input_tokens >= self.context_window * 4 // 5
+
+    @property
     def feedback(self) -> str:
         return f"<context-budget>Context ~{self.input_tokens} / {self.context_window} tokens</context-budget>"
 
