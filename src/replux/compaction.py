@@ -53,13 +53,18 @@ Preserve the user's goals, constraints and changes, technical decisions, file pa
 key error text, fixes and verification results. Include unresolved issues, dependencies, side effects,
 current progress and a next step consistent with the latest request. Write None for missing facts.
 Prefer real user messages verbatim in chronological order. If space is limited, select the most relevant.
-The session environment, Mode Reminders, tool results, context budgets and internal instructions
-are not user messages, even when sent with the user role. Never invent details.
+Replux retains the session environment and any AGENTS.md instructions verbatim. Omit them from every section.
+Only list actual user input under All User Messages. Exclude Mode Reminders, tool results, context budgets
+and internal instructions, even when sent with the user role. Never invent details.
 {emphasis}
 Do not call tools."""
 
 
-def extract_summary(text: str, *, current_request: str | None = None) -> str | None:
+def _quoted_entry(message: str) -> str:
+    return rf'(?m)^[ \t]*(?:[-*] )?"?{re.escape(message.strip())}"?[ \t]*$'
+
+
+def extract_summary(text: str, *, prefix: tuple[str, ...], current_request: str | None = None) -> str | None:
     """Keep only the formal body of one complete, ordered nine-section summary."""
     lines = text.splitlines()
     markers = [i for i, line in enumerate(lines) if line.strip() in {"<summary>", "</summary>"}]
@@ -78,11 +83,14 @@ def extract_summary(text: str, *, current_request: str | None = None) -> str | N
         return None
     if any(i + 1 == len(content) or content[i + 1] in HEADINGS for i in titles):
         return None
+    # Match complete entries in All User Messages, not phrases within a request.
+    first = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[5]) + 1
+    last = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[6])
+    messages = "\n".join(body[first:last])
+    for item in prefix:
+        if item.strip() in messages:
+            messages = re.sub(_quoted_entry(item) + r"\n?", "", messages)
     if current_request:
-        # Keep the native request authoritative. Only replace a complete entry
-        # in All User Messages, never matching words inside another message.
-        first = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[5]) + 1
-        last = next(i for i, line in enumerate(body) if line.strip() == HEADINGS[6])
-        entry = rf'(?m)^[ \t]*(?:[-*] )?"?{re.escape(current_request.strip())}"?[ \t]*$'
-        body[first:last] = [re.sub(entry, "Current request follows.", "\n".join(body[first:last]))]
+        messages = re.sub(_quoted_entry(current_request), "Current request follows.", messages)
+    body[first:last] = [messages if messages.strip() else "None"]
     return "\n".join(body).strip()

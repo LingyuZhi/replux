@@ -69,8 +69,11 @@ raise SystemExit(app.return_code)
         stdin=slave,
         stdout=slave,
         stderr=slave,
-        cwd=Path(__file__).resolve().parents[1],
-        env={**os.environ, "TERM": "xterm-256color", "REPLUX_TEST_PROTOCOL": protocol, "REPLUX_TEST_SCENARIO": entry},
+        cwd=tmp_path,
+        env={
+            **os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1]), "TERM": "xterm-256color",
+            "REPLUX_TEST_PROTOCOL": protocol, "REPLUX_TEST_SCENARIO": entry,
+        },
     )
     output = bytearray()
 

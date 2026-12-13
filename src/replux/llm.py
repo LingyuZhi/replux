@@ -192,6 +192,8 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 
 class LLMClient(ABC):
+    startup_warnings: tuple[str, ...] = ()
+
     def start(self) -> None:
         """Start any background discovery once the event loop is running."""
 

@@ -373,6 +373,7 @@ class RepluxApp(App[None]):
     #startup-info { width: 1fr; height: 3; margin-top: 1; }
     #startup-info Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #startup-model, #startup-directory { color: $text-muted; }
+    .startup-warning { height: 1; color: $warning; text-wrap: nowrap; text-overflow: ellipsis; }
     .message { height: auto; margin-top: 1; color: $foreground; }
     .message-marker { width: 2; height: 1; }
     .plan-message > .message-marker { width: 6; color: #c6b8eb; }
@@ -439,6 +440,8 @@ class RepluxApp(App[None]):
                         yield Static(f"[bold]Replux[/bold] [dim]v{version('replux')}[/dim]", id="startup-title")
                         yield Static(self._model, id="startup-model", markup=False)
                         yield Static(display_directory, id="startup-directory", markup=False)
+                for warning in self._agent.startup_warnings:
+                    yield Static(warning, classes="startup-warning", markup=False)
 
     def on_mount(self) -> None:
         self.query_one("#transcript", VerticalScroll).anchor()

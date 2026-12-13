@@ -25,6 +25,7 @@ from replux.events import (
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
     TurnFinished, TurnReason, UserMessageAccepted,
 )
+from replux.instructions import load_instructions
 from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, InputTooLongError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
@@ -109,7 +110,13 @@ class Agent(LLMClient, Generic[ContextItem]):
             if permissions is not None
             else PermissionChecker(PathSandbox(root, session=tools.session))
         )
-        self._context: list[ContextItem] = [adapter.user_message(session_environment(root))]
+        project_root, environment = session_environment(root)
+        instructions, self.startup_warnings = load_instructions(root, project_root)
+        if instructions:
+            environment += "\n\nThe next message contains AGENTS.md instructions, highest priority first."
+        self._prefix_text = (environment, instructions) if instructions else (environment,)
+        self._prefix = [adapter.user_message(text) for text in self._prefix_text]
+        self._context = self._prefix.copy()
         self._step_starts: list[int] = []
         self._committed_steps = 0
         self._latest_request: _PinnedMessages[ContextItem] | None = None
@@ -251,11 +258,13 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> CompactionFinished:
         if response.tool_calls:
             return CompactionFinished("failed", "The summary contained a tool call.")
-        summary = extract_summary(response.text, current_request=request.user_input if request else None)
+        summary = extract_summary(
+            response.text, prefix=self._prefix_text, current_request=request.user_input if request else None,
+        )
         if summary is None:
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
         boundary = compaction_boundary(self._tools.session.result_index)
-        candidate = [self._context[0], self._adapter.user_message(summary), self._adapter.user_message(boundary)]
+        candidate = [*self._prefix, self._adapter.user_message(summary), self._adapter.user_message(boundary)]
         if self._latest_plan is not None and self._latest_plan.step <= self._committed_steps - len(recent):
             candidate.extend(self._latest_plan.items)
         if request is not None:
@@ -279,6 +288,17 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, final_events: deque[AgentEvent], pending: _PendingInput[ContextItem] | None = None, *,
         turn_id: int | None = None, step: int | None = None, model_focus: str = "", source: CompactionSource = "manual",
     ) -> AsyncGenerator[AgentEvent, None]:
+        if pending is not None and pending.messages:
+            _, minimum = self._step_input(pending, history=self._prefix)
+            if minimum.input_tokens >= minimum.context_window:
+                advice = "Send a shorter request."
+                if len(self._prefix) > 1:
+                    advice = "Send a shorter request or shorten AGENTS.md and start a new session."
+                raise LLMError(
+                    f"The startup context and this request alone fill the context window "
+                    f"({minimum.input_tokens} / {minimum.context_window} tokens). "
+                    f"/compact cannot reduce them. {advice}"
+                )
         paused = self._compaction_paused and source != "manual"
         recent = deque() if paused else self._recent_steps(early=source != "auto")
         if source == "auto" and not recent:
@@ -288,12 +308,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._compact_focus = None
                 final_events.append(CompactionFinished("skipped", NO_OLDER_STEPS, turn_id=turn_id, step=step))
             raise LLMError(f"The input exceeds the context window. {NO_OLDER_STEPS} Send a shorter request.")
-        if source in {"auto", "recovery"} and pending is not None and pending.messages:
-            # Even dropping all history cannot shrink the new request and environment.
-            _, minimum = self._step_input(pending, history=self._context[:1])
-            if minimum.input_tokens >= minimum.context_window:
-                raise LLMError("This request alone fills the context window. Send a shorter request.")
-
         focus = self._compact_focus
         self._compacting = True
         result = CompactionFinished("cancelled")

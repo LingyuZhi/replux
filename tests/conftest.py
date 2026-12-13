@@ -1,4 +1,4 @@
-"""Shared test fixtures isolating tests from the host home directory."""
+"""Keep local configuration and project instructions out of test sessions."""
 
 from pathlib import Path
 
@@ -6,18 +6,17 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_home(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Point HOME to an empty temporary directory so tests never read host ~/.replux files."""
+def _isolate_startup(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
-    return home
+    monkeypatch.chdir(tmp_path_factory.mktemp("workspace"))
 
 
 @pytest.fixture
-def permission_project(tmp_path: Path, _isolate_home: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+def permission_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "project"
     project_config = root / ".replux"
-    user_config = _isolate_home / ".replux"
+    user_config = Path.home() / ".replux"
     project_config.mkdir(parents=True)
     user_config.mkdir()
     (user_config / "permissions.yaml").write_text("allowed_paths: [../shared]\n", encoding="utf-8")
