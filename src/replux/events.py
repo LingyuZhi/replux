@@ -1,6 +1,6 @@
 """UI-independent Turn events; protocol deltas receive their location in Agent."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, TYPE_CHECKING
 
 from replux.permissions.types import PermissionResolution
@@ -146,6 +146,7 @@ class TurnFinished(EventLocation):
     """Cleanup is complete. This is the last event delivered for the Turn."""
 
     reason: TurnReason
+    duration_seconds: float | None = field(default=None, compare=False)
 
 
 AgentEvent = (

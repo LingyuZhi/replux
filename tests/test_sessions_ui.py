@@ -1,0 +1,295 @@
+"""Session selection through the keyboard, screen and actual provider requests."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timedelta
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+from textual.pilot import Pilot
+from textual.widgets import TextArea
+
+from replux.agent import create_agent
+from replux.tui import RepluxApp
+from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
+from tests.test_permission_acceptance import complete_turn
+from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_project_instructions import main_checkout as main_checkout
+from tests.tui_support import screen_text
+
+
+async def submit(app: RepluxApp, pilot: Pilot[None], text: str) -> None:
+    app.query_one("#prompt", TextArea).text = text
+    await pilot.press("enter")
+    await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+    await pilot.pause()
+
+
+async def test_session_menu_starts_fresh_or_resumes_only_this_directory(
+    main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = main_checkout / "src"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as previous:
+        await complete_turn(previous, "Other directory")
+
+    monkeypatch.chdir(main_checkout)
+    rules = Path("AGENTS.md")
+    rules.write_text("Initial instructions.")
+    transport = RecordingTransport([
+        ControlledSSE(thinking_events(("Look at tests.",), text="Original reply.")),
+        ControlledSSE(reply_events(text="Separate reply.")), ControlledSSE(reply_events(text="Next reply.")),
+    ])
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(110, 33)) as pilot:
+        await submit(app, pilot, "Original task")
+        first = agent.session.meta.id
+        await submit(app, pilot, "/plan")
+        await pilot.press(*"/session", "enter")
+        screen = screen_text(app)
+        assert "New session" in screen and "Original task" in screen and "Current" in screen
+        assert "Last active" in screen and "Other directory" not in screen
+        await pilot.press("escape")
+        assert "Plan Mode" in screen_text(app) and "New session" not in screen_text(app)
+        rules.write_text("New instructions.")
+        await submit(app, pilot, "/session")
+        await pilot.press("enter")
+        assert agent.session.meta.id != first and agent.mode == "work"
+        assert "Original task" not in screen_text(app) and "Work Mode" in screen_text(app)
+        await submit(app, pilot, "Separate task")
+        assert b"New instructions." in transport.requests[1].content and b"Original task" not in transport.requests[1].content
+
+        rules.write_text("Resumed instructions.")
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "down", "enter")
+        await pilot.pause()
+        assert agent.session.meta.id == first and len(transport.requests) == 2
+        screen = screen_text(app)
+        assert "Original task" in screen and "Original reply." in screen and "Separate task" not in screen
+        assert "Thoughts" in screen and "Finished in" in screen and "Look at tests." not in screen
+        assert not app.query_one("#prompt", TextArea).text
+        await submit(app, pilot, "Continue")
+        request = json.loads(transport.requests[2].content)
+        assert request["messages"][1]["content"] == "Resumed instructions."
+        assert b"Original task" in transport.requests[2].content and b"Separate task" not in transport.requests[2].content
+        assert all(b"/session" not in r.content for r in transport.requests)
+
+
+async def test_incompatible_history_is_read_only_and_fragments_stay_out_of_the_next_request() -> None:
+    cancelled = ControlledSSE(thinking_events(("Visible thought",), text="First fragment"), gate_after=10)
+    failed = ControlledSSE(reply_events(text="Second fragment")[:-1])
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport([cancelled, failed])) as agent:
+        stream = agent.stream_reply("Old conversation")
+        await asyncio.wait_for(cancelled.blocked.wait(), 2)
+        await stream.aclose()
+        _ = [event async for event in agent.stream_reply("Retry")]
+        path = agent.session.path
+    saved = (path / "messages.jsonl").read_bytes()
+
+    other = provider_config("openai")
+    transport = RecordingTransport(ControlledSSE(reply_events("openai", text="Unrelated.")))
+    agent = create_agent(other, transport=transport)
+    current = agent.session.meta.id
+    app = RepluxApp(agent, model=other.model)
+    async with app.run_test(size=(105, 36)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "down")
+        assert "Read-only" in screen_text(app)
+        await pilot.press("tab")
+        assert "View history" in screen_text(app) and "Resume" not in screen_text(app)
+        assert "Rename" in screen_text(app) and "Delete" in screen_text(app)
+        await pilot.press("escape")
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Read-only" in screen and "Old conversation" in screen and "Thoughts" in screen
+        assert "First fragment" in screen and "Cancelled after" in screen
+        assert "Second fragment" in screen and "Failed after" in screen
+        await pilot.press("t", "e", "s", "t", "enter")
+        assert not transport.requests and agent.session.meta.id == current
+        await pilot.press("escape", "escape")
+        assert "Old conversation" not in screen_text(app)
+        await submit(app, pilot, "Separate work")
+        assert b"Old conversation" not in transport.requests[0].content
+    assert (path / "messages.jsonl").read_bytes() == saved
+
+    transport = RecordingTransport(ControlledSSE())
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(105, 36)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await pilot.pause()
+        assert "First fragment" in screen_text(app) and "Second fragment" in screen_text(app)
+        await submit(app, pilot, "Try again")
+        [request] = transport.requests
+        assert b"fragment" not in request.content and b"Old conversation" not in request.content
+
+
+async def test_live_and_resumed_transcripts_show_the_same_agent_duration() -> None:
+    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        with patch("replux.agent.time") as clock:
+            clock.monotonic.side_effect = (100.0, 106.5)
+            await submit(app, pilot, "Timed task")
+        assert "Finished in 6.5s" in screen_text(app)
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert "Finished in 6.5s" in screen_text(app)
+
+
+async def test_replaying_plan_mode_text_keeps_visible_content_and_hides_delivery_markers() -> None:
+    transport = RecordingTransport(ControlledSSE(reply_events(text=PLAN_RESPONSE)))
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(95, 42)) as pilot:
+        await submit(app, pilot, "/plan")
+        await submit(app, pilot, "Propose a change")
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Work Mode" in screen and "Update the notes." in screen and "Plan" in screen
+        assert "<plan>" not in screen and "</plan>" not in screen and len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("seconds", [-1, 0, 1])
+async def test_resume_gap_is_visible_and_sent_only_once_after_more_than_a_day(protocol: str, seconds: int) -> None:
+    config = provider_config(protocol)
+    if protocol == "anthropic":
+        config = replace(config, model="claude-opus-5-5")
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE(reply_events(protocol)))) as previous:
+        await complete_turn(previous, "Old task")
+        last_active = datetime.fromisoformat(previous.session.meta.last_active_at)
+        path = previous.session.path
+
+    first_reply = thinking_events() if protocol == "anthropic" else reply_events(protocol)
+    transport = RecordingTransport([ControlledSSE(first_reply), ControlledSSE(reply_events(protocol))])
+    app = RepluxApp(create_agent(config, transport=transport), model=config.model)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await submit(app, pilot, "/session")
+        with patch("replux.sessions.datetime", wraps=datetime) as clock:
+            clock.now.return_value = last_active + timedelta(days=1, seconds=seconds)
+            await pilot.press("end", "enter")
+            await pilot.pause()
+        assert not transport.requests
+        assert ("Resumed session · Last active" in screen_text(app)) == (seconds > 0)
+        await submit(app, pilot, "Continue now")
+        await submit(app, pilot, "And again")
+    field = "messages" if protocol == "anthropic" else "input"
+    for index, request in enumerate(transport.requests):
+        messages = json.loads(request.content)[field]
+        reminders = [
+            m["content"] for m in messages if isinstance(m.get("content"), str)
+            and "repository state" in m["content"].lower() and "dependencies" in m["content"].lower()
+        ]
+        if seconds > 0 and index == 0:
+            [reminder] = reminders
+            assert "files" in reminder.lower() and "verify" in reminder.lower()
+            assert "Continue now" not in reminder and "Old task" not in reminder
+        else:
+            assert not reminders
+    assert "repository state" not in (path / "messages.jsonl").read_text()
+    if protocol == "anthropic":
+        assert (b"opaque-signature" in transport.requests[1].content) == (seconds <= 0)
+
+
+async def test_actions_distinguish_same_titles_and_delete_only_the_confirmed_directory() -> None:
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as previous:
+        await complete_turn(previous, "Shared")
+        target = previous.session.path
+    meta = json.loads((target / "meta.json").read_text())
+    meta["summary"] = "First conversation summary"
+    (target / "meta.json").write_text(json.dumps(meta))
+    (target / "results.jsonl").write_text("index")
+    (target / "artifacts").mkdir()
+    (target / "artifacts" / "output.log").write_text("evidence")
+    notes = [target.parent.parent / "memories.md", Path.home() / ".replux/memories.md"]
+    for path in notes:
+        path.write_text("Keep this note.")
+    before = {f: f.read_bytes() for f in target.rglob("*") if f.is_file()}
+
+    transport = RecordingTransport([ControlledSSE(), ControlledSSE()])
+    agent = create_agent(config, transport=transport)
+    retained = agent.session.path
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(112, 36)) as pilot:
+        await submit(app, pilot, "Original name")
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "tab")
+        screen = screen_text(app)
+        assert all(label in screen for label in ("Actions", "Resume", "Rename", "Show file path", "Delete"))
+        await pilot.press("down", "enter", *"Shared", "enter")
+        await pilot.press("down")
+        screen = screen_text(app)
+        assert screen.count("Shared") == 2 and "First conversation summary" in screen
+        await pilot.press("tab", "down", "down", "enter")
+        assert str(target) in "".join(screen_text(app).replace("│", "").split())
+        await pilot.press("escape", "end", "enter")
+        screen = screen_text(app)
+        assert "Delete" in screen and "Shared" in screen and target.name in screen and "Cancel" in screen
+        await pilot.press("escape")
+        assert {f: f.read_bytes() for f in target.rglob("*") if f.is_file()} == before
+        await pilot.press("end", "enter", "down", "enter")
+        assert not target.exists() and retained.is_dir()
+        assert screen_text(app).count("Shared") == 1
+        await pilot.press("down", "tab", "home", "enter")
+        assert "Original name" in screen_text(app)
+        await submit(app, pilot, "Continue after rename")
+        assert len(transport.requests) == 2
+        assert b"Original name" in transport.requests[-1].content and b"Shared" not in transport.requests[-1].content
+    assert all(path.read_text() == "Keep this note." for path in notes)
+    meta = json.loads((retained / "meta.json").read_text())
+    assert meta["manual_title"] and meta["title"] == "Shared" and meta["message_count"] == 4
+
+    app = RepluxApp(create_agent(config, transport=RecordingTransport([])), model=config.model)
+    async with app.run_test(size=(105, 30)) as pilot:
+        await submit(app, pilot, "/session")
+        assert screen_text(app).count("Shared") == 1 and "First conversation summary" not in screen_text(app)
+
+
+async def test_long_titles_leave_the_exact_target_visible_when_deleting_the_current_session() -> None:
+    transport = RecordingTransport([ControlledSSE(), ControlledSSE()])
+    agent = create_agent(provider_config(), transport=transport)
+    path = agent.session.path
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(80, 24)) as pilot:
+        await submit(app, pilot, "项目说明" * 250)
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "tab", "end", "enter")
+        screen = screen_text(app)
+        assert path.name in screen and "Cancel" in screen and "Esc cancel" in screen
+        await pilot.press("down", "enter")
+        assert not path.exists() and agent.session.path != path
+        assert "项目说明" not in screen_text(app)
+        await submit(app, pilot, "Fresh")
+        assert "项目说明" not in transport.requests[-1].content.decode()
+
+
+async def test_an_outdated_session_prompts_for_resume_and_keeps_the_unsent_draft() -> None:
+    config = provider_config()
+    transport = RecordingTransport([ControlledSSE(), ControlledSSE()])
+    async with create_agent(config, transport=transport) as first:
+        await complete_turn(first, "Initial")
+        app = RepluxApp(create_agent(config, transport=transport), model="test")
+        async with app.run_test(size=(110, 28), notifications=True) as pilot:
+            await submit(app, pilot, "/session")
+            await pilot.press("end", "enter")
+            await complete_turn(first, "Updated elsewhere")
+            await submit(app, pilot, "Keep this draft")
+            assert "Session changed elsewhere" in screen_text(app)
+            assert app.query_one("#prompt", TextArea).text == "Keep this draft"
+            assert len(transport.requests) == 2
+            await submit(app, pilot, "/session")
+            await pilot.press("down", "enter")
+            assert "Updated elsewhere" in screen_text(app)

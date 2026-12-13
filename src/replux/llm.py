@@ -32,6 +32,7 @@ from replux.tools import ToolDefinition, ToolResult
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
+    from replux.sessions import SavedTurn, Session
 
 
 StreamEvent = AgentEvent
@@ -193,6 +194,11 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 class LLMClient(ABC):
     startup_warnings: tuple[str, ...] = ()
+    session: "Session"
+
+    def switch_session(self, session_id: str | None = None) -> list["SavedTurn"]:
+        """Start a new Conversation or resume one in the startup directory."""
+        raise NotImplementedError
 
     def start(self) -> None:
         """Start any background discovery once the event loop is running."""
@@ -288,6 +294,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
 
     _config: ProviderConfig
     _last_input: RequestInput | None = None
+
+    @property
+    def protocol(self) -> str:
+        return self._config.protocol
+
+    @property
+    def model(self) -> str:
+        return self._config.model
 
     @abstractmethod
     def _definitions(self, tools: Sequence[ToolDefinition]) -> Sequence[Mapping[str, object]]:
@@ -466,7 +480,11 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             if message["role"] != "assistant" or isinstance(content, str):
                 messages.append(message)
                 continue
-            blocks = [block for block in content if not isinstance(block, (ThinkingBlock, RedactedThinkingBlock))]
+            blocks = [
+                block for block in content
+                if not isinstance(block, (ThinkingBlock, RedactedThinkingBlock))
+                and not (isinstance(block, dict) and block.get("type") in {"thinking", "redacted_thinking"})
+            ]
             if blocks:
                 messages.append({"role": "assistant", "content": blocks})
         return messages

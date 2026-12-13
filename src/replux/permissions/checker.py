@@ -30,6 +30,9 @@ class PermissionChecker:
         """Record an exact allow rule in the in-memory session layer."""
         self._rules.add_session_rule(rule, effect="allow")
 
+    def clear_session_rules(self) -> None:
+        self._rules.clear_session_rules()
+
     async def allow_always(self, rule: str) -> Path:
         """Persist an exact allow rule atomically to the local YAML file and apply it immediately."""
         return await self._rules.persist_local_rule(rule, effect="allow")

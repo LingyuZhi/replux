@@ -273,6 +273,11 @@ class RuleEngine:
     def add_session_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
         self._session.add(validate_permission_effect(effect), parse_rule(rule))
 
+    def clear_session_rules(self) -> None:
+        self._session.allow.clear()
+        self._session.ask.clear()
+        self._session.deny.clear()
+
     def add_local_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
         self._local.add(validate_permission_effect(effect), parse_rule(rule))
 

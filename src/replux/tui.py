@@ -15,6 +15,7 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.content import Content
 from textual.events import Click, Key, Resize
 from textual.message import Message
+from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
@@ -27,8 +28,11 @@ from replux.events import (
 from replux.llm import IncompleteReplyError, LLMClient
 from replux.permission_panel import PermissionPanel
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
+from replux.plan import PlanDelivery, parse_plan
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
+from replux.session_menu import Selection, SessionMenu
+from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
 
 
@@ -41,6 +45,9 @@ SPARK_LOGO = "\n".join((
 ))
 
 _TOOL_STATUS_LABELS = {"success": "Success", "error": "Failed", "cancelled": "Cancelled", "skipped": "Skipped"}
+_OUTCOMES = {
+    "completed": "Finished in", "step_limit": "Stopped after", "cancelled": "Cancelled after", "failed": "Failed after",
+}
 _TOOL_ACTIONS = {
     "read_file": ("Read", "Reading…"), "write_file": ("Write", "Writing…"),
     "edit_file": ("Edit", "Editing…"), "find_files": ("Find", "Finding…"),
@@ -68,6 +75,58 @@ class ThinkingView(Collapsible):
         # Preserve the Transcript anchor and the user's current reading position.
         self._update_collapsed(collapsed)
         self.post_message(self.Collapsed(self) if collapsed else self.Expanded(self))
+
+
+async def _show_outcome(content: Vertical, reason: TurnReason, duration: float) -> None:
+    if reason == "step_limit":
+        await content.mount(Static("Step limit reached", classes="turn-status", markup=False))
+    await content.mount(Static(f"{_OUTCOMES[reason]} {duration:.1f}s", classes="turn-outcome", markup=False))
+
+
+async def _show_history(content: Vertical, turns: list[SavedTurn]) -> None:
+    for turn in turns:
+        await content.mount(UserMessage(turn.user_input))
+        if turn.thinking.strip():
+            await content.mount(ThinkingView(
+                Static(turn.thinking, classes="thinking-content", markup=False),
+                title="Thoughts", collapsed=True, collapsed_symbol="+", expanded_symbol="-", classes="thinking",
+            ))
+        plan_mode = turn.mode == "plan"
+        text = plan_display_text(turn.reply, complete=True) if plan_mode else turn.reply
+        plan = parse_plan(turn.reply) if plan_mode and turn.reason == "completed" else PlanDelivery()
+        if text.strip():
+            reply = ReplyMessage()
+            await content.mount(reply)
+            await reply.update(text)
+            if plan.text is not None:
+                reply.mark_plan()
+        if notice := turn.error or plan.notice:
+            await content.mount(Static(notice, classes="turn-status", markup=False))
+        await _show_outcome(content, turn.reason, turn.duration_seconds)
+
+
+class ReadOnlyHistory(ModalScreen[None]):
+    BINDINGS = [Binding("escape", "back", "Back", priority=True)]
+    DEFAULT_CSS = """
+    ReadOnlyHistory { background: $surface; }
+    ReadOnlyHistory > Static { padding: 0 2; background: $boost; }
+    """
+
+    def __init__(self, session: Session) -> None:
+        super().__init__()
+        self.session = session
+
+    def compose(self) -> ComposeResult:
+        yield Static(f"Read-only · {self.session.meta.protocol} · Esc back", markup=False)
+        with TranscriptScroll(id="transcript"):
+            yield Vertical(id="transcript-content")
+
+    async def on_mount(self) -> None:
+        await _show_history(self.query_one("#transcript-content", Vertical), self.session.read_turns())
+        self.query_one(TranscriptScroll).anchor()
+
+    def action_back(self) -> None:
+        self.dismiss()
 
 
 class ToolHeading(Horizontal, can_focus=True):
@@ -535,6 +594,13 @@ class RepluxApp(App[None]):
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
         command = user_input.strip()
+        if command == "/session":
+            if self._generating or not self._agent.is_idle:
+                self.notify("Wait for the active Turn to finish before switching sessions.", severity="warning")
+                return
+            prompt.clear()
+            self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
+            return
         if command in {"/plan", "/work"}:
             if self._generating or not self._agent.is_idle:
                 self.notify("Cancel the active Turn and wait for cleanup before switching modes.", severity="warning")
@@ -619,6 +685,26 @@ class RepluxApp(App[None]):
         prompt.clear()
         self.query_one(TurnActivity).start()
         self._run_request(text, compact=compact)
+
+    async def _select_session(self, selected: Selection) -> None:
+        prompt = self.query_one("#prompt", TextArea)
+        prompt.focus()
+        if selected is None:
+            return
+        turns = self._agent.switch_session(None if selected == "new" else selected.meta.id)
+        prompt.load_text("")
+        self.query_one("#mode", Static).update("Work Mode")
+        activity = self.query_one(TurnActivity)
+        activity.set_permission_mode(self._agent.permission_mode)
+        activity.update_budget()
+        content = self.query_one("#transcript-content", Vertical)
+        await content.remove_children([child for child in content.children if child.id != "startup"])
+        for warning in self._agent.startup_warnings:
+            await content.mount(Static(warning, classes="startup-warning", markup=False))
+        await _show_history(content, turns)
+        if gap := self._agent.session.resume_gap:
+            await content.mount(Static(f"Resumed session · Last active {gap} ago", classes="turn-outcome", markup=False))
+        self.query_one(TranscriptScroll).anchor()
 
     def action_cancel_or_quit(self) -> None:
         if not self._generating:
@@ -708,15 +794,16 @@ class RepluxApp(App[None]):
         thinking_controls: list[Collapsible] = []
         current_step: int | None = None
         tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
-        outcome: str | None = None
+        outcome: TurnReason | None = None
         terminal_reason: TurnReason | None = None
         plan_mode = self._agent.mode == "plan"
 
-        async def show_outcome() -> None:
+        async def show_outcome(elapsed: float | None = None) -> None:
             if outcome is not None and self.is_running:
-                elapsed = self.query_one(TurnActivity).elapsed
+                if elapsed is None:
+                    elapsed = self.query_one(TurnActivity).elapsed
                 self._follow_transcript()
-                await transcript.mount(Static(f"{outcome} {elapsed:.1f}s", classes="turn-outcome", markup=False))
+                await _show_outcome(transcript, outcome, elapsed)
 
         async def update_reply(*, complete: bool) -> None:
             nonlocal reply, displayed_text
@@ -824,26 +911,27 @@ class RepluxApp(App[None]):
             elif isinstance(event, AgentNotification):
                 await transcript.mount(Static(event.message, classes="turn-status", markup=False))
             elif isinstance(event, AgentFailed):
-                outcome = "Failed after"
+                outcome = "failed"
                 message = str(event.error) if isinstance(event.error, IncompleteReplyError) else f"Request failed: {event.error}"
                 await transcript.mount(Static(message, classes="turn-status", markup=False))
             elif isinstance(event, TurnFinished):
                 await update_reply(complete=True)
                 terminal_reason = event.reason
-                outcome = {
-                    "completed": "Finished in", "step_limit": "Stopped after",
-                    "cancelled": "Cancelled after", "failed": "Failed after",
-                }[event.reason]
-                if event.reason == "step_limit":
-                    await transcript.mount(Static("Step limit reached", classes="turn-status", markup=False))
-                await show_outcome()
+                outcome = event.reason
+                await show_outcome(event.duration_seconds)
 
         try:
             self._follow_transcript()
             await transcript.mount(user)
             if self._cancelling:
                 raise asyncio.CancelledError
-            events = self._agent.stream_reply(user_input)
+            try:
+                events = self._agent.stream_reply(user_input)
+            except SessionChanged as error:
+                await user.remove()
+                self.query_one("#prompt", TextArea).load_text(user_input)
+                self.notify(str(error), severity="warning", markup=False)
+                return
             async with aclosing(events):
                 while True:
                     try:
@@ -859,13 +947,13 @@ class RepluxApp(App[None]):
                         async for remaining in events:
                             await show(remaining)
                         raise
-            if outcome == "Cancelled after":
+            if outcome == "cancelled":
                 raise asyncio.CancelledError
             if outcome is None:
-                outcome = "Finished in"
+                outcome = "completed"
         except asyncio.CancelledError:
             if terminal_reason in {None, "cancelled"}:
-                outcome = "Cancelled after"
+                outcome = "cancelled"
                 for view in tools.values():
                     view.cancel()
                 raise

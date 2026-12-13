@@ -23,7 +23,7 @@ from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
-    TurnFinished, TurnReason, UserMessageAccepted,
+    ThinkingDelta, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.instructions import load_instructions
 from replux.llm import (
@@ -42,6 +42,7 @@ from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
+from replux.sessions import SavedTurn, Session
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -97,8 +98,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._streams: WeakSet[TurnEvents] = WeakSet()
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
-        self._mode: AgentMode = "work"
-        self._permission_mode: PermissionMode = validate_permission_mode(permission_mode)
+        self._startup_permission_mode = validate_permission_mode(permission_mode)
         root = tools.root if tools.root is not None else Path.cwd()
         self._mcp: MCPManager | None = None
         if mcp_servers:
@@ -110,8 +110,28 @@ class Agent(LLMClient, Generic[ContextItem]):
             if permissions is not None
             else PermissionChecker(PathSandbox(root, session=tools.session))
         )
-        project_root, environment = session_environment(root)
+        self._root = root
+        self._hitl_lock = asyncio.Lock()
+        self._pending_permissions: dict[str, _PendingPermission] = {}
+        self._rules_version = 0
+        self.switch_session()
+
+    def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
+        """Start in Work Mode and return the Transcript for the selected Conversation."""
+        self._require_idle("Wait for the active Turn to finish before switching sessions.")
+        adapter = self._adapter
+        root = self._root
+        project_root, project, environment = session_environment(root)
+        self.session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
+        self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
+        if self._active_stream is not None:
+            self._permissions.clear_session_rules()
+            self._tools.session.cleanup()
+            self._active_stream = None
+        self._mode: AgentMode = "work"
+        self._permission_mode = self._startup_permission_mode
+        adapter.reset_replay()
         if instructions:
             environment += "\n\nThe next message contains AGENTS.md instructions, highest priority first."
         self._prefix_text = (environment, *instructions)
@@ -129,9 +149,18 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._compaction_failures = 0
         self._active_budget: ContextBudget | None = None
         self._turn_id = 0
-        self._hitl_lock = asyncio.Lock()
-        self._pending_permissions: dict[str, _PendingPermission] = {}
-        self._rules_version = 0
+        turns = self.session.read_turns() if session_id is not None else []
+        for turn in turns:
+            self._turn_id = turn.turn_id
+            if turn.reason != "completed" or turn.has_tools or not turn.native:
+                continue
+            request = [adapter.user_message(mode_reminder(turn.mode)), adapter.user_message(turn.user_input)]
+            self._step_starts.append(len(self._context))
+            self._context.extend([adapter.user_message(turn.feedback), *request])
+            self._context.extend(adapter.after_prefix_change(turn.native))
+            self._committed_steps += 1
+            self._latest_request = _PinnedMessages(self._committed_steps, request, turn.user_input)
+        return turns
 
     def _require_idle(self, busy_message: str) -> None:
         if self._closed:
@@ -207,6 +236,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def stream_reply(self, user_input: str) -> TurnEvents:
         self.start()
+        self.session.check_current()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
         events = self._reply_events(user_input, self._turn_id, final_events)
@@ -407,6 +437,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         items = [item for step in pending.steps for item in step]
         payload = assembleAPIPayload(self._mode, self._tools, self._context if history is None else history, items)
         context = payload["context"]
+        if self._resume_reminder is not None:
+            # Keep this one-request reminder outside the committed Step.
+            context.append(self._adapter.user_message(
+                f"<system-reminder>Last active {self._resume_reminder} ago. "
+                "Verify the files, dependencies and repository state before continuing. "
+                "They may have changed.</system-reminder>"
+            ))
         feedback_at = len(context)
         context.extend(pending.messages)
         budget = self._adapter.context_budget(
@@ -435,6 +472,12 @@ class Agent(LLMClient, Generic[ContextItem]):
         reason: TurnReason = "step_limit"
         pending_usage: StepCacheUsage | None = None
         classifier = AutoClassifier(user_input, self._adapter.classifier_text)
+        started = time.monotonic()
+        thinking: list[str] = []
+        text: list[str] = []
+        failure = ""
+        has_tools = False
+        self.session.accept(turn_id, user_input, self._mode, self._adapter.model)
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
             if self._mcp is not None:
@@ -496,9 +539,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                             "Send a shorter request or reduce the conversation with /compact."
                         )
                     step += 1
+                    thinking.clear()
+                    text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
                     offered = self._tools.offered_tools(payload["tools"])
                     request = self._adapter.stream_response(**payload)
+                    reminded = self._resume_reminder is not None
+                    self._resume_reminder = None
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
                     async with aclosing(request) as events:
                         async for event in events:
@@ -508,8 +555,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                             elif isinstance(event, StepCacheUsage):
                                 pending_usage = replace(event, turn_id=turn_id, step=step)
                             else:
-                                if isinstance(event, TextDelta) and event.text:
-                                    replied = True
+                                if isinstance(event, TextDelta):
+                                    text.append(event.text)
+                                    replied = replied or bool(event.text)
+                                elif isinstance(event, ThinkingDelta):
+                                    thinking.append(event.text)
                                 yield replace(event, turn_id=turn_id, step=step)
                     assert response is not None
                 except LLMError as error:
@@ -526,6 +576,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                             yield usage
                             continue
                     reason = "failed"
+                    failure = str(error)
                     try:
                         if pending_usage is not None:
                             yield pending_usage
@@ -537,9 +588,17 @@ class Agent(LLMClient, Generic[ContextItem]):
                 current = payload["context"][-1 - len(next_input.messages):]
                 next_input.steps.append(current)
                 next_input.messages.clear()
-                current.extend(response.context_items)
+                if reminded:
+                    # The next request omits the reminder that preceded this response.
+                    current.extend(self._adapter.after_prefix_change(list(response.context_items)))
+                    self._adapter.reset_replay()
+                else:
+                    current.extend(response.context_items)
                 if not response.tool_calls:
                     # Commit only the complete native response, before publishing it.
+                    self.session.reply(
+                        turn_id, step, response.text, "".join(thinking), response.context_items, self._active_budget.feedback,
+                    )
                     commit_steps()
                     reason = "completed"
                     plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
@@ -559,6 +618,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if plan.notice is not None:
                         yield AgentNotification(plan.notice, turn_id=turn_id, step=step)
                     break
+                has_tools = True
+                text.clear()
+                thinking.clear()
                 usage, pending_usage = pending_usage, None
                 yield usage
                 results: dict[str, ToolResult] = {}
@@ -628,7 +690,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 final_events.append(CompactionFinished("cancelled", turn_id=turn_id, step=step))
             else:
                 turn.follow_up = self._start_compaction()
-        final_events.append(TurnFinished(reason, turn_id=turn_id, step=step))
+        if reason in {"cancelled", "failed"} and (text or thinking):
+            self.session.reply(turn_id, step, "".join(text), "".join(thinking))
+        duration = time.monotonic() - started
+        self.session.finish(turn_id, step, reason, duration, failure, has_tools=has_tools)
+        final_events.append(TurnFinished(reason, duration, turn_id=turn_id, step=step))
 
     @staticmethod
     def _permission_denied(denied_by: str, message: str, reason: str) -> ToolResult:

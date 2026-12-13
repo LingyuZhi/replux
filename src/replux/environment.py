@@ -11,15 +11,15 @@ import time
 _GIT_STATUS_CHARS = 4096
 
 
-def session_environment(directory: Path) -> tuple[Path, str]:
-    """Return the project root for instruction discovery and the startup message."""
+def session_environment(directory: Path) -> tuple[Path, Path, str]:
+    """Return the worktree root, local project identity and startup message."""
     captured = datetime.now(UTC).isoformat()
-    root, status = _git_status(directory)
+    root, project, status = _git_status(directory)
     if len(status) > _GIT_STATUS_CHARS:
         preview = status[:_GIT_STATUS_CHARS].rsplit("\n", 1)[0]
         omitted = len(status[len(preview):].lstrip("\n").splitlines())
         status = f"{preview}\n[{omitted} more Git status lines omitted]"
-    return root, (
+    return root, project, (
         "Replux session environment at startup\n"
         f"Working directory: {directory}\n"
         f"Operating system: {platform.system()} {platform.release()}\n"
@@ -28,7 +28,7 @@ def session_environment(directory: Path) -> tuple[Path, str]:
     )
 
 
-def _git_status(directory: Path) -> tuple[Path, str]:
+def _git_status(directory: Path) -> tuple[Path, Path, str]:
     env = {**os.environ, "LC_ALL": "C", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
     # GIT_CONFIG selects a different file for git config, but not for git status.
     env.pop("GIT_CONFIG", None)
@@ -64,9 +64,13 @@ def _git_status(directory: Path) -> tuple[Path, str]:
         )
         return status.stdout.rstrip("\n")
 
-    root = directory
+    root = project = directory
     try:
-        root = Path(git(directory, "rev-parse", "--show-toplevel").stdout.rstrip("\n"))
+        paths = git(directory, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir")
+        root, project = map(Path, paths.stdout.splitlines())
+        # Main and linked worktrees share the main checkout's original directory identity.
+        if project.name == ".git":
+            project = project.parent
         sections = [worktree_status(root, "--branch")]
         if (root / ".gitmodules").is_file():
             # Each populated submodule has its own filter configuration.
@@ -75,12 +79,12 @@ def _git_status(directory: Path) -> tuple[Path, str]:
                 changes = worktree_status(root / path)
                 if changes:
                     sections.append(f"Submodule {path}:\n{changes}")
-        return root, "\n".join(sections)
+        return root, project, "\n".join(sections)
     except FileNotFoundError:
-        return root, "Unavailable (git was not found)."
+        return root, project, "Unavailable (git was not found)."
     except subprocess.TimeoutExpired:
-        return root, "Unavailable (git timed out)."
+        return root, project, "Unavailable (git timed out)."
     except subprocess.CalledProcessError as error:
         if "not a git repository" in error.stderr:
-            return root, "Not a Git repository."
-        return root, f"Unavailable: {error.stderr.strip()}"
+            return root, project, "Not a Git repository."
+        return root, project, f"Unavailable: {error.stderr.strip()}"
