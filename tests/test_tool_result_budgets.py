@@ -19,6 +19,7 @@ from tests.test_mcp_results import LOOKUP, indexed_results, native_results, page
 from tests.test_mcp_tool_calls import call, load
 from tests.test_parallel_reads import ControlledRead
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
+from tests.test_run_command import wait_for_text
 from tests.test_tool_batch import open_client, read_call, result_pairs
 
 
@@ -188,6 +189,26 @@ async def test_command_budget_reuses_the_log_and_keeps_exit_and_capture_facts(
             assert details["exit_code"] == 17
         assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
     assert not log.exists()
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_cancelled_command_indexes_a_prefix_when_shutdown_output_exceeds_the_log_limit(
+    protocol: str, tmp_path: Path,
+) -> None:
+    registry = ToolRegistry()
+    registry.register(RunCommandTool(tmp_path, registry.session, log_limit=5))
+    command = "trap 'printf closing; exit 0' TERM; printf ready; echo ready > started; sleep 30 & wait"
+    transport = RecordingTransport([tool_response(protocol, call("run", "run_command", command=command))])
+    async with open_client(protocol, transport, registry) as agent, asyncio.timeout(5):
+        stream = agent.stream_reply("Run the measurement.")
+        await wait_for_text(tmp_path / "started")
+        agent.cancel()
+        result, = [e.result async for e in stream if isinstance(e, ToolFinished)]
+        assert result.status == "cancelled" and result.log is not None
+        log = Path(result.log.path)
+        assert log.read_bytes() == b"ready"
+        entry, = indexed_results(log)
+        assert entry["status"] == "cancelled" and entry["log_contents"] == "captured prefix only"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

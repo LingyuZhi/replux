@@ -227,12 +227,7 @@ def _result(
     elif limited:
         status = "error"
         error_code = "output_limit_exceeded"
-        notes.append(
-            f"Command stopped because captured output reached the {_byte_text(capture.log_limit)} log limit. "
-            f"The log at {log_path} contains only the captured prefix, not the complete command output."
-        )
-        details["log_path"] = str(log_path)
-        details["log_contents"] = "captured prefix only"
+        notes.append(f"Command stopped because captured output reached the {_byte_text(capture.log_limit)} log limit.")
     elif outcome.timed_out:
         status = "error"
         error_code = "timeout"
@@ -244,6 +239,10 @@ def _result(
     else:
         status = "success"
         notes.append(f"Command finished with exit code {outcome.return_code}.")
+    if limited:
+        notes.append(f"The log at {log_path} contains only the captured prefix, not the complete command output.")
+        details["log_path"] = str(log_path)
+        details["log_contents"] = "captured prefix only"
     if status != "success":
         notes.append("Changes the command already made were kept.")
         details["side_effects"] = "kept"
