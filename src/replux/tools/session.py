@@ -8,6 +8,11 @@ import tempfile
 
 
 _RESULT_INDEX = "results.jsonl"
+_ARTIFACTS = "artifacts"
+
+
+def projects_directory() -> Path:
+    return Path.home() / ".replux" / "projects"
 
 
 class SessionDirectory:
@@ -20,7 +25,7 @@ class SessionDirectory:
     def bind(self, archive: Path) -> None:
         self.cleanup()
         self._archive = archive
-        self._path = archive / "artifacts"
+        self._path = archive / _ARTIFACTS
 
     @property
     def path(self) -> Path:
@@ -41,7 +46,17 @@ class SessionDirectory:
             return ()
         if self._archive is None:
             return (self._path,)
-        return self._path, self._archive / _RESULT_INDEX
+        return self._path, self._index_path
+
+    def protects(self, resolved: Path) -> bool:
+        """A writable parent must not grant write access to another session's results."""
+        if self._archive is None:
+            return self._path is not None and resolved.is_relative_to(self._path.resolve())
+        if not resolved.is_relative_to(projects_directory().resolve()):
+            return False
+        return resolved.match(f"sessions/*/{_RESULT_INDEX}") or any(
+            path.match(f"sessions/*/{_ARTIFACTS}") for path in (resolved, *resolved.parents)
+        )
 
     def create_log(self) -> Path:
         descriptor, name = tempfile.mkstemp(prefix="command-", suffix=".log", dir=self.path)
@@ -54,16 +69,20 @@ class SessionDirectory:
             return Path(file.name)
 
     @property
+    def _index_path(self) -> Path:
+        return (self._archive or self.path) / _RESULT_INDEX
+
+    @property
     def result_index(self) -> Path | None:
         if self._path is None:
             return None
-        path = (self._archive or self._path) / _RESULT_INDEX
+        path = self._index_path
         return path if path.is_file() else None
 
     def append_results(self, entries: list[dict[str, object]]) -> None:
         """Keep one line per saved Tool Result so read_file can page through the index."""
         if entries:
-            with ((self._archive or self.path) / _RESULT_INDEX).open("a", encoding="utf-8") as file:
+            with self._index_path.open("a", encoding="utf-8") as file:
                 for entry in entries:
                     file.write(json.dumps(entry, ensure_ascii=False) + "\n")
 

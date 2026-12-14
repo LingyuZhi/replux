@@ -101,8 +101,7 @@ async def _show_history(content: Vertical, turns: list[SavedTurn]) -> None:
                 await reply.update(text)
                 if not step.calls and plan.text is not None:
                     reply.mark_plan()
-            for call in step.calls:
-                saved = step.results[call.id]
+            for call, saved in step.pairs():
                 view = ToolCallView(call.name, call.arguments, running=False)
                 await content.mount(view)
                 view.finish(saved.display, saved.duration_seconds)
@@ -766,7 +765,12 @@ class RepluxApp(App[None]):
                 activity.update_budget(self.query_one("#prompt", TextArea).text)
 
     async def _show_compaction(self, focus: str) -> None:
-        async with aclosing(self._agent.compact(focus)) as events:
+        try:
+            stream = self._agent.compact(focus)
+        except SessionChanged as error:
+            self.notify(str(error), severity="warning", markup=False)
+            return
+        async with aclosing(stream) as events:
             if self._cancelling:
                 self._agent.cancel()
             async for event in events:

@@ -233,7 +233,11 @@ class MCPToolWrapper(RegisteredTool):
             elif item.type == "image":
                 image = ToolImage.save(item.data, self.directory)
                 if image is None:
-                    return error_result("mcp_protocol_error", "Invalid MCP image content.")
+                    saved = [str(part.path) for part in parts if isinstance(part, ToolImage)]
+                    return ToolResult(
+                        "error", "Invalid MCP image content.", "mcp_protocol_error",
+                        {"image_paths": saved} if saved else {},
+                    )
                 parts.append(image)
         if result.is_error and not parts:
             parts.append("The MCP tool reported an error.")

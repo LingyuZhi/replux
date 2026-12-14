@@ -141,3 +141,40 @@ async def test_short_command_logs_have_a_read_only_index_subject_to_permissions(
         assert read["status"] == "success" and run.log.path in read["output"]
         assert write["error_code"] == "permission_denied" and write["details"]["denied_by"] == "path_sandbox"
         assert json.loads(index.read_text(encoding="utf-8")) == entry
+
+
+async def test_granting_the_parent_directory_keeps_previous_session_results_read_only() -> None:
+    transport = RecordingTransport([
+        tool_response("anthropic", call("run", "run_command", command="printf original")),
+        text_response("anthropic", "Recorded."),
+    ])
+    async with create_agent(
+        provider_config(), allowed_paths=["~"], permission_mode="bypassPermissions", transport=transport,
+    ) as agent:
+        await complete_turn(agent, "Collect results.")
+        index = agent.session.path / "results.jsonl"
+        original = index.read_bytes()
+        log = Path(json.loads(original)["log_path"])
+        agent.switch_session()
+        transport.enqueue(
+            tool_response("anthropic", write_call("log", str(log), "replacement")),
+            tool_response("anthropic", write_call("index", str(index), "replacement")),
+            text_response("anthropic", "Checked."),
+        )
+        await complete_turn(agent, "Check both paths.")
+    results = result_pairs("anthropic", transport.requests[-1])
+    assert [result["details"]["denied_by"] for _, result in results] == ["path_sandbox", "path_sandbox"]
+    assert log.read_text() == "original" and index.read_bytes() == original
+
+
+async def test_command_start_failure_does_not_leave_an_unindexed_log() -> None:
+    transport = RecordingTransport([
+        tool_response("anthropic", call("run", "run_command", command="echo ready")),
+        text_response("anthropic", "Could not start the command."),
+    ])
+    async with create_agent(provider_config(), transport=transport, bash="./missing-bash") as agent:
+        await complete_turn(agent, "Check the command.", run="allow_once")
+    [log] = (agent.session.path / "artifacts").glob("*.log")
+    [entry] = indexed_results(log)
+    assert entry["call_id"] == "run" and entry["error_code"] == "command_failed"
+    assert entry["log_path"] == str(log) and entry["exit_code"] is None and log.read_bytes() == b""

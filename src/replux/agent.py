@@ -84,11 +84,15 @@ class _ToolBatch:
     step: int
     finished: dict[str, ToolFinished] = field(default_factory=dict)
 
-    def record(self, call: ToolCall, result: ToolResult, duration: float | None = None) -> ToolFinished:
+    def record(
+        self, call: ToolCall, result: ToolResult, duration: float | None = None, summary: str | None = None,
+    ) -> ToolFinished:
         """Persist each outcome before event delivery can block or be cancelled."""
         self.session.tool_result(self.turn_id, self.step, call.id, result, duration)
+        if summary is None:
+            summary = summarize_arguments(call.arguments)
         event = ToolFinished(
-            call.id, call.name, summarize_arguments(call.arguments), result, duration, call.arguments,
+            call.id, call.name, summary, result, duration, call.arguments,
             turn_id=self.turn_id, step=self.step,
         )
         self.finished[call.id] = event
@@ -188,7 +192,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 response = adapter.after_prefix_change(step.native)
                 items.extend(response)
                 if step.calls:
-                    items.extend(adapter.tool_results(step.model_results()))
+                    pairs = [(call, saved.preview or saved.result) for call, saved in step.pairs()]
+                    items.extend(adapter.tool_results(pairs))
                 self._commit_step(items)
                 if not step.calls and turn.turn_id == self.session.meta.pinned_plan_turn:
                     self._latest_plan = _PinnedMessages(self._committed_steps, response)
@@ -272,9 +277,15 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._mcp is not None:
             await self._mcp.wait_discovery()
 
+    def _refresh_session(self) -> None:
+        self.session.check_current()
+        # Another window can release the Plan without appending a Turn.
+        if self.session.meta.pinned_plan_turn is None:
+            self._latest_plan = None
+
     def stream_reply(self, user_input: str) -> TurnEvents:
         self.start()
-        self.session.check_current()
+        self._refresh_session()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
         events = self._reply_events(user_input, self._turn_id, final_events)
@@ -284,6 +295,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def compact(self, focus: str = "") -> TurnEvents:
         self._require_idle("Wait for the active Turn to finish before compacting.")
+        self._refresh_session()
         self._compact_focus = focus
         return self._start_compaction()
 
@@ -890,7 +902,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started
-            pending.append(batch.record(call, result, duration))
+            pending.append(batch.record(call, result, duration, summary))
             ready.set()
 
         offset = 0

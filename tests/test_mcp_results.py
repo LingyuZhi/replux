@@ -142,11 +142,13 @@ async def test_read_file_reaches_the_end_of_a_single_long_json_value(tmp_path: P
         assert entry["path"] == details["path"] and entry["original_path"] == details["original_path"]
 
 
-@pytest.mark.parametrize("data", ["broken", "bm90IGFuIGltYWdl"])
-async def test_bad_screenshot_is_a_protocol_error_and_the_turn_recovers(tmp_path: Path, data: str) -> None:
-    config = result_config(tmp_path, "anthropic", page={
-        "content": [{"type": "image", "mimeType": "image/png", "data": data}],
-    })
+@pytest.mark.parametrize("data,with_first", [("broken", False), ("bm90IGFuIGltYWdl", True)])
+async def test_bad_screenshot_is_a_protocol_error_and_the_turn_recovers(
+    tmp_path: Path, data: str, with_first: bool,
+) -> None:
+    first = screenshot(12, 12, "blue")
+    invalid = {"type": "image", "mimeType": "image/png", "data": data}
+    config = result_config(tmp_path, "anthropic", page={"content": [first, invalid] if with_first else [invalid]})
     transport = RecordingTransport([
         tool_response("anthropic", load("load", "docs/lookup")),
         tool_response("anthropic", call("page", LOOKUP, key="page"), call("later", LOOKUP, key="page")),
@@ -157,6 +159,13 @@ async def test_bad_screenshot_is_a_protocol_error_and_the_turn_recovers(tmp_path
     results = dict(result_pairs("anthropic", transport.requests[-1]))
     assert results["page"]["error_code"] == "mcp_protocol_error"
     assert results["later"]["status"] == "skipped"
+    if not with_first:
+        assert not (agent.session.path / "results.jsonl").exists()
+        return
+    [path] = (agent.session.path / "artifacts").glob("*.png")
+    [entry] = indexed_results(path)
+    assert entry["call_id"] == "page" and entry["image_paths"] == [str(path)] and entry["status"] == "error"
+    assert path.read_bytes() == base64.b64decode(first["data"])
 
 
 def screenshot(width: int, height: int, color: str) -> dict[str, str]:

@@ -130,10 +130,10 @@ class RunCommandTool(Tool[RunCommandParams]):
                     grace_seconds=self.grace_seconds,
                 )
             except OSError as error:
-                return error_result(
-                    "command_failed",
-                    f"Cannot run the command: {error.strerror or 'unknown error'}.",
-                    cwd=str(cwd),
+                message = f"Cannot run the command: {error.strerror or 'unknown error'}."
+                return ToolResult(
+                    "error", message, "command_failed", {"cwd": str(cwd), "exit_code": None},
+                    log=CommandLog(str(log_path), len(message)),
                 )
         return _result(outcome, capture, log_path=log_path, cwd=cwd, params=params, line_limit=self.line_limit)
 

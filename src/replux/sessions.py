@@ -1,5 +1,6 @@
 """Append-only Conversation records and the small overview used by the session menu."""
 
+from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import json
@@ -15,6 +16,7 @@ from replux.events import TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.tools import ToolResult
 from replux.tools.base import CommandLog
+from replux.tools.session import projects_directory
 
 
 class SessionChanged(RuntimeError):
@@ -68,12 +70,10 @@ class SavedStep:
     calls: list[ToolCall]
     results: dict[str, SavedResult] = field(default_factory=dict)
 
-    def model_results(self) -> list[tuple[ToolCall, ToolResult]]:
-        paired = []
+    def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
+        """Replay in call order, independent of the order in which reads finished."""
         for call in self.calls:
-            saved = self.results[call.id]
-            paired.append((call, saved.preview or saved.result))
-        return paired
+            yield call, self.results[call.id]
 
 
 @dataclass
@@ -103,7 +103,7 @@ def _native_block(block: BaseModel) -> dict[str, Any]:
 def _project_directory(project: Path) -> Path:
     # Split the escaped absolute path into bounded, reversible directory names.
     key = quote(str(project), safe="")
-    root = Path.home() / ".replux" / "projects"
+    root = projects_directory()
     return root.joinpath(*(f"p-{key[i:i + 240]}" for i in range(0, len(key), 240)))
 
 

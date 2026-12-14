@@ -85,8 +85,8 @@ async def test_each_result_is_durable_on_completion_and_replays_in_its_batch(pro
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("release", [False, True])
-async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protocol: str, release: bool) -> None:
+@pytest.mark.parametrize("release", ["never", "before_resume", "another_window"])
+async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protocol: str, release: str) -> None:
     config = provider_config(protocol)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY), tool_response(protocol, read_call("guide", "notes")),
@@ -97,7 +97,7 @@ async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protoc
         agent.switch_mode("plan")
         await complete_turn(agent, "Prepare a plan.")
         await complete_turn(agent, "Clarify the last step.")
-        if release:
+        if release == "before_resume":
             agent.switch_mode("work")
             agent.switch_mode("plan")
         session_id = agent.session.meta.id
@@ -106,11 +106,15 @@ async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protoc
     async with create_agent(config, transport=resumed) as agent:
         turns = agent.switch_session(session_id)
         assert turns[1].reply == PLAN_RESPONSE and agent.mode == "work" and not resumed.requests
+        if release == "another_window":
+            async with create_agent(config, transport=RecordingTransport([])) as second:
+                second.switch_session(session_id)
+                second.switch_mode("plan")
         assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
         await complete_turn(agent, "Review only.")
     summary, follow_up = resumed.requests
     plan = PLAN_RESPONSE.replace("\n", "\\n").encode()
-    assert summary.content.count(plan) == 1 and follow_up.content.count(plan) == int(not release)
+    assert summary.content.count(plan) == 1 and follow_up.content.count(plan) == int(release == "never")
     assert follow_up.content.count(b"Which change?") == 1
 
 

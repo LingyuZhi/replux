@@ -68,7 +68,7 @@ class PathSandbox:
         return tuple(path.resolve(strict=False) for path in self._session.read_only_paths)
 
     def _is_writable(self, resolved: Path) -> bool:
-        if any(resolved.is_relative_to(allowed) for allowed in self.read_only_roots):
+        if self._session is not None and self._session.protects(resolved):
             return False
         return any(resolved.is_relative_to(allowed) for allowed in self._writable_roots)
 
@@ -94,9 +94,9 @@ class PathSandbox:
         resolved = _safe_resolve(candidate, raw_path)
         if isinstance(resolved, str):
             return resolved
-        if any(resolved.is_relative_to(allowed) for allowed in self.read_only_roots):
-            if read_only:
-                return None
+        if read_only and any(resolved.is_relative_to(allowed) for allowed in self.read_only_roots):
+            return None
+        if not read_only and self._session is not None and self._session.protects(resolved):
             return f"Path {str(raw_path)!r} resolves to {resolved}, which is inside a read-only allowed directory."
         if any(resolved.is_relative_to(allowed) for allowed in self._writable_roots):
             return None
