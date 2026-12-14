@@ -21,7 +21,7 @@ from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 
-from replux.commands import CommandDispatcher, CommandParser, CommandResult, InvalidArguments, create_command_registry
+from replux.commands import CommandDispatcher, CommandParser, CommandResult, create_command_registry
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
     PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
@@ -30,7 +30,7 @@ from replux.events import (
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
-from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
+from replux.permissions import PERMISSION_MODES, PermissionMode
 from replux.plan import PlanDelivery, parse_plan
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
@@ -669,38 +669,24 @@ class RepluxApp(App[None]):
         if self._agent.mode == "work":
             self.notify("Work Mode. Submit a new task to implement changes.")
 
-    def permission_command(self, arguments: str) -> None:
-        prompt = self.query_one("#prompt", TextArea)
-        parts = arguments.split()
-        if not parts:
-            prompt.clear()
-            self.notify(
-                f"Permission mode: {self._agent.permission_mode}. "
-                f"Available modes: {', '.join(PERMISSION_MODES)}.",
-                markup=False,
-            )
-            return
-        if len(parts) != 1:
-            raise InvalidArguments
-        try:
-            target = validate_permission_mode(parts[0])
-        except ValueError:
-            self.notify(
-                f"Unknown permission mode: {parts[0]}. "
-                f"Available modes: {', '.join(PERMISSION_MODES)}.",
-                severity="error",
-                markup=False,
-            )
-            return
-        self._agent.switch_permission_mode(target)
-        prompt.clear()
-        self.query_one(TurnActivity).set_permission_mode(self._agent.permission_mode)
-        if self._agent.permission_mode == "bypassPermissions":
+    def show_permission_mode(self) -> None:
+        self.query_one("#prompt", TextArea).clear()
+        self.notify(
+            f"Permission mode: {self._agent.permission_mode}. "
+            f"Available modes: {', '.join(PERMISSION_MODES)}.",
+            markup=False,
+        )
+
+    def switch_permission_mode(self, mode: PermissionMode) -> None:
+        self._agent.switch_permission_mode(mode)
+        self.query_one("#prompt", TextArea).clear()
+        self.query_one(TurnActivity).set_permission_mode(mode)
+        if mode == "bypassPermissions":
             self.command_warning(
-                "Permission mode set to bypassPermissions. Prompts are bypassed; dangerous commands remain blocked."
+                "Permission mode set to bypassPermissions. Prompts are bypassed. Dangerous commands remain blocked."
             )
         else:
-            self.notify(f"Permission mode set to {self._agent.permission_mode}.", markup=False)
+            self.notify(f"Permission mode set to {mode}.", markup=False)
 
     def submit_task(self, text: str, *, compact: bool = False) -> None:
         prompt = self.query_one("#prompt", TextArea)

@@ -9,9 +9,11 @@ from textual.widgets import TextArea
 from textual.worker import WorkerCancelled
 
 from replux.agent import create_agent
+from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
+from tests.test_mcp_discovery import config_file, records, server
 from tests.test_sessions_ui import submit
 from tests.test_tool_batch import batch_events, read_call
 from tests.test_write_file import write_call
@@ -90,8 +92,8 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         await pilot.press(*query, "enter")
         screen = screen_text(app)
         usages = [
-            "/help (/h)", "/plan", "/work", "/compact [focus]", "/session", "/memory",
-            "/permission [mode]", "/mcp",
+            "/help (/h)", "/plan", "/work", "/compact [focus]", "/session (/sessions)", "/memory",
+            "/permission [mode] (/permissions)", "/mcp",
         ]
         commands = screen.split("Commands", 1)[1]
         positions = [commands.index(usage) for usage in usages]
@@ -105,7 +107,12 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
 @pytest.mark.parametrize(("draft", "feedback"), [
     ("/hepl", "Unknown command"),
     ("/H  More\n    Detail", "Usage: /help"),
+    ("/sessions new", "Usage: /session"),
+    ("/memory extract", "Usage: /memory"),
+    ("/permissions strict extra", "Usage: /permission"),
     ("/mcp tools", "Usage: /mcp"),
+    ("/mcp reconnect   ", "Usage: /mcp"),
+    ("/mcp restart Docs", "Usage: /mcp"),
     ("/mcp tools My  Service", "Unknown MCP server: My  Service"),
     ("/mcp reconnect Missing", "Unknown MCP server: Missing"),
     ("/plan This is not a task yet.", "Usage: /plan"),
@@ -125,6 +132,80 @@ async def test_invalid_command_keeps_the_draft_for_correction(draft: str, feedba
             assert "/help" in screen
         assert prompt.has_focus and prompt.text == draft
         assert not transport.requests and not agent.session.read_turns()
+
+
+async def test_mcp_tools_and_reconnect_use_the_exact_configured_name(tmp_path: Path) -> None:
+    selected, other = tmp_path / "selected", tmp_path / "other"
+    name = " Team  Docs "
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        name: server(selected, "issues"), "Team  Docs": server(other),
+    }))
+    transport = RecordingTransport(ControlledSSE())
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(120, 36)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        await asyncio.wait_for(agent.wait_for_mcp(), 3)
+        await submit(app, pilot, "/MCP")
+        assert screen_text(app).count("(stdio) ready") == 2
+        await submit(app, pilot, "/mcp reconnect team  docs")
+        assert prompt.text == "/mcp reconnect team  docs"
+        assert "Unknown MCP server: team  docs" in screen_text(app)
+        await submit(app, pilot, f"/mCp tools {name}")
+        screen = screen_text(app)
+        assert "create_issue" in screen and "lookup" not in screen
+        assert not prompt.text
+        await submit(app, pilot, f"/mcp reconnect {name}")
+        await asyncio.wait_for(agent.wait_for_mcp(), 3)
+        assert screen_text(app).count("Reconnecting to") == 1 and not prompt.text
+        assert not transport.requests and not agent.session.read_turns()
+    for log, count in ((selected, 2), (other, 1)):
+        assert sum(entry.get("method") == "tools/list" for entry in records(log)) == count
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("cancel", [False, True], ids=["streaming", "cleanup"])
+@pytest.mark.parametrize(("session", "permission"), [
+    ("/session", "/permission strict"), ("/sessions", "/permissions auto"),
+])
+async def test_busy_management_commands_keep_the_draft_without_queuing(
+    protocol: str, cancel: bool, session: str, permission: str,
+) -> None:
+    stream = ControlledSSE(reply_events(protocol), gate_after=0)
+    stream.release_close.clear()
+    transport = RecordingTransport(stream)
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(110, 40), notifications=True) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        try:
+            await pilot.press(*"Ask", "enter")
+            await asyncio.wait_for(stream.blocked.wait(), 3)
+            if cancel:
+                await pilot.press("ctrl+c")
+                await asyncio.wait_for(stream.closing.wait(), 3)
+            for draft, command in (
+                (session, "/session"), ("/memory", "/memory"), (permission, "/permission"), ("/mcp", "/mcp"),
+            ):
+                prompt.text = draft
+                await pilot.press("enter")
+                await pilot.pause()
+                screen = screen_text(app)
+                assert "Cancel the active Turn" in screen and f"{command}." in screen
+                assert prompt.has_focus and prompt.text == draft
+        finally:
+            stream.release.set()
+            stream.release_close.set()
+        if cancel:
+            with pytest.raises(WorkerCancelled):
+                await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        else:
+            await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        await pilot.pause()
+        assert agent.is_idle and agent.permission_mode == "default"
+        assert prompt.has_focus and prompt.text == "/mcp"
+        assert "No MCP servers configured" not in screen_text(app)
+        assert len(transport.requests) == 1
 
 
 async def test_help_scrolls_independently_and_restores_the_transcript_and_prompt() -> None:

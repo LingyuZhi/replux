@@ -96,6 +96,7 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         assert not prompt.text
         assert not transport.requests and not app.query(".user-message")
         screen = screen_text(app)
+        assert "Permission mode: default" in screen
         for option in PERMISSION_MODES:
             assert option in screen
 
@@ -126,25 +127,20 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         assert perm_label.content == "strict"
         assert str(agent.permission_mode) == "strict"
 
-        # Invalid mode argument and extra arguments warn/error without switching or sending.
-        prompt.text = "/permission unknown"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert str(agent.permission_mode) == "strict"
-        assert perm_label.content == "strict"
-        assert len(transport.requests) == 1
-        assert "Unknown permission mode" in screen_text(app)
-
-        prompt.text = "/permission default extra"
-        await pilot.press("enter")
-        await pilot.pause()
-        assert str(agent.permission_mode) == "strict"
-        assert perm_label.content == "strict"
-        assert len(transport.requests) == 1
-        assert "Usage: /permission" in screen_text(app)
+        for draft, feedback in (
+            ("/permissions acceptedits", "Unknown permission mode"),
+            ("/permission default extra", "Usage: /permission"),
+        ):
+            prompt.text = draft
+            await pilot.press("enter")
+            await pilot.pause()
+            assert prompt.text == draft and feedback in screen_text(app)
+            assert str(agent.permission_mode) == "strict"
+            assert perm_label.content == "strict"
+            assert len(transport.requests) == 1
 
         # Switch back to bypassPermissions restores warning highlight.
-        prompt.text = "/permission bypassPermissions"
+        prompt.text = "/PeRmIsSiOnS bypassPermissions"
         await pilot.press("enter")
         await pilot.pause()
         assert not prompt.text
@@ -152,6 +148,12 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         assert perm_label.content == "bypassPermissions"
         assert perm_label.has_class("warning")
         assert perm_label.styles.color != mode_label.styles.color
+        assert "Prompts are bypassed" in screen_text(app)
+
+        prompt.text = "/permissions acceptEdits"
+        await pilot.press("enter")
+        assert not prompt.text and str(agent.permission_mode) == "acceptEdits"
+        assert perm_label.content == "acceptEdits" and not perm_label.has_class("warning")
 
         # Second Turn retains Conversation Context from the first Turn.
         prompt.text = "follow up"

@@ -6,7 +6,7 @@ import re
 from typing import Literal, Protocol
 
 from replux.llm import AgentMode, LLMClient
-from replux.permissions import PERMISSION_MODES
+from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
 
 
 @dataclass(frozen=True)
@@ -99,7 +99,8 @@ class UIController(Protocol):
     def show_result(self, result: CommandResult) -> None: ...
     def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
     def switch_agent_mode(self, mode: AgentMode) -> None: ...
-    def permission_command(self, arguments: str) -> None: ...
+    def show_permission_mode(self) -> None: ...
+    def switch_permission_mode(self, mode: PermissionMode) -> None: ...
     def submit_task(self, text: str, *, compact: bool = False) -> None: ...
 
 
@@ -169,10 +170,28 @@ def _help(context: CommandContext) -> CommandResult:
     return CommandResult("\n".join(lines), panel_title="Help")
 
 
+def _permission(context: CommandContext) -> None:
+    parts = context.input.arguments.split()
+    if not parts:
+        context.ui.show_permission_mode()
+        return
+    if len(parts) != 1:
+        raise InvalidArguments
+    try:
+        mode = validate_permission_mode(parts[0])
+    except ValueError as error:
+        context.ui.command_warning(str(error))
+        return
+    context.ui.switch_permission_mode(mode)
+
+
+_MCP_ACTIONS = ("tools", "reconnect")
+
+
 def _mcp(context: CommandContext) -> CommandResult:
     servers = context.agent.mcp_servers
-    parts = context.input.arguments.rstrip().split(maxsplit=1)
-    if not parts:
+    arguments = context.input.arguments.lstrip()
+    if not arguments:
         if not servers:
             return CommandResult("No MCP servers configured.")
         lines = []
@@ -187,10 +206,14 @@ def _mcp(context: CommandContext) -> CommandResult:
                 line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
             lines.append(line)
         return CommandResult("\n".join(lines))
-    if len(parts) != 2 or parts[0] not in {"tools", "reconnect"}:
+    parts = re.split(r"\s", arguments, maxsplit=1)
+    if len(parts) != 2 or parts[0] not in _MCP_ACTIONS or not parts[1].strip():
         raise InvalidArguments
-    name = parts[1]
-    if parts[0] == "reconnect":
+    action, name = parts
+    # A configured name can itself start or end with spaces.
+    if name not in servers:
+        name = name.strip()
+    if action == "reconnect":
         try:
             context.agent.reconnect_mcp(name)
         except ValueError as error:
@@ -228,7 +251,7 @@ def create_command_registry() -> CommandRegistry:
         handler=lambda ctx: ctx.ui.submit_task(ctx.input.arguments, compact=True),
     ))
     registry.register(Command(
-        name="session", description="Open the session menu.", usage="/session",
+        name="session", aliases=("sessions",), description="Open the session menu.", usage="/session",
         type="local.ui", handler=lambda ctx: ctx.ui.open_menu("session"),
     ))
     registry.register(Command(
@@ -236,14 +259,14 @@ def create_command_registry() -> CommandRegistry:
         type="local.ui", handler=lambda ctx: ctx.ui.open_menu("memory"),
     ))
     registry.register(Command(
-        name="permission", description="Show or change the permission mode.", usage="/permission [mode]",
+        name="permission", aliases=("permissions",), description="Show or change the permission mode.",
+        usage="/permission [mode]", type="local.ui", handler=_permission,
         argument_hint=", ".join(PERMISSION_MODES), candidates=PERMISSION_MODES,
-        type="local.ui", handler=lambda ctx: ctx.ui.permission_command(ctx.input.arguments),
     ))
     registry.register(Command(
         name="mcp", description="Show MCP server status, list tools or reconnect.",
         usage="/mcp [tools <server> | reconnect <server>]", argument_hint="Use the server name shown by /mcp.",
-        candidates=("tools", "reconnect"),
+        candidates=_MCP_ACTIONS,
         type="local", handler=_mcp,
     ))
     return registry

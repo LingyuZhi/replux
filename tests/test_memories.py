@@ -208,7 +208,8 @@ async def test_manual_extraction_carries_only_notes_into_a_new_session(protocol:
         await submit(app, pilot, question)
         history = (archive / "messages.jsonl").read_bytes()
         before = json.loads((archive / "meta.json").read_text())
-        await submit(app, pilot, "/memory")
+        await submit(app, pilot, "/MeMoRy")
+        assert "Extract memories now" in screen_text(app) and len(transport.requests) == 1
         screen = await extract(app, pilot)
         assert "Memories updated" in screen and "7 / 4,000" in screen and "5 / 2,000" in screen
         assert (archive.parent.parent / "memories.md").read_text() == "- Run tests serially."
@@ -222,8 +223,8 @@ async def test_manual_extraction_carries_only_notes_into_a_new_session(protocol:
         await pilot.press("home", "enter")
         assert "- Run tests serially." in screen_text(app)
         await pilot.press("escape", "escape")
-        await submit(app, pilot, "/session")
-        assert "Review preferences" in screen_text(app)
+        await submit(app, pilot, "/SeSsIoNs")
+        assert "Review preferences" in screen_text(app) and len(transport.requests) == 2
         await pilot.press("enter")
         assert "ticket 73" not in screen_text(app)
         await submit(app, pilot, "New task")
