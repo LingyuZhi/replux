@@ -405,6 +405,15 @@ async def test_another_window_cannot_consume_half_a_live_turn() -> None:
         async with app.run_test() as pilot:
             await submit(app, pilot, "/memory")
             assert not second.requests
+            await pilot.press("escape")
+            await submit(app, pilot, "/session")
+            await pilot.press("end", "enter")
+            await submit(app, pilot, "/memory")
+            assert "active Turn" in await extract(app, pilot)
+            await pilot.press("escape")
+            await submit(app, pilot, "/session")
+            await pilot.press("enter")
+            assert not second.requests
         reply.release.set()
         _ = [event async for event in stream]
     next_start = RecordingTransport(text_response("anthropic", extraction(None, None)))

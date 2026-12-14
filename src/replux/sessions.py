@@ -141,6 +141,16 @@ class Session:
         # An interrupted append can leave a complete record ahead of the overview.
         return (self.path / "messages.jsonl").stat().st_size > self.meta.log_bytes
 
+    @staticmethod
+    def _idle_meta(directory: Path) -> SessionMeta:
+        # A live writer still owns the unfinished Turn. A crash releases its lock.
+        with (directory / "messages.jsonl").open("rb") as log:
+            try:
+                fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SessionChanged("Wait for the active Turn in the other window to finish.") from None
+            return SessionMeta.load(directory)
+
     def pending_extractions(self) -> tuple[list["Session"], list[str]]:
         """Find older sessions across projects, including nested project keys."""
         pending = []
@@ -149,18 +159,12 @@ class Session:
             if path.parent == self.path:
                 continue
             try:
-                # A live writer still owns the unfinished Turn. A crash releases its lock.
-                with (path.parent / "messages.jsonl").open("rb") as log:
-                    try:
-                        fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    except BlockingIOError:
-                        continue
-                    meta = SessionMeta.load(path.parent)
+                meta = self._idle_meta(path.parent)
                 session = Session(path.parent, meta, _seq=meta.last_seq)
                 if session.has_pending_records():
                     pending.append(session)
-            except FileNotFoundError:
-                # The user may delete a session while discovery is running.
+            except (FileNotFoundError, SessionChanged):
+                # A session may be in use or deleted while discovery is running.
                 continue
             except (OSError, ValueError, TypeError) as error:
                 warnings.append(f"Skipped {path.parent.name}/meta.json. {error}")
@@ -178,6 +182,9 @@ class Session:
             yield
 
     def unextracted_turns(self) -> tuple[list[SavedTurn], int]:
+        if self.recovery.interrupted:
+            # Resuming a session in another window can also reveal an unfinished Turn.
+            self.meta = self._idle_meta(self.path)
         # A queued Session keeps the log boundary from when the user left it.
         through = max(self._seq, self.recovery.last_seq)
         if not self.has_pending_records():
