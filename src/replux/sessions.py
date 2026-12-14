@@ -63,6 +63,11 @@ class Session:
     _seq: int = 0
     recovery: Recovery = field(default_factory=Recovery)
 
+    @property
+    def project_directory(self) -> Path:
+        """Return the local data directory shared by this project's sessions."""
+        return self.path.parent.parent
+
     @classmethod
     def start(
         cls, cwd: Path, project: Path, protocol: str, model: str, session_id: str | None,

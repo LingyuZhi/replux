@@ -11,12 +11,14 @@ from textual.pilot import Pilot
 
 from replux.agent import create_agent
 from replux.events import CompactionFinished, TurnFinished
+from replux.sessions import SessionChanged
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events, turn_input
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
-from tests.test_permission_acceptance import complete_turn, text_response
+from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN_RESPONSE
 from tests.test_sessions_ui import submit
+from tests.test_tool_batch import read_call
 from tests.tui_support import screen_text
 
 
@@ -211,6 +213,7 @@ async def test_extract_only_new_exchanges_with_latest_notes_and_keep_a_manual_ti
     assert "Initial reply." in str(first)
     assert "Use a separate test database." not in str(follow_up)
     assert "Initial reply." not in str(second) and "Don't share" not in str(second)
+    assert "Discussed review style and tests." in str(second) and "My title" not in str(second)
     assert "Hand-edited note." in str(second) and "Use a separate test database." in str(second)
     assert "One-off task" in str(second) and "Follow-up reply." in str(second)
 
@@ -291,12 +294,29 @@ async def test_extraction_reads_original_input_and_complete_replies_even_after_c
     [message] = json.loads(extraction_request.content)[field]
     exchanges = json.loads(message["content"])["exchanges"]
     assert exchanges == [
-        {"user": "Early request", "reply": OLD_REPLY},
-        {"user": "Another request", "reply": "Recent reply."},
-        {"user": "Remember this correction"},
-        {"user": "Plan the work"},
+        {"user": "Early request", "replies": [OLD_REPLY]},
+        {"user": "Another request", "replies": ["Recent reply."]},
+        {"user": "Remember this correction", "replies": []},
+        {"user": "Plan the work", "replies": []},
     ]
     assert b"Review preferences" not in next_request.content and b"Early request" not in next_request.content
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_extraction_preserves_replies_before_and_after_a_tool_call(protocol: str) -> None:
+    Path("notes.txt").write_text("File contents.")
+    transport = RecordingTransport([
+        tool_response(protocol, read_call("read", "notes.txt")), text_response(protocol, "Read complete."),
+        text_response(protocol, extraction(None, None)),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        await complete_turn(agent, "Read my notes")
+        assert await agent.extract_memories() == "unchanged"
+    field = "messages" if protocol == "anthropic" else "input"
+    [message] = json.loads(transport.requests[-1].content)[field]
+    text = message["content"]
+    assert text.index("Read my notes") < text.index("我先读文件。") < text.index("Read complete.")
+    assert "File contents." not in text and "先看文件" not in text and "offline reasoning summary" not in text
 
 
 async def test_escape_during_extraction_keeps_the_batch_available() -> None:
@@ -338,3 +358,23 @@ async def test_failed_file_replacement_leaves_the_increment_for_retry() -> None:
         assert "Memories updated" in await extract(app, pilot)
     assert project.read_text() == "Revised."
     assert b"Revise this note" in transport.requests[-1].content
+
+
+async def test_late_extraction_cannot_overwrite_a_newer_batch_or_rewind_progress() -> None:
+    paused = ControlledSSE(reply_events(text=extraction("Stale.", "Stale.")), gate_after=3)
+    transport = RecordingTransport([
+        ControlledSSE(), paused, ControlledSSE(), text_response("anthropic", extraction("Current.", "Current.")),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent:
+        await complete_turn(agent, "First request")
+        pending = asyncio.create_task(agent.extract_memories())
+        await asyncio.wait_for(paused.blocked.wait(), 2)
+        await complete_turn(agent, "Revised request")
+        assert await agent.extract_memories() == "updated"
+        paused.release.set()
+        with pytest.raises(SessionChanged):
+            await asyncio.wait_for(pending, 2)
+        assert await agent.extract_memories() == "empty"
+        assert (agent.session.path.parent.parent / "memories.md").read_text() == "Current."
+        assert (Path.home() / ".replux/memories.md").read_text() == "Current."
+        assert json.loads((agent.session.path / "meta.json").read_text())["last_extracted_seq"] == 6

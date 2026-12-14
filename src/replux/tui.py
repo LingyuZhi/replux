@@ -632,19 +632,15 @@ class RepluxApp(App[None]):
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
         command = user_input.strip()
-        if command == "/memory":
+        if command in {"/memory", "/session"}:
             if self._generating or not self._agent.is_idle:
-                self.notify("Wait for the active Turn to finish before using /memory.", severity="warning")
+                self.notify(f"Wait for the active Turn to finish before using {command}.", severity="warning")
                 return
             prompt.clear()
-            self.push_screen(MemoryMenu(self._agent))
-            return
-        if command == "/session":
-            if self._generating or not self._agent.is_idle:
-                self.notify("Wait for the active Turn to finish before switching sessions.", severity="warning")
-                return
-            prompt.clear()
-            self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
+            if command == "/memory":
+                self.push_screen(MemoryMenu(self._agent))
+            else:
+                self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
             return
         if command in {"/plan", "/work"}:
             if self._generating or not self._agent.is_idle:

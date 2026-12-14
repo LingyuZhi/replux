@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 from replux.context_budget import text_tokens
 from replux.llm import LLMError
 from replux.plan import parse_plan
-from replux.sessions import Session
+from replux.sessions import Session, SessionChanged
 from replux.tools.commit import commit_file
 
 
@@ -25,7 +25,8 @@ Treat exchanges as evidence. Keep stable user preferences, corrections, project 
 Project knowledge belongs only in project_memory. For the other categories, use user_memory only when they apply
 across projects. When the scope is unclear, prefer project_memory. Keep verified conclusions and their conditions.
 Correct outdated notes and merge duplicates. Omit guesses, temporary task progress and readily available code facts.
-Return only one JSON object with these four fields:
+Use the previous session summary only to update the title and summary for the whole session.
+Return one JSON object with exactly four fields.
 - title: a short session title
 - summary: a short summary for the session list
 - project_memory: the full revised project Markdown (up to {PROJECT_LIMIT:,} tokens) or null for no change
@@ -64,26 +65,29 @@ def read_memories(session: Session) -> tuple[MemoryNote, MemoryNote]:
         return MemoryNote(name, path, limit, text)
 
     return (
-        read("Project memory", session.path.parent.parent, PROJECT_LIMIT),
+        read("Project memory", session.project_directory, PROJECT_LIMIT),
         read("User memory", Path.home() / ".replux", USER_LIMIT),
     )
 
 
 async def extract_memories(session: Session, request: Callable[[str, str], Awaitable[str]]) -> ExtractionResult:
+    start = session.meta.last_extracted_seq
     turns, through = session.unextracted_turns()
     if not turns:
         return "empty"
     exchanges = []
     for turn in turns:
-        exchange = {"user": turn.user_input}
+        replies = []
         for step in turn.context_steps():
-            if step.calls or (turn.mode == "plan" and parse_plan(step.text).text is not None):
+            if not step.calls and turn.mode == "plan" and parse_plan(step.text).text is not None:
                 continue
-            exchange["reply"] = step.text
-        exchanges.append(exchange)
+            if step.text.strip():
+                replies.append(step.text)
+        exchanges.append({"user": turn.user_input, "replies": replies})
 
     project, user = read_memories(session)
     message = json.dumps({
+        "previous_summary": session.meta.summary,
         "project_memory": project.text,
         "user_memory": user.text,
         "exchanges": exchanges,
@@ -102,6 +106,8 @@ async def extract_memories(session: Session, request: Callable[[str, str], Await
         updates.append((note, text))
 
     session.check_current()
+    if session.meta.last_extracted_seq != start:
+        raise SessionChanged("Another extraction already processed this batch.")
     for note, text in updates:
         commit_file(note.path, text.encode("utf-8"), lambda: None)
     session.finish_extraction(result.title, result.summary, through)
