@@ -14,6 +14,7 @@ from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
 from tests.support import ScriptedAgent
+from tests.tui_support import screen_lines
 
 
 def screen_text(app: RepluxApp) -> str:
@@ -109,8 +110,8 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
 
 
-@pytest.mark.parametrize("size", [(80, 24), (120, 40), (160, 50)])
-async def test_composer_uses_a_top_rule_and_marker_and_preserves_multiline_paste(
+@pytest.mark.parametrize("size", [(56, 24), (80, 24), (120, 40), (160, 50)])
+async def test_input_grows_between_two_rules_above_the_statusline_and_preserves_paste(
     size: tuple[int, int],
 ) -> None:
     class ScriptedClient(ScriptedAgent):
@@ -134,10 +135,10 @@ async def test_composer_uses_a_top_rule_and_marker_and_preserves_multiline_paste
         assert marker.region.width == 2
         assert marker.region.right == prompt.region.x
         assert marker.region.y == prompt.region.y
-        assert prompt.styles.border_top[0] == ""
-        assert prompt.styles.border_bottom[0] == ""
-        assert "─" in screen_text(app)
-        initial_height = prompt.region.height
+        lines = screen_lines(app)
+        assert "Ready" in lines[-5] and "›" in lines[-3]
+        assert lines[-4] == lines[-2] == "─" * size[0]
+        assert "Work Mode" in lines[-1] and "Context ~" in lines[-1]
         await pilot.press("space", "ctrl+j", "space", "enter")
         assert client.inputs == []
         assert not app.query(".user, .turn-outcome")
@@ -147,8 +148,10 @@ async def test_composer_uses_a_top_rule_and_marker_and_preserves_multiline_paste
         await pilot.pause()
         expected = "中文问题\n    indented\n\tlast line\n\n  "
         assert prompt.text == expected
-        assert prompt.region.height > initial_height
-        assert prompt.region.bottom == size[1]
+        lines = screen_lines(app)
+        assert "Ready" in lines[-9] and "› 中文问题" in lines[-7]
+        assert lines[-8] == lines[-2] == "─" * size[0]
+        assert "Work Mode" in lines[-1]
         assert app.focused is prompt
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
@@ -156,11 +159,11 @@ async def test_composer_uses_a_top_rule_and_marker_and_preserves_multiline_paste
         assert client.inputs == [expected]
         assert app.query_one(".user", Static).content == expected
         assert prompt.text == ""
-        assert prompt.region.height == initial_height
+        assert "›" in screen_lines(app)[-3]
         assert app.focused is prompt
 
 
-@pytest.mark.parametrize("size", [(80, 24), (120, 40), (160, 50)])
+@pytest.mark.parametrize("size", [(56, 24), (80, 24), (120, 40), (160, 50)])
 async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_next_turn(
     monkeypatch: pytest.MonkeyPatch, size: tuple[int, int],
 ) -> None:
@@ -221,7 +224,8 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
             assert client.inputs == ["run"]
             assert prompt.text == "草稿\n    keep indentation"
             assert app.focused is prompt
-            assert "Cancelling…" in screen_text(app)
+            activity = screen_lines(app)[-6]
+            assert "Cancelling…" in activity and "11.0s" in activity and "Ctrl+C to cancel" in activity
 
             now = 513.5
             client.finish_cleanup.set()
@@ -337,10 +341,11 @@ async def test_failure_records_total_time_only_after_cleanup_and_allows_a_follow
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)
 
 
-@pytest.mark.parametrize("size", [(80, 24), (120, 40), (160, 50)])
+@pytest.mark.parametrize("size", [(56, 24), (80, 24), (120, 40), (160, 50)])
 async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint_visible(
-    size: tuple[int, int],
+    size: tuple[int, int], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
     target = "very-long-directory/" * 20 + "notes.txt"
     pattern = "long-pattern|" * 30 + "TODO"
     command = "printf 'long command' " * 30 + "\n  printf done"
@@ -388,10 +393,12 @@ async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint
                 assert status.region.height == elapsed.region.height == hint.region.height == 1
                 assert status.region.right <= elapsed.region.x < elapsed.region.right <= hint.region.x
                 assert hint.region.right <= size[0]
-                visible = screen_text(app)
-                assert "Ctrl+C to cancel" in visible
-                assert "…" in visible
-                assert "decoy" not in visible
+                activity = screen_lines(app)[-12]
+                action = expected.split()[0]
+                assert action in activity and str(elapsed.content) in activity and "Ctrl+C to cancel" in activity
+                assert "decoy" not in activity
+                color = app.screen.get_style_at(activity.index(action), size[1] - 12).color
+                assert color and color.triplet and color.triplet.red > color.triplet.green > color.triplet.blue
                 assert app.focused is prompt
                 client.release[index].set()
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)

@@ -1,4 +1,4 @@
-"""Capture the local environment once when a Conversation starts."""
+"""Local environment information for Conversation startup and status queries."""
 
 from datetime import UTC, datetime
 import os
@@ -9,6 +9,21 @@ import time
 
 
 _GIT_STATUS_CHARS = 4096
+
+
+def current_git_branch(directory: str) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "branch", "--show-current"], cwd=directory, env={**os.environ, "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2,
+        )
+    except FileNotFoundError:
+        return "Unavailable (git was not found)"
+    except subprocess.TimeoutExpired:
+        return "Unavailable (git timed out)"
+    if result.returncode:
+        return "Not a Git repository" if "not a git repository" in result.stderr else "Unavailable"
+    return result.stdout.strip() or "Detached HEAD"
 
 
 def session_environment(directory: Path) -> tuple[Path, Path, str]:

@@ -17,7 +17,7 @@ from tests.test_config import VALID_YAML
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events
 from tests.test_tool_ui import statuses, visible_text
-from tests.tui_support import screen_text
+from tests.tui_support import screen_lines, screen_text
 
 
 @pytest.mark.parametrize("mode", PERMISSION_MODES)
@@ -37,13 +37,17 @@ async def test_cli_permission_mode_configures_app_and_highlights_bypass_mode(
         assert perm_label.content == mode
         assert perm_label.region.y == mode_label.region.y
         assert mode_label.region.right < perm_label.region.x
-        assert mode in screen_text(app)
+        line = screen_lines(app)[-1]
+        assert mode in line
+        color = app.screen.get_style_at(line.index(mode), perm_label.region.y).color
+        model = app.screen.get_style_at(line.index("custom-model-20261001"), perm_label.region.y).color
+        assert model and model.triplet and max(model.triplet) - min(model.triplet) <= 10
         if mode == "bypassPermissions":
             assert perm_label.has_class("warning")
-            assert perm_label.styles.color != mode_label.styles.color
+            assert color != model
         else:
             assert not perm_label.has_class("warning")
-            assert perm_label.styles.color == mode_label.styles.color
+            assert color == model
     assert transport.closed
 
 
@@ -115,7 +119,7 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         assert str(agent.permission_mode) == "strict"
         assert perm_label.content == "strict"
         assert not perm_label.has_class("warning")
-        assert perm_label.styles.color == mode_label.styles.color
+        assert perm_label.styles.color != mode_label.styles.color
         assert len(transport.requests) == 1
         assert "strict" in screen_text(app)
 

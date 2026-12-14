@@ -23,7 +23,22 @@ from tests.support import (
 )
 from tests.test_config import VALID_YAML
 from tests.test_sessions_ui import memory_response
-from tests.tui_support import screen_text
+from tests.tui_support import screen_lines, screen_text
+
+
+async def test_startup_guides_scroll_with_the_transcript() -> None:
+    config = provider_config()
+    transport = RecordingTransport(ControlledSSE(reply_events(text="More history  \n" * 24)))
+    app = RepluxApp(create_client(config, transport=transport), model=config.model)
+    async with app.run_test(size=(56, 24)) as pilot:
+        screen = screen_text(app)
+        for item in ("▄█▄", f"Replux v{version('replux')}", config.model, "~/workspace", "/help", "/session"):
+            assert item in screen
+        await pilot.press("h", "i", "enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Finished in" in screen and "/session" not in screen and "▄█▄" not in screen
 
 
 @pytest.mark.parametrize("empty_text", ["", " \n"], ids=["empty", "whitespace"])
@@ -186,7 +201,7 @@ async def test_streaming_follows_bottom_and_preserves_old_transcript_while_editi
         assert transcript.scroll_y == reading_position
         assert not transcript.is_vertical_scroll_end
         assert app.query_one("#status", Static).content == ("Writing reply…" if channel == "reply" else "Thinking…")
-        assert prompt.region.bottom == 24
+        assert "Work Mode" in screen_lines(app)[-1]
         assert transcript.region.bottom <= app.query_one("#composer").region.y
 
         transcript.focus()
@@ -343,7 +358,7 @@ async def test_yaml_to_sdk_to_visible_reply_before_terminal_event(
 
     async with app.run_test(size=(80, 24)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
-        assert prompt.region.bottom == 24
+        assert "Work Mode" in screen_lines(app)[-1]
         assert app.query_one("#status", Static).region.bottom <= prompt.region.y
         prompt.text = "  "
         await pilot.press("enter")

@@ -1,7 +1,10 @@
 """User-entered commands at the prompt and the model transport boundary."""
 
 import asyncio
+from dataclasses import replace
+import json
 from pathlib import Path
+import subprocess
 
 import pytest
 from textual.widgets import TextArea
@@ -13,6 +16,7 @@ from replux.tui import RepluxApp
 from tests.support import (
     ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages, thinking_events, turn_input,
 )
+from tests.test_context_budget import budgets
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_discovery import config_file, records, server
 from tests.test_permission_acceptance import complete_turn, text_response
@@ -20,7 +24,7 @@ from tests.test_plan_delivery import PLAN_RESPONSE
 from tests.test_sessions_ui import submit
 from tests.test_tool_batch import batch_events, read_call
 from tests.test_write_file import write_call
-from tests.tui_support import screen_text, text_position
+from tests.tui_support import screen_lines, screen_text, text_position
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -141,6 +145,26 @@ async def test_tool_output_thinking_plan_and_history_do_not_run_commands() -> No
         assert len(transport.requests) == 2
 
 
+@pytest.mark.parametrize("width", [56, 80, 120])
+async def test_command_candidates_expand_above_the_prompt_without_moving_it(width: int) -> None:
+    transport = RecordingTransport(ControlledSSE())
+    app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
+    async with app.run_test(size=(width, 24)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        await pilot.press("/")
+        lines = screen_lines(app)
+        assert "Ready" in lines[-11] and "/help" in lines[-10] and "/status" in lines[-9]
+        assert "─" in lines[-4] and "› /" in lines[-3] and "Work Mode" in lines[-1]
+        assert prompt.has_focus
+        await pilot.press("s", "t")
+        lines = screen_lines(app)
+        assert "Ready" in lines[-6] and "/status" in lines[-5] and "› /st" in lines[-3]
+        await pilot.press("escape")
+        lines = screen_lines(app)
+        assert "Ready" in lines[-5] and "› /st" in lines[-3]
+        assert prompt.has_focus and prompt.cursor_location == (0, 3) and not transport.requests
+
+
 @pytest.mark.parametrize("query", ["/h", "/"])
 async def test_help_lists_current_commands_usage_and_argument_hints(query: str) -> None:
     transport = RecordingTransport(ControlledSSE())
@@ -149,7 +173,7 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         await pilot.press(*query, "enter")
         screen = screen_text(app)
         usages = [
-            "/help (/h)", "/plan [task]", "/work [task]", "/compact [focus] (/compress)",
+            "/help (/h)", "/status", "/plan [task]", "/work [task]", "/compact [focus] (/compress)",
             "/session (/sessions)", "/memory",
             "/permission [mode] (/permissions)", "/mcp",
         ]
@@ -162,9 +186,41 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         assert not transport.requests and "Keyboard shortcuts" not in screen_text(app)
 
 
+async def test_status_uses_the_current_model_and_workspace_after_resuming_a_session(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", "-b", "initial"], check=True)
+    config = load_config(config_file(tmp_path / "config.yaml", {"Team Docs": server(tmp_path / "docs")}))
+    async with create_agent(provider_config(), transport=RecordingTransport(ControlledSSE())) as previous:
+        previous.session.rename("Project notes")
+        session_id = previous.session.meta.id
+
+    config = replace(config, model="current-model", context_window=64_000)
+    transport = RecordingTransport(ControlledSSE())
+    agent = create_agent(config, transport=transport, permission_mode="strict")
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(110, 34)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await submit(app, pilot, "/plan")
+        subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/feature/status"], check=True)
+        budget = agent.context_budget()
+        await submit(app, pilot, "/StAtUs")
+        screen = screen_text(app)
+        for item in (
+            "Model: current-model", "Plan Mode", "strict", f"~{budget.input_tokens} / 64000 tokens",
+            "Project notes", session_id, "Working directory", "/workspace", "Git branch: feature/status",
+            "Team Docs (stdio) ready",
+        ):
+            assert item in screen
+        assert provider_config().model not in screen
+        await pilot.press("escape")
+        assert "Project notes" not in screen_text(app)
+        assert not agent.session.read_turns() and not transport.requests
+
+
 @pytest.mark.parametrize(("draft", "feedback"), [
     ("/hepl", "Unknown command"),
     ("/H  More\n    Detail", "Usage: /help"),
+    ("/status extra", "Usage: /status"),
     ("/sessions new", "Usage: /session"),
     ("/memory extract", "Usage: /memory"),
     ("/permissions strict extra", "Usage: /permission"),
@@ -265,7 +321,13 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
         assert len(transport.requests) == 1
 
 
-async def test_help_scrolls_independently_and_restores_the_transcript_and_prompt() -> None:
+@pytest.mark.parametrize(("query", "top", "bottom"), [
+    ("/HeLp", "/help (/h)", "Ctrl+C"),
+    ("/StAtUs", "Model: test", "No MCP servers configured."),
+])
+async def test_query_scrolls_independently_and_restores_the_transcript_and_prompt(
+    query: str, top: str, bottom: str,
+) -> None:
     answer = "  \n".join(f"Line {index:02}" for index in range(40))
     transport = RecordingTransport([ControlledSSE(reply_events(text=answer)), ControlledSSE()])
     agent = create_agent(provider_config(), transport=transport)
@@ -276,30 +338,31 @@ async def test_help_scrolls_independently_and_restores_the_transcript_and_prompt
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.press("tab", "home")
         await pilot.wait_for_scheduled_animations()
+        await pilot.press("pagedown")
+        await pilot.wait_for_scheduled_animations()
         await pilot.press("tab")
-        before = text_position(app, "Line 01")
-        await pilot.press(*"/HeLp", "enter")
+        before = text_position(app, "Line 05")
+        await pilot.press(*query, "enter")
         await pilot.pause()
         screen = screen_text(app)
-        assert "/help (/h)" in screen and "Show commands" in screen and "Esc" in screen
-        assert "Ctrl+C" not in screen
+        assert top in screen and "Esc" in screen and bottom not in screen
         await pilot.press("end")
         await pilot.wait_for_scheduled_animations()
-        assert "Ctrl+C" in screen_text(app)
+        assert bottom in screen_text(app)
         await pilot.press("escape")
-        assert text_position(app, "Line 01") == before
+        assert text_position(app, "Line 05") == before
         assert prompt.has_focus and not prompt.text
-        assert "/help" not in screen_text(app)
+        assert bottom not in screen_text(app) and query not in screen_text(app)
         assert [turn.user_input for turn in agent.session.read_turns()] == ["List"]
         assert len(transport.requests) == 1
         await pilot.press(*"Next", "enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         assert len(transport.requests) == 2
-        assert b"/HeLp" not in transport.requests[-1].content
+        assert query.encode() not in transport.requests[-1].content
 
 
 @pytest.mark.parametrize(("protocol", "gate"), [("anthropic", 2), ("openai", 4)])
-async def test_help_does_not_interrupt_a_streaming_turn(protocol: str, gate: int) -> None:
+async def test_help_and_status_do_not_interrupt_a_streaming_turn(protocol: str, gate: int) -> None:
     stream = ControlledSSE(reply_events(protocol), gate_after=gate)
     transport = RecordingTransport([stream, ControlledSSE(reply_events(protocol, text="Continued."))])
     agent = create_agent(provider_config(protocol), transport=transport)
@@ -318,11 +381,18 @@ async def test_help_does_not_interrupt_a_streaming_turn(protocol: str, gate: int
             await pilot.press("escape")
             assert prompt.has_focus and not prompt.text
             assert "你好" in screen_text(app) and len(transport.requests) == 1
-            prompt.text = "/help"
+            used, window = budgets(json.loads(transport.requests[0].content))[-1]
+            prompt.text = "/status"
+            await pilot.press("enter")
+            assert f"~{used} / {window} tokens" in screen_text(app)
+            await pilot.press("escape")
+            assert prompt.has_focus and not prompt.text and "你好" in screen_text(app)
+            assert len(transport.requests) == 1 and not agent.is_idle
+            prompt.text = "/status"
             await pilot.press("enter")
             stream.release.set()
             await asyncio.wait_for(app.workers.wait_for_complete(), 3)
-            assert "/help (/h)" in screen_text(app)
+            assert "Session: Greet me" in screen_text(app)
             await pilot.press("escape")
         finally:
             stream.release.set()
@@ -342,7 +412,7 @@ async def test_help_does_not_interrupt_a_streaming_turn(protocol: str, gate: int
         history = request_messages(protocol, transport.requests[1])
         inputs = [item["content"] for item in history if item.get("role") == "user"]
         assert "Greet me" in inputs and "Next" in inputs
-        assert "/help" not in inputs and "/H" not in inputs
+        assert "/help" not in inputs and "/H" not in inputs and "/status" not in inputs
 
 
 async def test_keys_in_help_do_not_answer_a_new_permission_request() -> None:
@@ -368,7 +438,8 @@ async def test_keys_in_help_do_not_answer_a_new_permission_request() -> None:
         assert not Path("pending.txt").exists() and len(transport.requests) == 2
 
 
-async def test_ctrl_c_in_help_cancels_the_turn_and_keeps_cleanup_busy() -> None:
+@pytest.mark.parametrize("query", ["/h", "/status"])
+async def test_ctrl_c_in_query_cancels_the_turn_and_keeps_cleanup_busy(query: str) -> None:
     stream = ControlledSSE(gate_after=0)
     stream.release_close.clear()
     transport = RecordingTransport(stream)
@@ -379,7 +450,7 @@ async def test_ctrl_c_in_help_cancels_the_turn_and_keeps_cleanup_busy() -> None:
         try:
             await pilot.press(*"Ask", "enter")
             await asyncio.wait_for(stream.blocked.wait(), 3)
-            await pilot.press("/", "h", "enter", "ctrl+c")
+            await pilot.press(*query, "enter", "ctrl+c")
             await asyncio.wait_for(stream.closing.wait(), 3)
             await pilot.press("escape")
             prompt.text = "/PLAN"

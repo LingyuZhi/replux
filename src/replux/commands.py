@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import re
 from typing import Literal, Protocol
 
+from replux.environment import current_git_branch
 from replux.llm import AgentMode, LLMClient
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
 
@@ -92,6 +93,8 @@ class CommandRegistry:
 
 
 class UIController(Protocol):
+    model: str
+
     @property
     def is_busy(self) -> bool: ...
 
@@ -171,6 +174,27 @@ def _help(context: CommandContext) -> CommandResult:
     return CommandResult("\n".join(lines), panel_title="Help")
 
 
+def _status(context: CommandContext) -> CommandResult:
+    agent = context.agent
+    meta = agent.session.meta
+    budget = agent.context_budget()
+    lines = (
+        f"Model: {context.ui.model}",
+        f"Mode: {agent.mode.title()} Mode",
+        f"Permissions: {agent.permission_mode}",
+        f"Context: ~{budget.input_tokens} / {budget.context_window} tokens",
+        "",
+        f"Session: {meta.title}",
+        f"Session ID: {meta.id}",
+        f"Working directory: {meta.cwd}",
+        f"Git branch: {current_git_branch(meta.cwd)}",
+        "",
+        "MCP servers",
+        _mcp_status(agent),
+    )
+    return CommandResult("\n".join(lines), panel_title="Status")
+
+
 def _compact(context: CommandContext) -> None:
     focus = context.input.arguments
     if context.ui.is_busy:
@@ -197,24 +221,26 @@ def _permission(context: CommandContext) -> None:
 _MCP_ACTIONS = ("tools", "reconnect")
 
 
+def _mcp_status(agent: LLMClient) -> str:
+    lines = []
+    for name, status in agent.mcp_servers.items():
+        line = (
+            f"{name} ({status.transport}) {status.state} · "
+            f"{len(status.tools)} available, {len(status.loaded)} loaded"
+        )
+        if status.error:
+            line += f" · {status.error}"
+        if status.tool_errors:
+            line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
+        lines.append(line)
+    return "\n".join(lines) or "No MCP servers configured."
+
+
 def _mcp(context: CommandContext) -> CommandResult:
-    servers = context.agent.mcp_servers
     arguments = context.input.arguments.lstrip()
     if not arguments:
-        if not servers:
-            return CommandResult("No MCP servers configured.")
-        lines = []
-        for name, status in servers.items():
-            line = (
-                f"{name} ({status.transport}) {status.state} · "
-                f"{len(status.tools)} available, {len(status.loaded)} loaded"
-            )
-            if status.error:
-                line += f" · {status.error}"
-            if status.tool_errors:
-                line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
-            lines.append(line)
-        return CommandResult("\n".join(lines))
+        return CommandResult(_mcp_status(context.agent))
+    servers = context.agent.mcp_servers
     parts = re.split(r"\s", arguments, maxsplit=1)
     if len(parts) != 2 or parts[0] not in _MCP_ACTIONS or not parts[1].strip():
         raise InvalidArguments
@@ -245,6 +271,10 @@ def create_command_registry() -> CommandRegistry:
     registry.register(Command(
         name="help", aliases=("h",), description="Show commands and keyboard shortcuts.", usage="/help",
         type="local", handler=_help, allow_while_busy=True,
+    ))
+    registry.register(Command(
+        name="status", description="Show the model, context budget, session and workspace.", usage="/status",
+        type="local", handler=_status, allow_while_busy=True,
     ))
     registry.register(Command(
         name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan [task]",

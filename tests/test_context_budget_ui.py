@@ -17,12 +17,47 @@ from tests.test_mcp_discovery import catalog, config_file, server, wait_blocked
 from tests.test_mcp_tool_calls import load
 from tests.test_permission_acceptance import tool_response
 from tests.test_tool_batch import batch_events, read_call
-from tests.tui_support import screen_text
+from tests.tui_support import screen_lines, screen_text
 
 
 def displayed_input_tokens(status: Static) -> float:
     count = str(status.content).removeprefix("Context ~").split(" / ")[0]
     return float(count[:-1]) * 1000 if count.endswith("k") else float(count)
+
+
+@pytest.mark.parametrize("width", [56, 80, 120])
+async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grows(
+    width: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    config = replace(provider_config(), model="nova-code", context_window=16_000)
+    transport = RecordingTransport(ControlledSSE())
+    agent = create_agent(config, transport=transport, permission_mode="bypassPermissions")
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(width, 24)) as pilot:
+        line = screen_lines(app)[-1]
+        assert "Work Mode" in line and "bypassPermissions" in line and " / 16k" in line
+        assert ("nova-code" in line) == (width >= 80)
+        assert ("/ commands" in line) == (width >= 80)
+        assert ("░" in line) == (width == 120)
+        work = app.screen.get_style_at(line.index("Work Mode"), 23).color
+        assert work and work.triplet and work.triplet.green > max(work.triplet.red, work.triplet.blue)
+        normal = app.screen.get_style_at(line.index("Context"), 23).color
+        await pilot.press(*"/plan", "enter")
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "文" * 13_000
+        await pilot.pause()
+        line = screen_lines(app)[-1]
+        assert "Plan Mode" in line and "bypassPermissions" in line and "High" in line and "16k" in line
+        plan = app.screen.get_style_at(line.index("Plan Mode"), 23).color
+        assert plan and plan.triplet and plan.triplet.blue > plan.triplet.red > plan.triplet.green
+        warning = app.screen.get_style_at(line.index("High"), 23).color
+        assert warning != normal and warning == app.screen.get_style_at(line.index("bypassPermissions"), 23).color
+        if width == 120:
+            assert "██████████" in line
+        prompt.text = "/status"
+        await pilot.pause()
+        assert "High" not in screen_lines(app)[-1] and not transport.requests
 
 
 @pytest.mark.parametrize("protocol,width", [("anthropic", 80), ("openai", 120)])
