@@ -207,11 +207,12 @@ def _commit(
         raise LLMError("Invalid memory JSON or fields.") from None
     updates = []
     for note, text in ((project, result.project_memory), (user, result.user_memory)):
-        if text is None or started_at <= note.cleared_at:
+        if text is None:
             continue
         if text_tokens(text) > note.limit:
             raise LLMError(f"{note.name} exceeds {note.limit:,} tokens.")
-        updates.append((note, text))
+        if started_at > note.cleared_at:
+            updates.append((note, text))
 
     # Appending a later Turn does not invalidate the immutable batch we read.
     session.refresh_meta()
@@ -274,11 +275,16 @@ class MemoryUpdates(Generic[ContextItem]):
 
     async def extract(self, session: Session) -> ExtractionResult:
         async with self.lock:
-            session.refresh_meta()
-            return await extract_memories(session, self.adapter)
+            if not session.has_pending_records():
+                return "empty"
+            with session.extracting():
+                return await extract_memories(session, self.adapter)
 
     async def _run(self, current: Session) -> None:
-        for session in await asyncio.to_thread(current.pending_extractions):
+        sessions, warnings = await asyncio.to_thread(current.pending_extractions)
+        for warning in warnings:
+            self.on_update(warning)
+        for session in sessions:
             self.pending.put_nowait(session)
         while True:
             session = await self.pending.get()

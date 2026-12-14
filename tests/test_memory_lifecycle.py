@@ -9,15 +9,20 @@ import subprocess
 import sys
 
 import pytest
+from textual.pilot import Pilot
 from textual.widgets import TextArea
 
 from replux.agent import create_agent
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_memories import extract, extraction
-from tests.test_permission_acceptance import text_response
+from tests.test_permission_acceptance import complete_turn, text_response
 from tests.test_sessions_ui import submit
 from tests.tui_support import screen_text
+
+
+async def clear_selected_note(pilot: Pilot[None]) -> None:
+    await pilot.press("enter", "down", "enter", "down", "enter")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -189,7 +194,7 @@ async def test_clear_during_extraction_discards_only_that_scope_even_after_resta
         await submit(app, pilot, "/memory")
         if clear_user:
             await pilot.press("down")
-        await pilot.press("enter", "down", "enter", "down", "enter")
+        await clear_selected_note(pilot)
         pending.release.set()
         await asyncio.wait_for(pending.closing.wait(), 2)
         await pilot.pause()
@@ -232,10 +237,13 @@ async def test_manual_extraction_splits_new_exchanges_at_each_clear_boundary() -
     async with app.run_test() as pilot:
         await submit(app, pilot, "Before both")
         await submit(app, pilot, "/memory")
-        await pilot.press("enter", "down", "enter", "down", "enter", "escape", "escape")
+        await clear_selected_note(pilot)
+        await pilot.press("escape", "escape")
         await submit(app, pilot, "Project only")
         await submit(app, pilot, "/memory")
-        await pilot.press("down", "enter", "down", "enter", "down", "enter", "escape", "escape")
+        await pilot.press("down")
+        await clear_selected_note(pilot)
+        await pilot.press("escape", "escape")
         await submit(app, pilot, "Fresh evidence")
         await submit(app, pilot, "/memory")
         assert "Memories updated" in await extract(app, pilot)
@@ -324,7 +332,7 @@ async def test_retry_after_a_crash_respects_user_clear_across_projects_and_keeps
     history = (archive / "messages.jsonl").read_bytes()
     logs = {p: p.read_bytes() for p in (archive / "artifacts").iterdir()}
     assert logs
-    failed = ControlledSSE(reply_events(text="invalid"), gate_after=3)
+    failed = ControlledSSE(reply_events(text=extraction("文" * 2_001, "Invalid batch.")), gate_after=3)
     first = RecordingTransport(failed)
     agent = create_agent(provider_config(), transport=first)
     local = agent.session.project_directory / "memories.md"
@@ -335,8 +343,9 @@ async def test_retry_after_a_crash_respects_user_clear_across_projects_and_keeps
     async with app.run_test() as pilot:
         await asyncio.wait_for(failed.blocked.wait(), 2)
         await submit(app, pilot, "/memory")
-        await pilot.press("enter", "down", "enter", "down", "enter", "escape")
-        await pilot.press("down", "enter", "down", "enter", "down", "enter")
+        await clear_selected_note(pilot)
+        await pilot.press("escape", "down")
+        await clear_selected_note(pilot)
         failed.release.set()
         await asyncio.wait_for(failed.closing.wait(), 2)
         await pilot.pause()
@@ -372,6 +381,7 @@ async def test_startup_recovers_the_last_input_when_the_log_is_ahead_of_the_over
     # Reproduce an exit between the append and the replacement of meta.json.
     meta.write_bytes(before)
     log.write_bytes(saved)
+    previous.session.rename("Saved title")
     transport = RecordingTransport(text_response("anthropic", extraction(None, "Serial tests.")))
     app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
     async with app.run_test() as pilot:
@@ -380,4 +390,63 @@ async def test_startup_recovers_the_last_input_when_the_log_is_ahead_of_the_over
         assert "Serial tests." in screen_text(app)
     [request] = transport.requests
     assert b"Keep tests serial." in request.content
-    assert json.loads(meta.read_text())["last_extracted_seq"] == 1
+    overview = json.loads(meta.read_text())
+    assert overview["title"] == "Saved title" and overview["last_extracted_seq"] == 1
+
+
+async def test_another_window_cannot_consume_half_a_live_turn() -> None:
+    reply = ControlledSSE(reply_events(text="Final evidence."), gate_after=3)
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport(reply)) as first:
+        stream = first.stream_reply("Long task")
+        await asyncio.wait_for(reply.blocked.wait(), 2)
+        second = RecordingTransport(text_response("anthropic", extraction(None, None)))
+        app = RepluxApp(create_agent(config, transport=second), model=config.model)
+        async with app.run_test() as pilot:
+            await submit(app, pilot, "/memory")
+            assert not second.requests
+        reply.release.set()
+        _ = [event async for event in stream]
+    next_start = RecordingTransport(text_response("anthropic", extraction(None, None)))
+    app = RepluxApp(create_agent(config, transport=next_start), model=config.model)
+    async with app.run_test() as pilot:
+        await submit(app, pilot, "/memory")
+    [request] = next_start.requests
+    assert b"Long task" in request.content and b"Final evidence." in request.content
+
+
+async def test_overlapping_startups_do_not_submit_the_same_increment_twice() -> None:
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as previous:
+        await complete_turn(previous, "Only once")
+    delayed = ControlledSSE(reply_events(text=extraction("First result.", None)), gate_after=3)
+    async with create_agent(config, transport=RecordingTransport(delayed)) as first:
+        complete = asyncio.Event()
+        first.start_memory_updates(lambda _: complete.set())
+        await asyncio.wait_for(delayed.blocked.wait(), 2)
+        second = RecordingTransport(text_response("anthropic", extraction("Duplicate.", None)))
+        app = RepluxApp(create_agent(config, transport=second), model=config.model)
+        async with app.run_test() as pilot:
+            await submit(app, pilot, "/memory")
+            assert not second.requests
+        delayed.release.set()
+        await asyncio.wait_for(complete.wait(), 2)
+        assert (Path.home() / ".replux/memories.md").read_text() == "First result."
+
+
+async def test_an_unreadable_overview_is_reported_without_losing_other_pending_sessions() -> None:
+    config = provider_config()
+    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as previous:
+        broken = previous.session.path / "meta.json"
+        previous.switch_session()
+        await complete_turn(previous, "Pending task")
+    broken.write_text("{")
+    transport = RecordingTransport(text_response("anthropic", extraction("Recovered.", None)))
+    app = RepluxApp(create_agent(config, transport=transport), model=config.model)
+    async with app.run_test(size=(115, 35), notifications=True) as pilot:
+        await pilot.pause()
+        assert "meta.json" in screen_text(app)
+        await submit(app, pilot, "/memory")
+        await pilot.press("down", "enter")
+        assert "Recovered." in screen_text(app)
+    assert transport.closed

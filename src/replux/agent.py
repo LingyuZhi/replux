@@ -3,7 +3,7 @@
 import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Sequence
-from contextlib import aclosing
+from contextlib import AsyncExitStack, aclosing
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -1054,21 +1054,18 @@ class Agent(LLMClient, Generic[ContextItem]):
             raise asyncio.CancelledError
 
     async def _close_resources(self) -> None:
-        try:
-            if self._memory_updates is not None:
-                await self._memory_updates.aclose()
+        # Run in reverse order, even if a background task fails during shutdown.
+        async with AsyncExitStack() as cleanup:
+            if self._tools.session is not None:
+                cleanup.callback(self._tools.session.cleanup)
+            cleanup.push_async_callback(self._adapter.aclose)
+            if self._mcp is not None:
+                cleanup.push_async_callback(self._mcp.aclose)
+            cleanup.callback(self.session.release_turn)
             for stream in tuple(self._streams):
-                await stream.aclose()
-        finally:
-            try:
-                if self._mcp is not None:
-                    await self._mcp.aclose()
-            finally:
-                try:
-                    await self._adapter.aclose()
-                finally:
-                    if self._tools.session is not None:
-                        self._tools.session.cleanup()
+                cleanup.push_async_callback(stream.aclose)
+            if self._memory_updates is not None:
+                cleanup.push_async_callback(self._memory_updates.aclose)
 
 
 def create_agent(

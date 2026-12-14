@@ -1,11 +1,14 @@
 """Append-only Conversation records and the small overview used by the session menu."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
+import fcntl
 import json
 from pathlib import Path
 import shutil
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
@@ -43,6 +46,7 @@ class SessionMeta:
     summary: str = ""
     message_count: int = 0
     last_seq: int = 0
+    log_bytes: int = 0
     last_extracted_seq: int = 0
     extracted_turn_items: int = 0
     pinned_plan_turn: int | None = None
@@ -74,6 +78,7 @@ class Session:
     resume_gap: str | None = None
     _seq: int = 0
     recovery: Recovery = field(default_factory=Recovery)
+    _live_turn: BinaryIO | None = None
 
     @property
     def project_directory(self) -> Path:
@@ -130,32 +135,52 @@ class Session:
         self.meta.manual_title = True
         self._save_meta()
 
-    def _has_pending_records(self) -> bool:
+    def has_pending_records(self) -> bool:
         if max(self._seq, self.recovery.last_seq) > self.meta.last_extracted_seq:
             return True
         # An interrupted append can leave a complete record ahead of the overview.
-        return (self.path / "messages.jsonl").stat().st_mtime_ns > (self.path / "meta.json").stat().st_mtime_ns
+        return (self.path / "messages.jsonl").stat().st_size > self.meta.log_bytes
 
-    def pending_extractions(self) -> list["Session"]:
+    def pending_extractions(self) -> tuple[list["Session"], list[str]]:
         """Find older sessions across projects, including nested project keys."""
         pending = []
+        warnings = []
         for path in projects_directory().glob("**/sessions/*/meta.json"):
             if path.parent == self.path:
                 continue
             try:
-                meta = SessionMeta.load(path.parent)
+                # A live writer still owns the unfinished Turn. A crash releases its lock.
+                with (path.parent / "messages.jsonl").open("rb") as log:
+                    try:
+                        fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue
+                    meta = SessionMeta.load(path.parent)
                 session = Session(path.parent, meta, _seq=meta.last_seq)
-                if session._has_pending_records():
+                if session.has_pending_records():
                     pending.append(session)
             except FileNotFoundError:
                 # The user may delete a session while discovery is running.
                 continue
-        return sorted(pending, key=lambda session: session.meta.last_active_at)
+            except (OSError, ValueError, TypeError) as error:
+                warnings.append(f"Skipped {path.parent.name}/meta.json. {error}")
+        return sorted(pending, key=lambda session: session.meta.last_active_at), warnings
+
+    @contextmanager
+    def extracting(self) -> Iterator[None]:
+        """Only one window submits a session's increment. Leave its log available for new Turns."""
+        with (self.path / "memory_usage.jsonl").open("a", encoding="utf-8") as usage:
+            try:
+                fcntl.flock(usage, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise SessionChanged("Memory extraction is already running in another window.") from None
+            self.refresh_meta()
+            yield
 
     def unextracted_turns(self) -> tuple[list[SavedTurn], int]:
         # A queued Session keeps the log boundary from when the user left it.
         through = max(self._seq, self.recovery.last_seq)
-        if not self._has_pending_records():
+        if not self.has_pending_records():
             return [], through
         recovery = Recovery()
         turns = recovery.read(
@@ -166,9 +191,12 @@ class Session:
         return turns, max(through, recovery.last_seq)
 
     def finish_extraction(self, title: str, summary: str, through: ExtractionPosition) -> None:
+        log_bytes = self.meta.log_bytes
+        if through.seq > self.meta.last_seq:
+            log_bytes = (self.path / "messages.jsonl").stat().st_size
         self._save_meta(replace(
             self.meta, title=self.meta.title if self.meta.manual_title else title, summary=summary,
-            last_extracted_seq=through.seq, extracted_turn_items=through.turn_offset,
+            last_extracted_seq=through.seq, extracted_turn_items=through.turn_offset, log_bytes=log_bytes,
         ))
 
     def record_memory_usage(self, model: str, usage: RequestUsage) -> None:
@@ -219,6 +247,7 @@ class Session:
                 file.write("\n")
                 self.recovery.needs_newline = False
             file.write(json.dumps(record, default=_native_block, ensure_ascii=False) + "\n")
+            self.meta.log_bytes = file.tell()
         self.meta.last_active_at = ts
         self.meta.last_seq = self._seq
         if fields["type"] == "message":
@@ -226,6 +255,8 @@ class Session:
         self._save_meta()
 
     def accept(self, turn_id: int, text: str, mode: AgentMode, model: str) -> None:
+        self._live_turn = (self.path / "messages.jsonl").open("rb")
+        fcntl.flock(self._live_turn, fcntl.LOCK_SH)
         if not self.meta.message_count and not self.meta.manual_title:
             self.meta.title = next((line.strip() for line in text.splitlines() if line.strip()), self.meta.title)
         self.meta.model = model
@@ -266,6 +297,12 @@ class Session:
         self._append(
             turn_id, step, type="turn_end", reason=reason, duration_seconds=duration, error=error, committed=committed,
         )
+        self.release_turn()
+
+    def release_turn(self) -> None:
+        if self._live_turn is not None:
+            self._live_turn.close()
+            self._live_turn = None
 
     def read_turns(self) -> list[SavedTurn]:
         self._seq = self.meta.last_seq
