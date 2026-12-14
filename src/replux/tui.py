@@ -551,7 +551,7 @@ class RepluxApp(App[None]):
         self._model = model
         self._generating = False
         self._cancelling = False
-        self._compaction_queued = False
+        self._manual_compaction: Literal["queued", "running", "finished"] | None = None
         self._activity_task: asyncio.Task[None] | None = None
         self._permission_panel: PermissionPanel | None = None
 
@@ -658,14 +658,17 @@ class RepluxApp(App[None]):
         else:
             self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
 
-    def switch_agent_mode(self, mode: AgentMode) -> None:
+    def switch_agent_mode(self, mode: AgentMode, task: str) -> None:
         try:
             self._agent.switch_mode(mode)
         except SessionChanged as error:
             self.command_warning(str(error))
             return
-        self.query_one("#prompt", TextArea).clear()
         self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
+        if task.strip():
+            self.submit_task(task)
+            return
+        self.query_one("#prompt", TextArea).clear()
         if self._agent.mode == "work":
             self.notify("Work Mode. Submit a new task to implement changes.")
 
@@ -688,23 +691,28 @@ class RepluxApp(App[None]):
         else:
             self.notify(f"Permission mode set to {mode}.", markup=False)
 
+    def queue_compaction(self, focus: str) -> None:
+        if self._cancelling or self._agent.is_idle:
+            self.command_warning("Wait for cleanup before requesting compaction.")
+            return
+        self.query_one("#prompt", TextArea).clear()
+        if self._manual_compaction == "queued":
+            self.notify("Compaction already queued.")
+        elif self._manual_compaction == "finished":
+            self.notify("Compaction already requested for this Turn.")
+        elif self._manual_compaction == "running" or not self._agent.queue_compaction(focus):
+            self.notify("Compaction already in progress.")
+        else:
+            self._manual_compaction = "queued"
+            self.query_one(TurnActivity).show_action("Compaction queued…")
+
     def submit_task(self, text: str, *, compact: bool = False) -> None:
         prompt = self.query_one("#prompt", TextArea)
-        if compact and self.is_busy:
-            if self._cancelling or self._agent.is_idle:
-                return
-            prompt.clear()
-            if self._agent.queue_compaction(text):
-                self._compaction_queued = True
-                self.query_one(TurnActivity).show_action("Compaction queued…")
-            else:
-                status = "queued" if self._compaction_queued else "in progress"
-                self.notify(f"Compaction already {status}.")
-            return
         self._generating = True
+        draft = prompt.text
         prompt.clear()
         self.query_one(TurnActivity).start()
-        self._run_request(text, compact=compact)
+        self._run_request(text, draft, compact=compact)
 
     async def _select_session(self, selected: Selection) -> None:
         prompt = self.query_one("#prompt", TextArea)
@@ -743,11 +751,13 @@ class RepluxApp(App[None]):
 
     def _show_activity(self, action: str) -> None:
         if not self._cancelling and self._permission_panel is None:
-            self.query_one(TurnActivity).show_action("Compaction queued…" if self._compaction_queued else action)
+            if self._manual_compaction == "queued":
+                action = "Compaction queued…"
+            self.query_one(TurnActivity).show_action(action)
 
     @work(name="request", description="Show Agent activity")
-    async def _run_request(self, text: str, *, compact: bool = False) -> None:
-        operation = self._show_compaction(text) if compact else self._show_reply(text)
+    async def _run_request(self, text: str, draft: str, *, compact: bool = False) -> None:
+        operation = self._show_compaction(text) if compact else self._show_reply(text, draft)
         task = self._activity_task = asyncio.create_task(operation)
         try:
             await asyncio.shield(task)
@@ -768,7 +778,7 @@ class RepluxApp(App[None]):
             self._activity_task = None
             self._generating = False
             self._cancelling = False
-            self._compaction_queued = False
+            self._manual_compaction = None
             if self.is_running:
                 self._dismiss_permission()
                 activity = self.query_one(TurnActivity)
@@ -789,10 +799,13 @@ class RepluxApp(App[None]):
                     await self._show_compaction_event(event)
 
     async def _show_compaction_event(self, event: CompactionStarted | CompactionFinished) -> None:
-        self._compaction_queued = False
         if isinstance(event, CompactionStarted):
+            if self._manual_compaction == "queued":
+                self._manual_compaction = "running"
             self._show_activity("Compacting context…")
             return
+        if self._manual_compaction is not None:
+            self._manual_compaction = "finished"
         self._show_activity("Working…")
         message = _compaction_message(event)
         async with self.query_one(TranscriptScroll).preserve_reading_position():
@@ -801,7 +814,7 @@ class RepluxApp(App[None]):
                 Static(message, classes="turn-outcome", markup=False),
             )
 
-    async def _show_reply(self, user_input: str) -> None:
+    async def _show_reply(self, user_input: str, draft: str) -> None:
         transcript = self.query_one("#transcript-content", Vertical)
         user = UserMessage(user_input)
         reply: ReplyMessage | None = None
@@ -948,7 +961,7 @@ class RepluxApp(App[None]):
                 events = self._agent.stream_reply(user_input)
             except SessionChanged as error:
                 await user.remove()
-                self.query_one("#prompt", TextArea).load_text(user_input)
+                self.query_one("#prompt", TextArea).load_text(draft)
                 self.notify(str(error), severity="warning", markup=False)
                 return
             async with aclosing(events):

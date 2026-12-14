@@ -98,10 +98,11 @@ class UIController(Protocol):
     def command_warning(self, message: str) -> None: ...
     def show_result(self, result: CommandResult) -> None: ...
     def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
-    def switch_agent_mode(self, mode: AgentMode) -> None: ...
+    def switch_agent_mode(self, mode: AgentMode, task: str) -> None: ...
     def show_permission_mode(self) -> None: ...
     def switch_permission_mode(self, mode: PermissionMode) -> None: ...
     def submit_task(self, text: str, *, compact: bool = False) -> None: ...
+    def queue_compaction(self, focus: str) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,14 @@ def _help(context: CommandContext) -> CommandResult:
         "  Ctrl+C              Cancel the Turn or quit when idle",
     ))
     return CommandResult("\n".join(lines), panel_title="Help")
+
+
+def _compact(context: CommandContext) -> None:
+    focus = context.input.arguments
+    if context.ui.is_busy:
+        context.ui.queue_compaction(focus)
+    else:
+        context.ui.submit_task(focus, compact=True)
 
 
 def _permission(context: CommandContext) -> None:
@@ -238,17 +247,19 @@ def create_command_registry() -> CommandRegistry:
         type="local", handler=_help, allow_while_busy=True,
     ))
     registry.register(Command(
-        name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan",
-        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("plan"),
+        name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan [task]",
+        argument_hint="Add a task to start planning immediately.",
+        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("plan", ctx.input.arguments),
     ))
     registry.register(Command(
-        name="work", description="Switch to Work Mode.", usage="/work",
-        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("work"),
+        name="work", description="Switch to Work Mode.", usage="/work [task]",
+        argument_hint="Add a task to start work immediately.",
+        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("work", ctx.input.arguments),
     ))
     registry.register(Command(
-        name="compact", description="Summarize older context and keep the Transcript.", usage="/compact [focus]",
-        argument_hint="Describe what to keep. Can be queued once during a Turn.", type="prompt", allow_while_busy=True,
-        handler=lambda ctx: ctx.ui.submit_task(ctx.input.arguments, compact=True),
+        name="compact", aliases=("compress",), description="Summarize older context and keep the Transcript.",
+        usage="/compact [focus]", argument_hint="Describe what to keep. Can be queued once per Turn.",
+        type="prompt", allow_while_busy=True, handler=_compact,
     ))
     registry.register(Command(
         name="session", aliases=("sessions",), description="Open the session menu.", usage="/session",

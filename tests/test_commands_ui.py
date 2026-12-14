@@ -1,7 +1,6 @@
 """User-entered commands at the prompt and the model transport boundary."""
 
 import asyncio
-import json
 from pathlib import Path
 
 import pytest
@@ -11,17 +10,21 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.config import load_config
 from replux.tui import RepluxApp
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
+from tests.support import (
+    ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages, thinking_events, turn_input,
+)
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_discovery import config_file, records, server
+from tests.test_permission_acceptance import complete_turn, text_response
+from tests.test_plan_delivery import PLAN_RESPONSE
 from tests.test_sessions_ui import submit
 from tests.test_tool_batch import batch_events, read_call
 from tests.test_write_file import write_call
 from tests.tui_support import screen_text, text_position
 
 
-@pytest.mark.parametrize(("protocol", "field"), [("anthropic", "messages"), ("openai", "input")])
-async def test_only_a_command_at_the_start_of_the_input_is_local(protocol: str, field: str) -> None:
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_only_a_command_at_the_start_of_the_input_is_local(protocol: str) -> None:
     messages = [
         "/Users/Me/Source/main.py  Check This\n    keep indentation  ",
         "Compare /help and /h.\n/plan\n    /work",
@@ -39,25 +42,79 @@ async def test_only_a_command_at_the_start_of_the_input_is_local(protocol: str, 
             prompt.text = message
             await pilot.press("enter")
             await asyncio.wait_for(app.workers.wait_for_complete(), 3)
-            assert json.loads(transport.requests[-1].content)[field][-1]["content"] == message
+            assert request_messages(protocol, transport.requests[-1])[-1]["content"] == message
             assert prompt.has_focus and not prompt.text
         assert [turn.user_input for turn in agent.session.read_turns()] == messages
         assert len(transport.requests) == len(messages) and agent.mode == "work"
 
 
-async def test_command_arguments_preserve_multiline_focus_and_indentation() -> None:
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_mode_commands_send_only_the_optional_task_in_the_selected_mode(protocol: str) -> None:
+    plan = "    Review  ApiV2\n        /work"
+    work = "Update  Notes.txt\n    Keep ApiV2  "
+    transport = RecordingTransport([text_response(protocol, PLAN_RESPONSE), text_response(protocol, "Updated.")])
+    agent = create_agent(provider_config(protocol), transport=transport, permission_mode="strict")
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(110, 45)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        await submit(app, pilot, f"/PlAn\n{plan}")
+        screen = screen_text(app)
+        assert "Plan Mode" in screen and "Update the notes." in screen
+        [request] = transport.requests
+        assert request_messages(protocol, request)[-3:] == turn_input(plan, "plan")
+
+        for command, indicator in (("/WORK\n  ", "Work Mode"), ("/plan", "Plan Mode")):
+            await submit(app, pilot, command)
+            screen = screen_text(app)
+            assert indicator in screen and "strict" in screen and not prompt.text
+            assert len(transport.requests) == len(agent.session.read_turns()) == 1
+
+        await submit(app, pilot, f"/WoRk {work}")
+        screen = screen_text(app)
+        assert "Work Mode" in screen and "strict" in screen and screen.count("Updated.") == 1
+        assert "/PlAn" not in screen and "/WoRk" not in screen and not prompt.text
+        assert [(t.mode, t.user_input) for t in agent.session.read_turns()] == [("plan", plan), ("work", work)]
+        assert len(transport.requests) == 2
+        history = request_messages(protocol, transport.requests[-1])
+        assert history[1:4] == turn_input(plan, "plan") and "Update the notes." in str(history)
+        assert history[-3:] == turn_input(work, "work")
+
+
+async def test_stale_session_keeps_the_entire_mode_command_without_submitting_its_task() -> None:
+    config = provider_config()
+    transport = RecordingTransport(text_response("anthropic", PLAN_RESPONSE))
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(110, 32), notifications=True) as pilot:
+        await submit(app, pilot, "/plan Review the notes.")
+        async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as other:
+            other.switch_session(agent.session.meta.id)
+            await complete_turn(other, "Updated elsewhere")
+
+        prompt = app.query_one("#prompt", TextArea)
+        for draft in ("/WoRk Update notes.", "/PlAn\n    Review again."):
+            await submit(app, pilot, draft)
+            assert "Session changed elsewhere" in screen_text(app)
+            assert prompt.has_focus and prompt.text == draft
+            assert agent.mode == "work" and len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_compress_sends_multiline_focus_only_to_the_summary_request(protocol: str) -> None:
     transport = RecordingTransport([
-        ControlledSSE(reply_events(text=OLD_REPLY)), ControlledSSE(), ControlledSSE(reply_events(text=RESPONSE)),
+        text_response(protocol, OLD_REPLY), text_response(protocol, "Recent reply."), text_response(protocol, RESPONSE),
     ])
-    agent = create_agent(provider_config(), transport=transport)
+    agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test")
     async with app.run_test() as pilot:
         await submit(app, pilot, "Earlier")
         await submit(app, pilot, "Recent")
         focus = "    Keep  ApiNames\n        /help"
-        await submit(app, pilot, f"/ComPact\n{focus}")
-        summary = json.loads(transport.requests[-1].content)["messages"][-1]["content"]
-        assert f"Focus: {focus}\n" in summary and "/ComPact" not in summary
+        await submit(app, pilot, f"/ComPress\n{focus}")
+        assert "Context compacted (manual)" in screen_text(app) and len(transport.requests) == 3
+        summary = request_messages(protocol, transport.requests[-1])[-1]["content"]
+        assert summary.startswith("Do not call tools.")
+        assert f"Focus: {focus}\n" in summary and "/ComPress" not in summary
         assert [turn.user_input for turn in agent.session.read_turns()] == ["Earlier", "Recent"]
 
 
@@ -92,7 +149,8 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         await pilot.press(*query, "enter")
         screen = screen_text(app)
         usages = [
-            "/help (/h)", "/plan", "/work", "/compact [focus]", "/session (/sessions)", "/memory",
+            "/help (/h)", "/plan [task]", "/work [task]", "/compact [focus] (/compress)",
+            "/session (/sessions)", "/memory",
             "/permission [mode] (/permissions)", "/mcp",
         ]
         commands = screen.split("Commands", 1)[1]
@@ -115,7 +173,6 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
     ("/mcp restart Docs", "Usage: /mcp"),
     ("/mcp tools My  Service", "Unknown MCP server: My  Service"),
     ("/mcp reconnect Missing", "Unknown MCP server: Missing"),
-    ("/plan This is not a task yet.", "Usage: /plan"),
 ])
 async def test_invalid_command_keeps_the_draft_for_correction(draft: str, feedback: str) -> None:
     transport = RecordingTransport(ControlledSSE())
@@ -257,7 +314,7 @@ async def test_help_does_not_interrupt_a_streaming_turn(protocol: str, gate: int
             assert "你好" in screen_text(app) and "世界" not in screen_text(app)
             await pilot.press("/", "H", "enter")
             assert "/help (/h)" in screen_text(app) and not agent.is_idle
-            assert "/plan · idle only" in screen_text(app)
+            assert "/plan [task] · idle only" in screen_text(app)
             await pilot.press("escape")
             assert prompt.has_focus and not prompt.text
             assert "你好" in screen_text(app) and len(transport.requests) == 1
@@ -282,8 +339,7 @@ async def test_help_does_not_interrupt_a_streaming_turn(protocol: str, gate: int
         await pilot.press(*"Next", "enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         assert "Continued." in screen_text(app) and len(transport.requests) == 2
-        field = "messages" if protocol == "anthropic" else "input"
-        history = json.loads(transport.requests[1].content)[field]
+        history = request_messages(protocol, transport.requests[1])
         inputs = [item["content"] for item in history if item.get("role") == "user"]
         assert "Greet me" in inputs and "Next" in inputs
         assert "/help" not in inputs and "/H" not in inputs

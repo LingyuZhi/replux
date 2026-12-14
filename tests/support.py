@@ -154,6 +154,11 @@ def provider_config(protocol: str = "anthropic") -> ProviderConfig:
     )
 
 
+def request_messages(protocol: str, request: httpx.Request) -> list[dict[str, Any]]:
+    field = "messages" if protocol == "anthropic" else "input"
+    return list(json.loads(request.content)[field])
+
+
 def turn_input(user_input: str, mode: AgentMode = "work") -> list[dict[str, str]]:
     """Expected native user-role messages for one Turn."""
     return [
