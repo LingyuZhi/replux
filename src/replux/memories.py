@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
-from replux.context_budget import text_tokens
+from replux.context_budget import TEXT_BYTES_PER_TOKEN, text_tokens
 from replux.llm import ContextItem, LLMError, ProtocolAdapter
 from replux.plan import parse_plan
 from replux.sessions import ExtractionPosition, SavedTurn, Session, SessionChanged
@@ -39,7 +39,7 @@ Return one JSON object with exactly four fields.
 - summary: a short summary for the session list
 - project_memory: the full revised project Markdown (up to {PROJECT_LIMIT:,} tokens) or null for no change
 - user_memory: the full revised user Markdown (up to {USER_LIMIT:,} tokens) or null for no change
-Estimate one token per three UTF-8 bytes. Preserve useful existing notes. Both notes may be unchanged."""
+Estimate one token per {TEXT_BYTES_PER_TOKEN} UTF-8 bytes. Preserve useful existing notes. Both notes may be unchanged."""
 
 
 class _Extraction(BaseModel):
@@ -100,14 +100,19 @@ def _evidence(turn: SavedTurn) -> Iterator[dict[str, object]]:
             if call.name == "compact_context":
                 continue
             result = saved.result
+            output = result.output
+            if "data" in result.details:
+                # MCP can return the reason for a failure only as structured content.
+                output = "\n".join(filter(None, (output, _json(result.details["data"]))))
             item: dict[str, object] = {
                 **location, "call_id": call.id, "tool": call.name, "arguments": _excerpt(call.arguments, 768),
-                "status": result.status, "output": _excerpt(result.output, 1_536),
+                "status": result.status, "output": _excerpt(output, 1_536),
             }
             if result.error_code:
                 item["error_code"] = result.error_code
-            if "exit_code" in result.details:
-                item["exit_code"] = result.details["exit_code"]
+            for key in ("exit_code", "outcome_unknown"):
+                if key in result.details:
+                    item[key] = result.details[key]
             yield item
 
 
@@ -150,7 +155,7 @@ def _batch(
         "exchanges": [],
     }
     # Count escaped JSON and commas in bytes, rounding to tokens only for the whole message.
-    room = budget * 3 - len(_json(payload).encode())
+    room = budget * TEXT_BYTES_PER_TOKEN - len(_json(payload).encode())
     turn_end = step_end = None
     for index in range(begin, len(records)):
         item = records[index].evidence

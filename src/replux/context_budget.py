@@ -10,8 +10,11 @@ from PIL import Image
 from pydantic import BaseModel
 
 
+TEXT_BYTES_PER_TOKEN = 3
+
+
 def text_tokens(text: str) -> int:
-    return (len(text.encode("utf-8")) + 2) // 3
+    return (len(text.encode("utf-8")) + TEXT_BYTES_PER_TOKEN - 1) // TEXT_BYTES_PER_TOKEN
 
 
 def json_tokens(value: object) -> int:

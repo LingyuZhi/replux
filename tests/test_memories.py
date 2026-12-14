@@ -17,6 +17,8 @@ from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events, turn_input
 from tests.test_config import PROVIDERS_YAML, VALID_YAML
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
+from tests.test_mcp_discovery import config_file, server
+from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE
 from tests.test_run_command import command_call
@@ -384,6 +386,28 @@ async def test_extraction_preserves_replies_before_and_after_a_tool_call(protoco
     text = message["content"]
     assert text.index("Read my notes") < text.index("我先读文件。") < text.index("File contents.") < text.index("Read complete.")
     assert "先看文件" not in text and "offline reasoning summary" not in text
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_extraction_uses_redacted_structured_tool_evidence(tmp_path: Path, protocol: str) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "docs": server(tmp_path / "docs", "outcomes", env={"KEY": "private-key"}),
+    }, protocol))
+    transport = RecordingTransport([
+        tool_response(protocol, load("load", "docs/lookup")),
+        tool_response(protocol, call("bad", "mcp__docs__lookup", query="structured")),
+        tool_response(protocol, call("fixed", "mcp__docs__lookup", query="replux/123")),
+        text_response(protocol, "Found it."), text_response(protocol, extraction(None, None)),
+    ])
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Find the issue.", bad="allow_session")
+        assert await agent.extract_memories() == "unchanged"
+    [message] = json.loads(transport.requests[-1].content)["messages" if protocol == "anthropic" else "input"]
+    evidence = json.loads(message["content"])["exchanges"]
+    bad, fixed = [e for e in evidence if e.get("tool") == "mcp__docs__lookup"]
+    assert bad["status"] == "error" and "Specify a repository." in bad["output"]
+    assert fixed["status"] == "success" and "replux/123" in fixed["output"]
+    assert "private-key" not in message["content"]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

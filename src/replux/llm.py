@@ -69,6 +69,7 @@ class ModelResponse(Generic[ContextItem]):
 
 
 RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
+_SUMMARY_REQUESTS = ("summary", "memory")
 ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | RequestUsage | ModelResponse[ContextItem]
 
 
@@ -430,7 +431,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
         raise IncompleteReplyError(f"The {purpose} request did not finish.")
 
     def _request_config(self, purpose: RequestPurpose) -> ProviderConfig:
-        if purpose in ("summary", "memory"):
+        if purpose in _SUMMARY_REQUESTS:
             model = self._config.memory_model if purpose == "memory" else self.model
             return replace(self._config, model=model or self.model, max_output_tokens=self._reserved_output_tokens())
         if purpose == "decision":
@@ -599,7 +600,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             cache_read = cached
                         if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
                             cache_creation = created
-                        if purpose in ("summary", "memory"):
+                        if purpose in _SUMMARY_REQUESTS:
                             if (reported := getattr(usage, "cost", None)) is not None:
                                 cost = reported
                             yield RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
@@ -747,7 +748,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         details = getattr(usage, "input_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         created = getattr(details, "cache_write_tokens", None)
-                        if purpose in ("summary", "memory"):
+                        if purpose in _SUMMARY_REQUESTS:
                             yield RequestUsage(
                                 getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
                                 cached, created, getattr(usage, "cost", None),
@@ -779,7 +780,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             _raise_if_cancelled()
             if final is None or final.status != "completed":
                 raise IncompleteReplyError("Reply incomplete: the final completion signal is missing.")
-            if purpose in ("summary", "memory") and arguments:
+            if purpose in _SUMMARY_REQUESTS and arguments:
                 raise IncompleteReplyError(f"The {purpose} contained a tool call.")
             calls: list[ToolCall] = []
             for index, item in enumerate(final.output):
@@ -795,7 +796,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                     if item.status != "completed":
                         raise IncompleteReplyError("Reply incomplete: the reply text is unfinished.")
                     if any(part.type == "refusal" for part in item.content):
-                        if purpose in ("summary", "memory"):
+                        if purpose in _SUMMARY_REQUESTS:
                             raise IncompleteReplyError(f"The model refused the {purpose} request.")
                         if classifier:
                             raise IncompleteReplyError("The classifier did not return a text decision.")
