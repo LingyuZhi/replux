@@ -17,7 +17,7 @@ from tests.test_config import VALID_YAML
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events
 from tests.test_tool_ui import statuses, visible_text
-from tests.tui_support import screen_lines, screen_text
+from tests.tui_support import screen_text, text_color
 
 
 @pytest.mark.parametrize("mode", PERMISSION_MODES)
@@ -37,11 +37,9 @@ async def test_cli_permission_mode_configures_app_and_highlights_bypass_mode(
         assert perm_label.content == mode
         assert perm_label.region.y == mode_label.region.y
         assert mode_label.region.right < perm_label.region.x
-        line = screen_lines(app)[-1]
-        assert mode in line
-        color = app.screen.get_style_at(line.index(mode), perm_label.region.y).color
-        model = app.screen.get_style_at(line.index("custom-model-20261001"), perm_label.region.y).color
-        assert model and model.triplet and max(model.triplet) - min(model.triplet) <= 10
+        color = text_color(app, mode)
+        model = text_color(app, "custom-model-20261001")
+        assert max(model) - min(model) <= 10
         if mode == "bypassPermissions":
             assert perm_label.has_class("warning")
             assert color != model

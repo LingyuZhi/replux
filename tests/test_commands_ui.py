@@ -415,6 +415,38 @@ async def test_help_and_status_do_not_interrupt_a_streaming_turn(protocol: str, 
         assert "/help" not in inputs and "/H" not in inputs and "/status" not in inputs
 
 
+async def test_status_can_wait_for_git_while_a_reply_finishes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream = ControlledSSE(gate_after=2)
+    transport = RecordingTransport(stream)
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        await pilot.press("h", "i", "enter")
+        await asyncio.wait_for(stream.blocked.wait(), 3)
+        git = tmp_path / "git"
+        git.write_text("#!/bin/sh\n: > queried\nwhile [ ! -e replied ]; do /bin/sleep 0.02; done\necho topic\n")
+        git.chmod(0o755)
+        monkeypatch.setenv("PATH", str(tmp_path))
+        app.query_one("#prompt", TextArea).text = "/status"
+        query = asyncio.create_task(pilot.press("enter"))
+        try:
+            async with asyncio.timeout(4):
+                while not Path("queried").exists():
+                    await asyncio.sleep(0.01)
+                stream.release.set()
+                await agent.wait_idle()
+                Path("replied").touch()
+                await query
+                await pilot.pause()
+                assert "Git branch: topic" in screen_text(app)
+                await pilot.press("escape")
+                assert "你好，世界" in screen_text(app) and len(transport.requests) == 1
+        finally:
+            stream.release.set()
+
+
 async def test_keys_in_help_do_not_answer_a_new_permission_request() -> None:
     call = write_call("write", "pending.txt", "pending")
     stream = ControlledSSE(batch_events("anthropic", (call,)), gate_after=0)

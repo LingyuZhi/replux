@@ -9,20 +9,27 @@ import time
 
 
 _GIT_STATUS_CHARS = 4096
+_GIT_ERRORS = (FileNotFoundError, subprocess.TimeoutExpired, subprocess.CalledProcessError)
+
+
+def _git_error(error: FileNotFoundError | subprocess.TimeoutExpired | subprocess.CalledProcessError) -> str:
+    if isinstance(error, FileNotFoundError):
+        return "Unavailable (git was not found)."
+    if isinstance(error, subprocess.TimeoutExpired):
+        return "Unavailable (git timed out)."
+    if "not a git repository" in error.stderr:
+        return "Not a Git repository."
+    return f"Unavailable: {error.stderr.strip()}"
 
 
 def current_git_branch(directory: str) -> str:
     try:
         result = subprocess.run(
             ["git", "branch", "--show-current"], cwd=directory, env={**os.environ, "LC_ALL": "C"},
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=2,
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, errors="replace", timeout=2,
         )
-    except FileNotFoundError:
-        return "Unavailable (git was not found)"
-    except subprocess.TimeoutExpired:
-        return "Unavailable (git timed out)"
-    if result.returncode:
-        return "Not a Git repository" if "not a git repository" in result.stderr else "Unavailable"
+    except _GIT_ERRORS as error:
+        return _git_error(error)
     return result.stdout.strip() or "Detached HEAD"
 
 
@@ -95,11 +102,5 @@ def _git_status(directory: Path) -> tuple[Path, Path, str]:
                 if changes:
                     sections.append(f"Submodule {path}:\n{changes}")
         return root, project, "\n".join(sections)
-    except FileNotFoundError:
-        return root, project, "Unavailable (git was not found)."
-    except subprocess.TimeoutExpired:
-        return root, project, "Unavailable (git timed out)."
-    except subprocess.CalledProcessError as error:
-        if "not a git repository" in error.stderr:
-            return root, project, "Not a Git repository."
-        return root, project, f"Unavailable: {error.stderr.strip()}"
+    except _GIT_ERRORS as error:
+        return root, project, _git_error(error)

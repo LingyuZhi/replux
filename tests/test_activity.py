@@ -14,7 +14,7 @@ from replux.events import AgentFailed, TurnFinished
 from replux.tools import ToolResult
 from replux.tui import RepluxApp
 from tests.support import ScriptedAgent
-from tests.tui_support import screen_lines
+from tests.tui_support import screen_lines, text_color
 
 
 def screen_text(app: RepluxApp) -> str:
@@ -397,8 +397,8 @@ async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint
                 action = expected.split()[0]
                 assert action in activity and str(elapsed.content) in activity and "Ctrl+C to cancel" in activity
                 assert "decoy" not in activity
-                color = app.screen.get_style_at(activity.index(action), size[1] - 12).color
-                assert color and color.triplet and color.triplet.red > color.triplet.green > color.triplet.blue
+                red, green, blue = text_color(app, action, row=-12)
+                assert red > green > blue
                 assert app.focused is prompt
                 client.release[index].set()
             await asyncio.wait_for(app.workers.wait_for_complete(), timeout=2)

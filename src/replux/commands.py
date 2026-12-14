@@ -1,6 +1,7 @@
 """User commands submitted from the prompt."""
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 import re
 from typing import Literal, Protocol
@@ -46,7 +47,7 @@ class Command:
     description: str
     usage: str
     type: Literal["local", "local.ui", "prompt"]
-    handler: Callable[["CommandContext"], CommandResult | None]
+    handler: Callable[["CommandContext"], CommandResult | Awaitable[CommandResult] | None]
     aliases: tuple[str, ...] = ()
     argument_hint: str = ""
     hidden: bool = False
@@ -126,29 +127,36 @@ class CommandDispatcher:
         self.ui = ui
         self.agent = agent
 
-    def dispatch(self, text: str) -> None:
+    def dispatch(self, text: str) -> Awaitable[None] | None:
+        """Submit tasks immediately and return any pending local query to the caller."""
         parsed = CommandParser.parse(text)
         if parsed is None:
             if text.strip() and not self.ui.is_busy:
                 self.ui.submit_task(text)
-            return
+            return None
         command = self.registry.get(parsed.name)
         if command is None:
             self.ui.command_warning(f"Unknown command: /{parsed.name}. Try /help.")
-            return
+            return None
         if not command.allow_while_busy and self.ui.is_busy:
             self.ui.command_warning(f"Cancel the active Turn and wait for cleanup before using /{command.name}.")
-            return
+            return None
         try:
             if parsed.arguments.strip() and not command.argument_hint:
                 raise InvalidArguments
             result = command.handler(CommandContext(parsed, self.registry, self.ui, self.agent))
         except InvalidArguments:
             self.ui.command_warning(f"Usage: {command.usage}")
-            return
+            return None
         if command.type == "local":
             assert result is not None
+            if isinstance(result, Awaitable):
+                return self._show_query(result)
             self.ui.show_result(result)
+        return None
+
+    async def _show_query(self, result: Awaitable[CommandResult]) -> None:
+        self.ui.show_result(await result)
 
 
 def _help(context: CommandContext) -> CommandResult:
@@ -174,9 +182,10 @@ def _help(context: CommandContext) -> CommandResult:
     return CommandResult("\n".join(lines), panel_title="Help")
 
 
-def _status(context: CommandContext) -> CommandResult:
+async def _status(context: CommandContext) -> CommandResult:
     agent = context.agent
     meta = agent.session.meta
+    branch = await asyncio.to_thread(current_git_branch, meta.cwd)
     budget = agent.context_budget()
     lines = (
         f"Model: {context.ui.model}",
@@ -187,7 +196,7 @@ def _status(context: CommandContext) -> CommandResult:
         f"Session: {meta.title}",
         f"Session ID: {meta.id}",
         f"Working directory: {meta.cwd}",
-        f"Git branch: {current_git_branch(meta.cwd)}",
+        f"Git branch: {branch}",
         "",
         "MCP servers",
         _mcp_status(agent),

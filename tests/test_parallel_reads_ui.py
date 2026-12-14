@@ -13,6 +13,7 @@ from tests.test_parallel_reads import ControlledRead
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_tool_ui import statuses, visible_text
 from tests.test_run_command import command_call
+from tests.tui_support import screen_lines
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -41,6 +42,7 @@ async def test_tui_pairs_out_of_order_reads_and_shows_skipped_barriers(tmp_path:
             await asyncio.wait_for(reader.stopped["missing.txt"].wait(), timeout=2)
             await pilot.pause()
             assert statuses(app) == ["Running", "Failed"]
+            assert "controlled_read… a.txt" in screen_lines(app)[-5]
             views = list(app.query(ToolCallView).results(ToolCallView))
             assert views[0].query_one(".tool-dot", Static).has_class("running")
             assert views[1].query_one(".tool-dot", Static).has_class("error")

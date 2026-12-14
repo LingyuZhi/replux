@@ -17,7 +17,7 @@ from tests.test_mcp_discovery import catalog, config_file, server, wait_blocked
 from tests.test_mcp_tool_calls import load
 from tests.test_permission_acceptance import tool_response
 from tests.test_tool_batch import batch_events, read_call
-from tests.tui_support import screen_lines, screen_text
+from tests.tui_support import screen_lines, screen_text, text_color
 
 
 def displayed_input_tokens(status: Static) -> float:
@@ -40,24 +40,40 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
         assert ("nova-code" in line) == (width >= 80)
         assert ("/ commands" in line) == (width >= 80)
         assert ("░" in line) == (width == 120)
-        work = app.screen.get_style_at(line.index("Work Mode"), 23).color
-        assert work and work.triplet and work.triplet.green > max(work.triplet.red, work.triplet.blue)
-        normal = app.screen.get_style_at(line.index("Context"), 23).color
+        red, green, blue = text_color(app, "Work Mode")
+        assert green > max(red, blue)
+        normal = text_color(app, "Context")
         await pilot.press(*"/plan", "enter")
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "文" * 13_000
         await pilot.pause()
         line = screen_lines(app)[-1]
         assert "Plan Mode" in line and "bypassPermissions" in line and "High" in line and "16k" in line
-        plan = app.screen.get_style_at(line.index("Plan Mode"), 23).color
-        assert plan and plan.triplet and plan.triplet.blue > plan.triplet.red > plan.triplet.green
-        warning = app.screen.get_style_at(line.index("High"), 23).color
-        assert warning != normal and warning == app.screen.get_style_at(line.index("bypassPermissions"), 23).color
+        red, green, blue = text_color(app, "Plan Mode")
+        assert blue > red > green
+        warning = text_color(app, "High")
+        assert warning != normal and warning == text_color(app, "bypassPermissions")
         if width == 120:
             assert "██████████" in line
         prompt.text = "/status"
         await pilot.pause()
         assert "High" not in screen_lines(app)[-1] and not transport.requests
+
+
+async def test_narrow_statusline_preserves_the_window_unit_when_both_counts_have_decimals() -> None:
+    events = reply_events()
+    events[0]["message"]["usage"].update(input_tokens=105_000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
+    config = replace(provider_config(), context_window=131_072)
+    agent = create_agent(config, transport=RecordingTransport(ControlledSSE(events)), permission_mode="bypassPermissions")
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(120, 24)) as pilot:
+        await pilot.press("h", "i", "enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        await pilot.resize_terminal(56, 24)
+        await pilot.pause()
+        line = screen_lines(app)[-1]
+        for item in ("Work Mode", "bypassPermissions", "High", "~105.", "131.1k"):
+            assert item in line
 
 
 @pytest.mark.parametrize("protocol,width", [("anthropic", 80), ("openai", 120)])

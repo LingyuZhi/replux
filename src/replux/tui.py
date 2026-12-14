@@ -1,6 +1,7 @@
 """Full-screen text chat displaying the Agent's Turn events."""
 
 import asyncio
+from collections.abc import Awaitable
 from contextlib import aclosing
 from importlib.metadata import version
 import json
@@ -267,6 +268,10 @@ class ToolCallView(Vertical):
             Content(title).stylize(action_color, end=len(title.split(" ", 1)[0])),
         )
 
+    @property
+    def ongoing_title(self) -> str:
+        return _tool_title(self._tool_name, self._arguments, ongoing=True)
+
     def on_tool_heading_toggle(self, event: ToolHeading.Toggle) -> None:
         event.stop()
         self._expanded = not self._expanded
@@ -440,23 +445,31 @@ class Composer(Vertical):
         self._set_width(event.size.width)
 
     def _set_width(self, width: int) -> None:
-        self.set_class(width < 72, "narrow")
         self.set_class(width >= 108, "wide")
+        narrow = width < 72
+        if narrow != self.has_class("narrow"):
+            self.set_class(narrow, "narrow")
+            if self._budget is not None:
+                self._show_token_counts(self._budget)
 
     def update_budget(self, draft: str = "") -> None:
         budget = self._agent.context_budget(draft if CommandParser.parse(draft) is None else "")
         if budget == self._budget:
             return
         self._budget = budget
-        used, window = _token_count(budget.input_tokens), _token_count(budget.context_window)
-        text = f"High context ~{used}/{window}" if budget.should_compact else f"Context ~{used} / {window}"
-        indicator = self.query_one("#context-budget", Static)
-        indicator.update(text)
-        indicator.set_class(budget.should_compact, "warning")
+        self._show_token_counts(budget)
         filled = min(10, round(10 * budget.input_tokens / budget.context_window))
         bar = self.query_one("#context-bar", Static)
         bar.update("█" * filled + "░" * (10 - filled))
         bar.set_class(budget.should_compact, "warning")
+
+    def _show_token_counts(self, budget: ContextBudget) -> None:
+        label = "Context"
+        if budget.should_compact:
+            label = "High" if self.has_class("narrow") else "High context"
+        indicator = self.query_one("#context-budget", Static)
+        indicator.update(f"{label} ~{_token_count(budget.input_tokens)} / {_token_count(budget.context_window)}")
+        indicator.set_class(budget.should_compact, "warning")
 
     @property
     def elapsed(self) -> float:
@@ -472,11 +485,9 @@ class Composer(Vertical):
         self._tick()
         self._timer = self.set_interval(0.1, self._tick)
 
-    def show_action(self, action: str | ToolStarted) -> None:
-        self.query_one("#activity").set_class(isinstance(action, ToolStarted), "tool")
-        if isinstance(action, ToolStarted):
-            action = _tool_title(action.name, action.arguments, ongoing=True)
-        self.query_one("#status", Static).update(action)
+    def show_action(self, action: str | ToolCallView) -> None:
+        self.query_one("#activity").set_class(isinstance(action, ToolCallView), "tool")
+        self.query_one("#status", Static).update(action if isinstance(action, str) else action.ongoing_title)
 
     def _tick(self) -> None:
         if not self._agent.is_idle:
@@ -689,8 +700,8 @@ class RepluxApp(App[None]):
     def is_busy(self) -> bool:
         return self._generating or not self._agent.is_idle
 
-    def action_submit_prompt(self) -> None:
-        self._commands.dispatch(self.query_one("#prompt", TextArea).text)
+    def action_submit_prompt(self) -> Awaitable[None] | None:
+        return self._commands.dispatch(self.query_one("#prompt", TextArea).text)
 
     def command_warning(self, message: str) -> None:
         self.notify(message, severity="warning", markup=False)
@@ -800,7 +811,7 @@ class RepluxApp(App[None]):
             # Scrolling past the bottom can release Textual's anchor as well.
             transcript.anchor()
 
-    def _show_activity(self, action: str | ToolStarted) -> None:
+    def _show_activity(self, action: str | ToolCallView) -> None:
         if not self._cancelling and self._permission_panel is None:
             if self._manual_compaction == "queued":
                 action = "Compaction queued…"
@@ -875,7 +886,7 @@ class RepluxApp(App[None]):
         thinking_control: Collapsible | None = None
         thinking_controls: list[Collapsible] = []
         current_step: int | None = None
-        tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
+        running_tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
         outcome: TurnReason | None = None
         terminal_reason: TurnReason | None = None
         plan_mode = self._agent.mode == "plan"
@@ -965,21 +976,20 @@ class RepluxApp(App[None]):
             elif isinstance(event, ToolStarted):
                 await update_reply(complete=True)
                 view = ToolCallView(event.name, event.arguments)
-                tools[event.turn_id, event.step, event.call_id] = view
+                running_tools[event.turn_id, event.step, event.call_id] = view
                 await transcript.mount(view)
-                self._show_activity(event)
+                self._show_activity(view)
                 reply = None
                 text = ""
             elif isinstance(event, ToolFinished):
                 await update_reply(complete=True)
                 key = (event.turn_id, event.step, event.call_id)
-                finished = tools.get(key)
+                finished = running_tools.pop(key, None)
                 if finished is None:
                     finished = ToolCallView(event.name, event.arguments, running=False)
-                    tools[key] = finished
                     await transcript.mount(finished)
                 finished.finish(event.result, event.duration_seconds)
-                self._show_activity("Working…")
+                self._show_activity(next(reversed(running_tools.values()), "Working…"))
                 reply = None
                 text = ""
             elif isinstance(event, (ReplyCompleted, PlanCompleted)):
@@ -1037,7 +1047,7 @@ class RepluxApp(App[None]):
         except asyncio.CancelledError:
             if terminal_reason in {None, "cancelled"}:
                 outcome = "cancelled"
-                for view in tools.values():
+                for view in running_tools.values():
                     view.cancel()
                 raise
         finally:

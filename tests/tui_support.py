@@ -18,3 +18,15 @@ def text_position(app: RepluxApp, text: str) -> tuple[int, int]:
         if text in line:
             return Content(line[:line.index(text)]).cell_length, y
     raise AssertionError(f"Text is not visible: {text!r}\n{screen_text(app)}")
+
+
+def text_color(app: RepluxApp, text: str, *, row: int = -1) -> tuple[int, int, int]:
+    """Read the foreground RGB at a label, defaulting to the statusline."""
+    lines = screen_lines(app)
+    if row < 0:
+        row += len(lines)
+    line = lines[row]
+    x = Content(line[:line.index(text)]).cell_length
+    color = app.screen.get_style_at(x, row).color
+    assert color is not None and color.triplet is not None
+    return color.triplet
