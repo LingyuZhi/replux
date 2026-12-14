@@ -349,12 +349,17 @@ async def test_mcp_tools_and_reconnect_use_the_exact_configured_name(tmp_path: P
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("cancel", [False, True], ids=["streaming", "cleanup"])
-@pytest.mark.parametrize(("session", "permission", "clear", "exit_command"), [
-    ("/session", "/permission strict", "/clear", "/exit"),
-    ("/sessions", "/permissions auto", "/new", "/quit"),
-])
+@pytest.mark.parametrize("commands", [
+    [
+        ("/session", "/session"), ("/memory", "/memory"), ("/permission strict", "/permission"),
+        ("/mcp", "/mcp"), ("/clear", "/clear"), ("/exit", "/exit"),
+    ],
+    [
+        ("/sessions", "/session"), ("/permissions auto", "/permission"), ("/new", "/clear"), ("/quit", "/exit"),
+    ],
+], ids=["names", "aliases"])
 async def test_busy_management_commands_keep_the_draft_without_queuing(
-    protocol: str, cancel: bool, session: str, permission: str, clear: str, exit_command: str,
+    protocol: str, cancel: bool, commands: list[tuple[str, str]],
 ) -> None:
     stream = ControlledSSE(reply_events(protocol), gate_after=0)
     stream.release_close.clear()
@@ -370,10 +375,7 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
             if cancel:
                 await pilot.press("ctrl+c")
                 await asyncio.wait_for(stream.closing.wait(), 3)
-            for draft, command in (
-                (session, "/session"), ("/memory", "/memory"), (permission, "/permission"), ("/mcp", "/mcp"),
-                (clear, "/clear"), (exit_command, "/exit"),
-            ):
+            for draft, command in commands:
                 prompt.text = draft
                 await pilot.press("enter")
                 await pilot.pause()
@@ -393,7 +395,7 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
         assert app.is_running and agent.session.meta.id == session_id
         assert stream.closed and stream.cancelled.is_set() == cancel
         assert agent.is_idle and agent.permission_mode == "default"
-        assert prompt.has_focus and prompt.text == exit_command
+        assert prompt.has_focus and prompt.text == commands[-1][0]
         assert "No MCP servers configured" not in screen_text(app)
         assert len(transport.requests) == 1
 
