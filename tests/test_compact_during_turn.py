@@ -202,7 +202,7 @@ async def test_rejected_step_counts_toward_the_budget_but_stays_pending(
         assert events[-1] == TurnFinished("cancelled" if cancel else "completed", turn_id=3, step=2)
         rejection = dict(result_pairs(protocol, transport.requests[-1]))["blocked"]
         saved = Path(rejection["details"]["result_path"])
-        assert saved.with_name("results.jsonl").exists() == (not cancel)
+        assert (agent.session.path / "results.jsonl").exists() == (not cancel)
         await complete_turn(agent, "Next task.")
     _, _, _, summary, resumed, following = transport.requests
     assert task.encode() not in summary.content and not result_pairs(protocol, summary)

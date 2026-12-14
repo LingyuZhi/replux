@@ -256,4 +256,4 @@ async def test_permissions_follow_one_conversation_across_modes(
         assert results["after_receipt"]["status"] == "skipped"
         assert not (root / "receipt.txt").exists() and not (root / "unapproved.txt").exists()
         await interrupt_permission_waits(agent, transport, protocol, root, close_hitl=close_hitl)
-    assert transport.closed and not log.parent.exists()
+    assert transport.closed and log.is_file()

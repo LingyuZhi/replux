@@ -63,10 +63,9 @@ class PathSandbox:
 
     @property
     def read_only_roots(self) -> tuple[Path, ...]:
-        session_path = self._session.existing_path if self._session is not None else None
-        if session_path is None:
+        if self._session is None:
             return ()
-        return (session_path.resolve(strict=False),)
+        return tuple(path.resolve(strict=False) for path in self._session.read_only_paths)
 
     def _is_writable(self, resolved: Path) -> bool:
         if any(resolved.is_relative_to(allowed) for allowed in self.read_only_roots):

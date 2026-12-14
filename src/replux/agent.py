@@ -2,9 +2,9 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 import secrets
 import time
@@ -77,6 +77,24 @@ class _PendingInput(Generic[ContextItem]):
     messages: list[ContextItem]
 
 
+@dataclass
+class _ToolBatch:
+    session: Session
+    turn_id: int
+    step: int
+    finished: dict[str, ToolFinished] = field(default_factory=dict)
+
+    def record(self, call: ToolCall, result: ToolResult, duration: float | None = None) -> ToolFinished:
+        """Persist each outcome before event delivery can block or be cancelled."""
+        self.session.tool_result(self.turn_id, self.step, call.id, result, duration)
+        event = ToolFinished(
+            call.id, call.name, summarize_arguments(call.arguments), result, duration, call.arguments,
+            turn_id=self.turn_id, step=self.step,
+        )
+        self.finished[call.id] = event
+        return event
+
+
 class Agent(LLMClient, Generic[ContextItem]):
     """Own one Conversation Context, its mode, and its active Turn or compaction.
 
@@ -88,8 +106,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         adapter: ProtocolAdapter[ContextItem],
         tools: ToolRegistry,
         *,
-        permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE,
-        permissions: PermissionChecker | None = None,
+        permission_mode: PermissionMode | None = None,
+        permissions: PermissionChecker | Callable[[], tuple[PermissionMode, PermissionChecker]] | None = None,
         mcp_servers: dict[str, MCPServerConfig] | None = None,
     ) -> None:
         self._adapter = adapter
@@ -98,14 +116,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._streams: WeakSet[TurnEvents] = WeakSet()
         self._closed = False
         self._closing: asyncio.Task[None] | None = None
-        self._startup_permission_mode = validate_permission_mode(permission_mode)
+        self._startup_permission_mode = validate_permission_mode(permission_mode) if permission_mode is not None else None
         root = tools.root if tools.root is not None else Path.cwd()
         self._mcp: MCPManager | None = None
         if mcp_servers:
             from replux.mcp_client import MCPManager
 
             self._mcp = MCPManager(mcp_servers, root, tools)
-        self._permissions = (
+        self._permission_source = (
             permissions
             if permissions is not None
             else PermissionChecker(PathSandbox(root, session=tools.session))
@@ -121,16 +139,21 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Wait for the active Turn to finish before switching sessions.")
         adapter = self._adapter
         root = self._root
+        if callable(self._permission_source):
+            mode, checker = self._permission_source()
+        else:
+            mode, checker = DEFAULT_PERMISSION_MODE, self._permission_source
         project_root, project, environment = session_environment(root)
         self.session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
         self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
-        if self._active_stream is not None:
-            self._permissions.clear_session_rules()
-            self._tools.session.cleanup()
-            self._active_stream = None
+        if self._active_stream is not None and not callable(self._permission_source):
+            checker.clear_session_rules()
+        self._active_stream = None
+        self._permissions = checker
+        self._tools.session.bind(self.session.path)
         self._mode: AgentMode = "work"
-        self._permission_mode = self._startup_permission_mode
+        self._permission_mode = self._startup_permission_mode or mode
         adapter.reset_replay()
         if instructions:
             environment += "\n\nThe next message contains AGENTS.md instructions, highest priority first."
@@ -152,15 +175,29 @@ class Agent(LLMClient, Generic[ContextItem]):
         turns = self.session.read_turns() if session_id is not None else []
         for turn in turns:
             self._turn_id = turn.turn_id
-            if turn.reason != "completed" or turn.has_tools or not turn.native:
+            if not turn.committed:
                 continue
             request = [adapter.user_message(mode_reminder(turn.mode)), adapter.user_message(turn.user_input)]
-            self._step_starts.append(len(self._context))
-            self._context.extend([adapter.user_message(turn.feedback), *request])
-            self._context.extend(adapter.after_prefix_change(turn.native))
-            self._committed_steps += 1
-            self._latest_request = _PinnedMessages(self._committed_steps, request, turn.user_input)
+            self._latest_request = _PinnedMessages(self._committed_steps + 1, request, turn.user_input)
+            for index, step in enumerate(turn.steps):
+                if not step.native:
+                    continue
+                items = [adapter.user_message(step.feedback)]
+                if index == 0:
+                    items.extend(request)
+                response = adapter.after_prefix_change(step.native)
+                items.extend(response)
+                if step.calls:
+                    items.extend(adapter.tool_results(step.model_results()))
+                self._commit_step(items)
+                if not step.calls and turn.turn_id == self.session.meta.pinned_plan_turn:
+                    self._latest_plan = _PinnedMessages(self._committed_steps, response)
         return turns
+
+    def _commit_step(self, items: list[ContextItem]) -> None:
+        self._step_starts.append(len(self._context))
+        self._context.extend(items)
+        self._committed_steps += 1
 
     def _require_idle(self, busy_message: str) -> None:
         if self._closed:
@@ -178,8 +215,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         if mode not in {"work", "plan"}:
             raise ValueError(f"Unknown Agent mode: {mode!r}.")
         self._require_idle("Cancel the active Turn and wait for cleanup before switching modes.")
-        if self._mode == "work" and mode == "plan":
+        if self._mode == "work" and mode == "plan" and self._latest_plan is not None:
             # The previous Plan stays in history but is no longer pinned for implementation.
+            self.session.release_plan()
             self._latest_plan = None
         self._mode = mode
 
@@ -476,7 +514,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         thinking: list[str] = []
         text: list[str] = []
         failure = ""
-        has_tools = False
+        committed = False
         self.session.accept(turn_id, user_input, self._mode, self._adapter.model)
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
@@ -491,7 +529,6 @@ class Agent(LLMClient, Generic[ContextItem]):
             next_input = _PendingInput([], self._request_messages(user_input))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
-            committed = False
 
             def commit_steps() -> None:
                 nonlocal committed
@@ -502,10 +539,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                         self._committed_steps + 1, self._request_messages(user_input), user_input,
                     )
                     committed = True
-                self._committed_steps += len(next_input.steps)
                 for items in next_input.steps:
-                    self._step_starts.append(len(self._context))
-                    self._context.extend(items)
+                    self._commit_step(items)
                 next_input.steps.clear()
 
             while step < MAX_STEPS:
@@ -594,15 +629,16 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._adapter.reset_replay()
                 else:
                     current.extend(response.context_items)
+                self.session.reply(
+                    turn_id, step, response.text, "".join(thinking), response.context_items,
+                    self._active_budget.feedback, response.tool_calls,
+                )
                 if not response.tool_calls:
-                    # Commit only the complete native response, before publishing it.
-                    self.session.reply(
-                        turn_id, step, response.text, "".join(thinking), response.context_items, self._active_budget.feedback,
-                    )
                     commit_steps()
                     reason = "completed"
                     plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
                     if plan.text is not None:
+                        self.session.meta.pinned_plan_turn = turn_id
                         self._latest_plan = _PinnedMessages(
                             self._committed_steps, self._adapter.after_prefix_change(list(response.context_items)),
                         )
@@ -618,19 +654,17 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if plan.notice is not None:
                         yield AgentNotification(plan.notice, turn_id=turn_id, step=step)
                     break
-                has_tools = True
                 text.clear()
                 thinking.clear()
                 usage, pending_usage = pending_usage, None
-                yield usage
-                results: dict[str, ToolResult] = {}
-                durations: dict[str, float] = {}
+                batch = _ToolBatch(self.session, turn_id, step)
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
                 stop: asyncio.CancelledError | GeneratorExit | None = None
                 try:
-                    batch = self._run_batch(response.tool_calls, offered, results, durations, pending, classifier)
-                    async with aclosing(batch) as tool_events:
+                    yield usage
+                    execution = self._run_batch(response.tool_calls, offered, batch, pending, classifier)
+                    async with aclosing(execution) as tool_events:
                         async for tool_event in tool_events:
                             if isinstance(tool_event, ToolFinished):
                                 shown.add(tool_event.call_id)
@@ -638,18 +672,22 @@ class Agent(LLMClient, Generic[ContextItem]):
                 except (asyncio.CancelledError, GeneratorExit) as interruption:
                     stop = interruption
                     for call in response.tool_calls:
-                        if call.id not in results:
-                            results[call.id] = ToolResult("skipped", "Not run because the user cancelled the Turn.")
+                        if call.id not in batch.finished:
+                            batch.record(call, ToolResult("skipped", "Not run because the user cancelled the Turn."))
 
-                paired = [(call, results[call.id]) for call in response.tool_calls]
+                paired = [(call, batch.finished[call.id].result) for call in response.tool_calls]
                 selected = budget_tool_results(
                     self._adapter, self._context, paired, self._tools.session, self._active_budget.context_window,
                 )
+                self.session.tool_previews(turn_id, step, {
+                    call.id: result for call, result in selected if result is not batch.finished[call.id].result
+                })
                 current.extend(self._adapter.tool_results(selected))
                 pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=step))
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
-                if committed or durations or (stop is None and step == MAX_STEPS):
+                executed = any(event.duration_seconds is not None for event in batch.finished.values())
+                if committed or executed or (stop is None and step == MAX_STEPS):
                     commit_steps()
                     if any(result.has_images for _, result in paired):
                         self._adapter.trim_images(self._context)
@@ -664,15 +702,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                             if isinstance(tool_event, ToolFinished):
                                 shown.add(tool_event.call_id)
                             yield replace(tool_event, turn_id=turn_id, step=step)
-                        calls = {call.id: call for call in response.tool_calls}
-                        for call_id, result in results.items():
-                            if call_id in shown:
-                                continue
-                            call = calls[call_id]
-                            yield ToolFinished(
-                                call.id, call.name, summarize_arguments(call.arguments), result, durations.get(call.id),
-                                call.arguments, turn_id=turn_id, step=step,
-                            )
+                        for call_id, finished in batch.finished.items():
+                            if call_id not in shown:
+                                yield finished
                     raise stop
                 model_focus = "\n".join(result.focus for _, result in paired if isinstance(result, CompactionRequest))
         except asyncio.CancelledError:
@@ -693,7 +725,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if reason in {"cancelled", "failed"} and (text or thinking):
             self.session.reply(turn_id, step, "".join(text), "".join(thinking))
         duration = time.monotonic() - started
-        self.session.finish(turn_id, step, reason, duration, failure, has_tools=has_tools)
+        self.session.finish(turn_id, step, reason, duration, failure, committed=committed)
         final_events.append(TurnFinished(reason, duration, turn_id=turn_id, step=step))
 
     @staticmethod
@@ -801,8 +833,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self,
         calls: Sequence[ToolCall],
         offered: dict[str, RegisteredTool],
-        results: dict[str, ToolResult],
-        durations: dict[str, float],
+        batch: _ToolBatch,
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         classifier: AutoClassifier,
     ) -> AsyncGenerator[AgentEvent, None]:
@@ -847,6 +878,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     else "Not run because the user cancelled before tool preparation finished."
                 )
                 prepared = ToolResult("skipped", reason)
+            duration = None
             if isinstance(prepared, ToolResult):
                 result = prepared
             else:
@@ -857,10 +889,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     result = await prepared.execute()
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
-                durations[call.id] = time.monotonic() - started
-            # Record the real outcome before delivery can block on queue space.
-            results[call.id] = result
-            pending.append(ToolFinished(call.id, call.name, summary, result, durations.get(call.id), call.arguments))
+                duration = time.monotonic() - started
+            pending.append(batch.record(call, result, duration))
             ready.set()
 
         offset = 0
@@ -869,8 +899,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if failed:
                 for call in calls[offset:]:
                     result = ToolResult("skipped", "Not run because an earlier tool call in this batch did not succeed.")
-                    results[call.id] = result
-                    yield ToolFinished(call.id, call.name, summarize_arguments(call.arguments), result, None, call.arguments)
+                    yield batch.record(call, result)
                 return
             end = offset + 1
             parallel = self._tools.can_run_in_parallel(calls[offset].name)
@@ -910,7 +939,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 for outcome in finishing.result():
                     if isinstance(outcome, BaseException):
                         raise outcome
-            failed = any(results[call.id].status != "success" for call in calls[offset:end])
+            failed = any(batch.finished[call.id].result.status != "success" for call in calls[offset:end])
             offset = end
 
     async def aclose(self) -> None:
@@ -960,41 +989,34 @@ def create_agent(
     if isinstance(allowed_paths, (str, bytes, Path)):
         raise TypeError("allowed_paths must be a sequence of paths, not a single string or Path.")
     root = Path.cwd()
-    permissions_config = load_permissions_config(
-        root,
-        user_path=user_path,
-        project_path=project_path,
-        local_path=local_path,
-    )
-    resolved_mode = (
-        validate_permission_mode(permission_mode)
-        if permission_mode is not None
-        else permissions_config.default_mode
-        if permissions_config.default_mode is not None
-        else DEFAULT_PERMISSION_MODE
-    )
+    extra_paths = tuple(allowed_paths)
+    user_path = root / user_path if user_path is not None else None
+    project_path = root / project_path if project_path is not None else None
+    local_path = root / local_path if local_path is not None else None
     registry = create_default_registry(root, bash=bash, ripgrep=ripgrep)
-    sandbox = PathSandbox(
-        root,
-        allowed_paths=(*permissions_config.allowed_paths, *allowed_paths),
-        session=registry.session,
-    )
-    rules = RuleEngine.from_config(root, permissions_config, local_path=local_path)
-    checker = PermissionChecker(sandbox, rules)
+
+    def session_permissions() -> tuple[PermissionMode, PermissionChecker]:
+        current = load_permissions_config(
+            root, user_path=user_path, project_path=project_path, local_path=local_path,
+        )
+        sandbox = PathSandbox(root, allowed_paths=(*current.allowed_paths, *extra_paths), session=registry.session)
+        rules = RuleEngine.from_config(root, current, local_path=local_path)
+        return current.default_mode or DEFAULT_PERMISSION_MODE, PermissionChecker(sandbox, rules)
+
     if config.protocol == "anthropic":
         return Agent(
             AnthropicAdapter(config, transport=transport),
             registry,
             mcp_servers=config.mcp_servers,
-            permission_mode=resolved_mode,
-            permissions=checker,
+            permission_mode=permission_mode,
+            permissions=session_permissions,
         )
     if config.protocol == "openai":
         return Agent(
             OpenAIAdapter(config, transport=transport),
             registry,
             mcp_servers=config.mcp_servers,
-            permission_mode=resolved_mode,
-            permissions=checker,
+            permission_mode=permission_mode,
+            permissions=session_permissions,
         )
     raise ValueError("Unsupported protocol; expected anthropic or openai.")

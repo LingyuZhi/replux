@@ -2,7 +2,10 @@
 
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -50,18 +53,44 @@ async def test_read_the_original_log_after_two_compactions_without_rerunning_the
         boundary = json.loads(second.content)[field][2]["content"]
         assert "read_file" in boundary and "index" in boundary
         index = Path(boundary.splitlines()[-1])
-        assert index.is_file() and index.parent == log.parent
+        assert index == agent.session.path / "results.jsonl" and index.is_file()
+        assert log.parent == agent.session.path / "artifacts"
         assert str(index) in first.content.decode() and second.content.decode().count(str(index)) == 1
         assert not any(b"loss=" in request.content for request in transport.requests)
 
+    assert log.read_text() == data
+    subprocess.run(
+        [sys.executable, "-c",
+         "import asyncio, sys; from tests.test_session_result_index import read_after_restart; "
+         "asyncio.run(read_after_restart(*sys.argv[1:]))", protocol, str(index)],
+        check=True, env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
+    )
+    assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
+    assert metrics.read_text(encoding="utf-8") == data
+    assert [log] == list(log.parent.iterdir())
+
+
+async def read_after_restart(protocol: str, saved_index: str) -> None:
+    index = Path(saved_index)
+    transport = RecordingTransport([
+        tool_response(protocol, call("measure", "run_command", command="echo unrelated; echo finished", tail_lines=1)),
+        text_response(protocol, "Another measurement."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        await complete_turn(agent, "Measure independently.", measure="allow_once")
+        other_index = agent.session.path / "results.jsonl"
+        other_log = Path(json.loads(other_index.read_text())["log_path"])
+        agent.switch_session(index.parent.name)
+        assert len(transport.requests) == 2
         transport.enqueue(tool_response(protocol, read_call("index", str(index))), text_response(protocol, "Found it."))
         await complete_turn(agent, "Find the original log.")
+        assert b"loss=" not in transport.requests[-1].content and b"unrelated" not in transport.requests[-1].content
         _, listing = result_pairs(protocol, transport.requests[-1])[-1]
         entry = json.loads(listing["output"].split("\t", 1)[1])
         assert (entry["turn"], entry["step"], entry["call"], entry["call_id"]) == (2, 1, 1, "measure")
         assert entry["tool"] == "run_command" and entry["status"] == "success"
         path = entry["log_path"]
-        assert Path(path) == log and log.read_text(encoding="utf-8") == data
+        assert Path(path) != other_log and other_log.read_text() == "unrelated\nfinished\n"
         offset = 1
         for page in ("first", "second"):
             transport.enqueue(
@@ -73,10 +102,15 @@ async def test_read_the_original_log_after_two_compactions_without_rerunning_the
             if page == "first":
                 offset = result["details"]["next_offset"]
         assert result["output"] == "3\tloss=0.1200543\n4\tfinished"
-        assert indexed_results(log) == [entry]
-    assert not index.parent.exists()
-    assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
-    assert metrics.read_text(encoding="utf-8") == data
+        assert json.loads(index.read_text()) == entry
+        transport.enqueue(
+            tool_response(protocol, read_call("outside", str(other_log))),
+            tool_response(protocol, write_call("modify", path, "overwrite")),
+            text_response(protocol, "Denied."),
+        )
+        await complete_turn(agent, "Check access.")
+        denied = result_pairs(protocol, transport.requests[-1])[-2:]
+        assert [r["details"]["denied_by"] for _, r in denied] == ["path_sandbox", "path_sandbox"]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -96,7 +130,7 @@ async def test_short_command_logs_have_a_read_only_index_subject_to_permissions(
         entry, = indexed_results(Path(run.log.path))
         assert entry["call"] == 2 and entry["log_path"] == run.log.path and "0.125" not in str(entry)
 
-        index = Path(run.log.path).with_name("results.jsonl")
+        index = agent.session.path / "results.jsonl"
         agent.switch_permission_mode("strict")
         transport.enqueue(
             tool_response(protocol, read_call("inspect", str(index)), write_call("overwrite", str(index), "changed")),

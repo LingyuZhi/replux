@@ -12,11 +12,19 @@ from textual.pilot import Pilot
 from textual.widgets import TextArea
 
 from replux.agent import create_agent
+from replux.events import PermissionRequested, ToolFinished
+from replux.tools import ToolRegistry
+from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
-from tests.test_permission_acceptance import complete_turn
+from tests.test_parallel_reads import ControlledRead
+from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN_RESPONSE
 from tests.test_project_instructions import main_checkout as main_checkout
+from tests.test_run_command import command_call
+from tests.test_tool_batch import open_client, read_call, result_pairs
+from tests.test_tool_ui import statuses
+from tests.test_write_file import write_call
 from tests.tui_support import screen_text
 
 
@@ -162,6 +170,101 @@ async def test_replaying_plan_mode_text_keeps_visible_content_and_hides_delivery
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("ending", ["cancel", "consumer_close", "failed"])
+async def test_resumed_tools_show_the_plan_and_interrupted_reply_without_repeating_a_write(
+    protocol: str, ending: str,
+) -> None:
+    config = provider_config(protocol)
+    fragment = reply_events(protocol, text="Unfinished report")
+    partial = ControlledSSE(fragment[:-1], gate_after=None if ending == "failed" else 5)
+    transport = RecordingTransport([
+        tool_response(protocol, read_call("same", "missing"), write_call("skip", "notes.txt", "skipped")),
+        text_response(protocol, PLAN_RESPONSE),
+        tool_response(protocol, command_call("same", "echo once >> runs")), partial,
+    ])
+    async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as previous:
+        previous.switch_mode("plan")
+        await complete_turn(previous, "Propose a change")
+        previous.switch_mode("work")
+        stream = previous.stream_reply("Run it once")
+        if ending != "failed":
+            await asyncio.wait_for(partial.blocked.wait(), 3)
+            if ending == "consumer_close":
+                await stream.aclose()
+            else:
+                previous.cancel()
+        _ = [event async for event in stream]
+        previous.switch_mode("plan")
+    assert Path("runs").read_text() == "once\n" and not Path("notes.txt").exists()
+
+    resumed = RecordingTransport(text_response(protocol, "Checked."))
+    app = RepluxApp(create_agent(config, transport=resumed), model=config.model)
+    async with app.run_test(size=(120, 66)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await pilot.pause()
+        assert not resumed.requests
+        assert statuses(app) == ["Failed", "Skipped", "Success"]
+        screen = screen_text(app)
+        assert "Work Mode" in screen and "Update the notes." in screen and "Unfinished report" in screen
+        assert ("Failed after" if ending == "failed" else "Cancelled after") in screen
+        await pilot.press("shift+tab", "enter")
+        assert "echo once >> runs" in screen_text(app) and "exit code 0" in screen_text(app)
+        app.query_one("#prompt", TextArea).focus()
+        await submit(app, pilot, "Check progress")
+    [request] = resumed.requests
+    assert PLAN_RESPONSE.replace("\n", "\\n") in request.content.decode()
+    assert b"Unfinished report" not in request.content and b"Run it once" in request.content
+    assert [(key, result["status"]) for key, result in result_pairs(protocol, request)] == [
+        ("same", "error"), ("skip", "skipped"), ("same", "success"),
+    ]
+    assert Path("runs").read_text() == "once\n"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_reopening_parallel_reads_keeps_each_outcome_and_requires_fresh_approval(protocol: str) -> None:
+    reader = ControlledRead(Path.cwd(), ("waiting", "note"))
+    registry = ToolRegistry()
+    registry.register(WriteFileTool(Path.cwd()))
+    registry.register(reader)
+    transport = RecordingTransport([
+        tool_response(
+            protocol, write_call("save", "note", "original"), read_call("slow", "waiting"),
+            read_call("fast", "note"), write_call("later", "note", "skipped"),
+        ),
+        tool_response(protocol, write_call("update", "note", "replacement")), text_response(protocol, "Kept."),
+    ])
+    agent = open_client(protocol, transport, registry, permission_mode="default")
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(110, 50)) as pilot:
+        async with asyncio.timeout(5):
+            reader.release["note"].set()
+            async for event in agent.stream_reply("Save and check"):
+                if isinstance(event, PermissionRequested):
+                    assert event.call_id == "save"
+                    agent.resolve_permission(event.request_id, "allow_session")
+                if isinstance(event, ToolFinished) and event.call_id == "fast":
+                    await reader.entered["waiting"].wait()
+                    agent.cancel()
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert statuses(app) == ["Success", "Cancelled", "Success", "Skipped"]
+        assert "Cancelled after" in screen_text(app) and "Target: note" not in screen_text(app)
+        app.query_one("#prompt", TextArea).text = "Update the note"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Target: note" in screen_text(app) and Path("note").read_text() == "original"
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+    results = result_pairs(protocol, transport.requests[1])
+    assert [(key, r["status"]) for key, r in results] == [
+        ("save", "success"), ("slow", "cancelled"), ("fast", "success"), ("later", "skipped"),
+    ]
+    assert results[2][1]["output"] == "1\toriginal" and Path("note").read_text() == "original"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("seconds", [-1, 0, 1])
 async def test_resume_gap_is_visible_and_sent_only_once_after_more_than_a_day(protocol: str, seconds: int) -> None:
     config = provider_config(protocol)
@@ -205,15 +308,15 @@ async def test_resume_gap_is_visible_and_sent_only_once_after_more_than_a_day(pr
 
 async def test_actions_distinguish_same_titles_and_delete_only_the_confirmed_directory() -> None:
     config = provider_config()
-    async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as previous:
-        await complete_turn(previous, "Shared")
+    command = tool_response("anthropic", command_call("run", "printf evidence"))
+    async with create_agent(config, transport=RecordingTransport([command, ControlledSSE()])) as previous:
+        await complete_turn(previous, "Shared", run="allow_once")
         target = previous.session.path
     meta = json.loads((target / "meta.json").read_text())
     meta["summary"] = "First conversation summary"
     (target / "meta.json").write_text(json.dumps(meta))
-    (target / "results.jsonl").write_text("index")
-    (target / "artifacts").mkdir()
-    (target / "artifacts" / "output.log").write_text("evidence")
+    entry = json.loads((target / "results.jsonl").read_text())
+    assert Path(entry["log_path"]).read_text() == "evidence"
     notes = [target.parent.parent / "memories.md", Path.home() / ".replux/memories.md"]
     for path in notes:
         path.write_text("Keep this note.")

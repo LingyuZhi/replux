@@ -210,11 +210,15 @@ async def test_a_new_session_does_not_inherit_an_allow_for_session_decision() ->
 
 async def test_a_tool_summary_without_its_calls_is_not_replayed_as_pure_chat() -> None:
     transport = RecordingTransport([
-        tool_response("anthropic", write_call("save", "note.txt", "Note")),
         ControlledSSE(reply_events(text="Wrote the note.")), ControlledSSE(), ControlledSSE(),
     ])
     async with create_agent(provider_config(), transport=transport) as agent:
-        await complete_turn(agent, "Save note", save="allow_once")
+        await complete_turn(agent, "Save note")
+        # Older archives only marked the Turn as having tools.
+        history = records(agent.session.path)
+        history[-1].pop("committed")
+        history[-1]["has_tools"] = True
+        (agent.session.path / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in history))
         await complete_turn(agent, "Discuss the API")
         agent.switch_session(agent.session.meta.id)
         await complete_turn(agent, "Continue")

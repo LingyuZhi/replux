@@ -86,20 +86,26 @@ async def _show_outcome(content: Vertical, reason: TurnReason, duration: float) 
 async def _show_history(content: Vertical, turns: list[SavedTurn]) -> None:
     for turn in turns:
         await content.mount(UserMessage(turn.user_input))
-        if turn.thinking.strip():
-            await content.mount(ThinkingView(
-                Static(turn.thinking, classes="thinking-content", markup=False),
-                title="Thoughts", collapsed=True, collapsed_symbol="+", expanded_symbol="-", classes="thinking",
-            ))
         plan_mode = turn.mode == "plan"
-        text = plan_display_text(turn.reply, complete=True) if plan_mode else turn.reply
         plan = parse_plan(turn.reply) if plan_mode and turn.reason == "completed" else PlanDelivery()
-        if text.strip():
-            reply = ReplyMessage()
-            await content.mount(reply)
-            await reply.update(text)
-            if plan.text is not None:
-                reply.mark_plan()
+        for step in turn.steps:
+            if step.thinking.strip():
+                await content.mount(ThinkingView(
+                    Static(step.thinking, classes="thinking-content", markup=False),
+                    title="Thoughts", collapsed=True, collapsed_symbol="+", expanded_symbol="-", classes="thinking",
+                ))
+            text = plan_display_text(step.text, complete=True) if plan_mode else step.text
+            if text.strip():
+                reply = ReplyMessage()
+                await content.mount(reply)
+                await reply.update(text)
+                if not step.calls and plan.text is not None:
+                    reply.mark_plan()
+            for call in step.calls:
+                saved = step.results[call.id]
+                view = ToolCallView(call.name, call.arguments, running=False)
+                await content.mount(view)
+                view.finish(saved.display, saved.duration_seconds)
         if notice := turn.error or plan.notice:
             await content.mount(Static(notice, classes="turn-status", markup=False))
         await _show_outcome(content, turn.reason, turn.duration_seconds)
@@ -229,7 +235,7 @@ class ToolCallView(Vertical):
         details = self.query_one(".tool-result-details", Static)
         details.update(json.dumps(result.details, ensure_ascii=False, indent=2) if result.details else "")
         details.display = bool(result.details)
-        log_path = result.details.get("log_path")
+        log_path = result.log.path if result.log is not None else result.details.get("log_path")
         log = self.query_one(".tool-log", Static)
         log.display = isinstance(log_path, str) and bool(log_path)
         if isinstance(log_path, str) and log_path:
@@ -605,7 +611,11 @@ class RepluxApp(App[None]):
             if self._generating or not self._agent.is_idle:
                 self.notify("Cancel the active Turn and wait for cleanup before switching modes.", severity="warning")
                 return
-            self._agent.switch_mode("plan" if command == "/plan" else "work")
+            try:
+                self._agent.switch_mode("plan" if command == "/plan" else "work")
+            except SessionChanged as error:
+                self.notify(str(error), severity="warning")
+                return
             prompt.clear()
             self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
             if self._agent.mode == "work":

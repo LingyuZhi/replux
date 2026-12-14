@@ -30,8 +30,9 @@ LOOKUP = "mcp__docs__lookup"
 
 def indexed_results(path: Path, *others: Path) -> list[dict[str, Any]]:
     """Check the exact set of saved files, including the single session index."""
-    index = path.with_name("results.jsonl")
-    assert set(path.parent.iterdir()) == {index, path, *others}
+    assert path.parent.name == "artifacts"
+    index = path.parent.parent / "results.jsonl"
+    assert set(path.parent.iterdir()) == {path, *others}
     return [json.loads(line) for line in index.read_text(encoding="utf-8").splitlines()]
 
 
@@ -118,7 +119,7 @@ async def test_one_budget_for_text_and_data_and_read_back_in_same_turn(
         assert entry["status"] == result.status and entry.get("error_code") == result.error_code
         assert "truncated_by" not in entry and "last-known-entry" not in str(entry)
         assert "last-known-entry" in dict(result_pairs(protocol, final))["tail"]["output"]
-    assert not path.parent.exists()
+    assert path.read_text() == full
 
 
 async def test_read_file_reaches_the_end_of_a_single_long_json_value(tmp_path: Path) -> None:
@@ -224,7 +225,15 @@ async def test_screenshots_stay_with_their_call_in_order_across_turns(tmp_path: 
         assert all(str(p) in text for p in originals)
         entry, = indexed_results(*originals)
         assert entry["image_paths"] == [str(p) for p in originals] and "Project report" not in str(entry)
-    assert all(not p.parent.exists() for p in originals)
+    assert all(p.is_file() for p in originals)
+    resumed = RecordingTransport(text_response(protocol, "Reviewed."))
+    async with create_agent(replace(config, mcp_servers={}), transport=resumed) as other:
+        other.switch_session(agent.session.meta.id)
+        await complete_turn(other, "Review the previous result.")
+    [request] = resumed.requests
+    replay = native_results(request)["page"]
+    assert isinstance(replay, str) and all(str(p) in replay for p in originals)
+    assert all(picture["data"] not in (agent.session.path / "messages.jsonl").read_text() for picture in (wide, small))
 
 
 async def test_large_text_cannot_bypass_the_limit_via_an_image_block(tmp_path: Path) -> None:
@@ -272,7 +281,7 @@ async def test_text_only_model_gets_a_notice_and_the_original_stays_local(tmp_pa
         content = native_results(transport.requests[-1])["next"]
         assert len(content.encode()) <= 50 * 1024 and "not sent" in content
         assert json.loads(content)["details"]["truncated_by"] == "bytes"
-    assert not path.exists()
+    assert path.is_file()
 
 
 @pytest.mark.parametrize("protocol,bound", [("anthropic", False), ("openai", False), ("anthropic", True)])
@@ -355,4 +364,4 @@ async def test_tool_details_show_only_recorded_preview_and_original_metadata(tmp
         assert view.query_one(".tool-output", Static).content == text
         assert len(transport.requests) == 3
         assert sum(m.get("method") == "tools/call" for m in records(tmp_path / "docs")) == 1
-    assert not path.parent.exists()
+    assert path.is_file() and original.read_bytes() == raw

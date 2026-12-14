@@ -58,7 +58,13 @@ async def test_single_result_keeps_the_exact_limit_and_saves_one_more_byte(
         assert "lines 2-2" in preview["details"]["omitted"]
         saved = Path(preview["details"]["result_path"])
         assert saved.read_text(encoding="utf-8") == prefix + value + "!"
-    assert not saved.parent.exists()
+    assert saved.is_file()
+    resumed = RecordingTransport(text_response(protocol, "Checked."))
+    async with create_agent(config, transport=resumed) as other:
+        other.switch_session(agent.session.meta.id)
+        await complete_turn(other, "Check the last preview.")
+    assert result_pairs(protocol, resumed.requests[0]) == [first, second]
+    assert indexed_results(saved)[0]["result_path"] == str(saved)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -188,7 +194,7 @@ async def test_command_budget_reuses_the_log_and_keeps_exit_and_capture_facts(
         else:
             assert details["exit_code"] == 17
         assert (tmp_path / "runs").read_text(encoding="utf-8") == "ran\n"
-    assert not log.exists()
+    assert log.is_file()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -245,7 +251,7 @@ async def test_mcp_budget_combines_redacted_text_and_distinct_data_and_reuses_th
         entry, = indexed_results(saved)
         assert entry["path"] == str(saved) and entry["error_code"] == "mcp_tool_error"
         assert "secret-value" not in str(entry) and "metric-0543" not in str(entry)
-    assert not saved.exists()
+    assert saved.is_file()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -372,10 +378,11 @@ async def test_disabled_image_input_notice_survives_a_text_budget_preview(protoc
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_result_budget_counts_only_images_retained_by_the_protocol(protocol: str, tmp_path: Path) -> None:
-    pictures = [screenshot(512, 512, "red")] * 9
+    # Four images and nine archive paths fit 3,250 tokens. Nine images alone cost 3,600.
+    pictures = [screenshot(640, 640, "red")] * 9
     config = result_config(tmp_path, protocol, page={"content": pictures})
     transport = page_transport(protocol, text_response(protocol, "Compared."))
-    async with create_agent(replace(config, context_window=32_000), transport=transport) as agent:
+    async with create_agent(replace(config, context_window=52_000), transport=transport) as agent:
         await complete_turn(agent, "Compare the screenshots.", page="allow_once")
         blocks = native_results(transport.requests[-1])["page"]
         assert isinstance(blocks, list)
@@ -490,6 +497,16 @@ async def test_next_turn_keeps_the_last_batch_even_without_a_follow_up_decision(
         if reason == "cancelled":
             assert results["blocked"]["status"] == "cancelled" and results["later"]["status"] == "skipped"
             assert not (tmp_path / "later").exists()
+    resumed = RecordingTransport([
+        *(tool_response(protocol, read_call("again", "small")) for _ in range(steps - 1)),
+        text_response(protocol, "Reviewed."),
+    ])
+    async with open_client(protocol, resumed, create_default_registry(tmp_path)) as other, asyncio.timeout(25):
+        turns = other.switch_session(agent.session.meta.id)
+        assert turns[0].reason == reason
+        follow_up = [event async for event in other.stream_reply("Review again.")]
+        assert follow_up[-1] == TurnFinished("completed", turn_id=3, step=steps)
+    assert result_pairs(protocol, resumed.requests[0]) == result_pairs(protocol, transport.requests[-1])
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

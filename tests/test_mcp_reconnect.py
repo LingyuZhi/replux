@@ -279,7 +279,7 @@ async def test_idle_disconnect_retries_once_without_blocking_other_servers_and_s
     assert_processes_reaped(archive, starts=1)
 
 
-async def test_close_joins_the_inflight_call_before_reaping_the_process_and_removing_session_files(
+async def test_close_joins_the_inflight_call_and_reaps_the_process_while_keeping_session_files(
     tmp_path: Path,
 ) -> None:
     log = tmp_path / "docs"
@@ -304,7 +304,7 @@ async def test_close_joins_the_inflight_call_before_reaping_the_process_and_remo
             await closing
     finally:
         await agent.aclose()
-    assert not path.parent.exists() and transport.closed and len(transport.requests) == 2
+    assert path.is_file() and transport.closed and len(transport.requests) == 2
     assert [event async for event in stream] == []
     messages = records(log)
     sent, = [m for m in messages if m.get("method") == "tools/call"]

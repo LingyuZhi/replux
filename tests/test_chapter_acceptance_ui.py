@@ -136,7 +136,7 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
             session_path = session.path
         finally:
             reader.release_all()
-    assert transport.closed and not session_path.exists()
+    assert transport.closed and len(list(session_path.glob("*.log"))) == 1
     for index, request in enumerate(transport.requests):
         body = json.loads(request.content)
         names = {tool["name"] for tool in body["tools"]}

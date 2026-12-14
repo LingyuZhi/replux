@@ -576,7 +576,7 @@ async def test_short_preview_reports_the_line_range_in_the_captured_prefix(comma
     assert Path(str(result.details["log_path"])).read_bytes() == b"one\ntwo\nthree"
 
 
-async def test_session_logs_remain_readable_and_disappear_on_exit(
+async def test_session_logs_remain_readable_after_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     other = Path(tempfile.mkdtemp(prefix="replux-other-"))
@@ -603,8 +603,7 @@ async def test_session_logs_remain_readable_and_disappear_on_exit(
             assert log_path.read_text(encoding="utf-8") == "".join(f"L{number}\n" for number in range(1, 2002))
             assert log_path.parent.exists()
         assert log_path is not None
-        assert not log_path.exists()
-        assert not log_path.parent.exists()
+        assert log_path.is_file() and log_path.parent == client.session.path / "artifacts"
         assert kept.read_text(encoding="utf-8") == "stay"
     finally:
         if other.exists():
@@ -613,7 +612,7 @@ async def test_session_logs_remain_readable_and_disappear_on_exit(
             other.rmdir()
 
 
-async def test_an_internal_error_still_removes_only_this_session(tmp_path: Path) -> None:
+async def test_an_internal_error_preserves_known_command_output(tmp_path: Path) -> None:
     other = Path(tempfile.mkdtemp(prefix="replux-other-"))
     kept = other / "keep.txt"
     kept.write_text("stay", encoding="utf-8")
@@ -652,7 +651,7 @@ async def test_an_internal_error_still_removes_only_this_session(tmp_path: Path)
             assert log_path.read_text(encoding="utf-8") == "L1\nL2\nL3\n"
             assert log_path.exists()
         assert log_path is not None
-        assert not log_path.parent.exists()
+        assert log_path.read_text() == "L1\nL2\nL3\n"
         assert kept.read_text(encoding="utf-8") == "stay"
     finally:
         session.cleanup()

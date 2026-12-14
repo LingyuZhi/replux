@@ -88,7 +88,7 @@ async def test_command_preview_preserves_execution_and_the_agent_can_read_omitte
         assert earlier["output"].split("\n\n")[0] == f"1\t{lines[0]}"
         assert earlier["details"]["next_offset"] == 2
     assert (job / "runs.txt").read_text(encoding="utf-8") == command + "\n"
-    assert not log.exists()
+    assert log.read_bytes() == (job / "metrics.log").read_bytes()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

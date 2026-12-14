@@ -1,20 +1,20 @@
 """Append-only Conversation records and the small overview used by the session menu."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import shutil
-from typing import Any, TYPE_CHECKING
+from typing import Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
 from replux.events import TurnReason
-
-if TYPE_CHECKING:
-    from replux.llm import AgentMode
+from replux.llm import AgentMode, ToolCall
+from replux.tools import ToolResult
+from replux.tools.base import CommandLog
 
 
 class SessionChanged(RuntimeError):
@@ -36,6 +36,7 @@ class SessionMeta:
     message_count: int = 0
     last_seq: int = 0
     last_extracted_seq: int = 0
+    pinned_plan_turn: int | None = None
 
     @classmethod
     def load(cls, directory: Path) -> "SessionMeta":
@@ -43,18 +44,56 @@ class SessionMeta:
 
 
 @dataclass
-class SavedTurn:
-    turn_id: int
-    user_input: str
-    mode: "AgentMode"
-    reply: str
+class SavedResult:
+    result: ToolResult
+    duration_seconds: float | None
+    preview: ToolResult | None = None
+
+    @property
+    def display(self) -> ToolResult:
+        """Expose saved file locations alongside the tool's original bounded output."""
+        if self.preview is None:
+            return self.result
+        paths = {key: value for key, value in self.preview.details.items() if key in {"result_path", "path"}}
+        return replace(self.result, details={**self.result.details, **paths})
+
+
+@dataclass
+class SavedStep:
+    step: int
+    text: str
     thinking: str
     native: list[Any]
     feedback: str
+    calls: list[ToolCall]
+    results: dict[str, SavedResult] = field(default_factory=dict)
+
+    def model_results(self) -> list[tuple[ToolCall, ToolResult]]:
+        paired = []
+        for call in self.calls:
+            saved = self.results[call.id]
+            paired.append((call, saved.preview or saved.result))
+        return paired
+
+
+@dataclass
+class SavedTurn:
+    turn_id: int
+    user_input: str
+    mode: AgentMode
+    steps: list[SavedStep]
     reason: TurnReason
     duration_seconds: float
     error: str
-    has_tools: bool
+    committed: bool
+
+    @property
+    def reply(self) -> str:
+        return self.steps[-1].text if self.steps and not self.steps[-1].calls else ""
+
+    @property
+    def thinking(self) -> str:
+        return self.steps[-1].thinking if self.steps else ""
 
 
 def _native_block(block: BaseModel) -> dict[str, Any]:
@@ -126,6 +165,11 @@ class Session:
     def delete(self) -> None:
         shutil.rmtree(self.path)
 
+    def release_plan(self) -> None:
+        self.check_current()
+        self.meta.pinned_plan_turn = None
+        self._save_meta()
+
     def check_current(self) -> None:
         """Do not append from an older window using stale Turn and sequence numbers."""
         try:
@@ -147,7 +191,7 @@ class Session:
             self.meta.message_count += 1
         self._save_meta()
 
-    def accept(self, turn_id: int, text: str, mode: "AgentMode", model: str) -> None:
+    def accept(self, turn_id: int, text: str, mode: AgentMode, model: str) -> None:
         if not self.meta.message_count and not self.meta.manual_title:
             self.meta.title = next((line.strip() for line in text.splitlines() if line.strip()), self.meta.title)
         self.meta.model = model
@@ -155,36 +199,66 @@ class Session:
 
     def reply(
         self, turn_id: int, step: int, text: str, thinking: str, native: tuple[Any, ...] = (), feedback: str = "",
+        calls: tuple[ToolCall, ...] = (),
     ) -> None:
         self._append(
             turn_id, step, type="message", role="assistant", content=text, thinking=thinking, native=native,
-            feedback=feedback,
+            feedback=feedback, calls=[asdict(call) for call in calls],
         )
 
-    def finish(
-        self, turn_id: int, step: int, reason: TurnReason, duration: float, error: str, *, has_tools: bool,
+    def tool_result(
+        self, turn_id: int, step: int, call_id: str, result: ToolResult, duration_seconds: float | None,
     ) -> None:
         self._append(
-            turn_id, step, type="turn_end", reason=reason, duration_seconds=duration, error=error, has_tools=has_tools,
+            turn_id, step, type="message", role="tool_result", tool_use_id=call_id, content=result.output,
+            status=result.status, error_code=result.error_code, details=result.details, duration_seconds=duration_seconds,
+            log=asdict(result.log) if result.log is not None else None,
+        )
+
+    def tool_previews(self, turn_id: int, step: int, previews: dict[str, ToolResult]) -> None:
+        """Only the completed batch determines which results need a smaller model preview."""
+        if previews:
+            self._append(turn_id, step, type="tool_previews", previews={
+                key: {"output": result.output, "details": result.details} for key, result in previews.items()
+            })
+
+    def finish(
+        self, turn_id: int, step: int, reason: TurnReason, duration: float, error: str, *, committed: bool,
+    ) -> None:
+        self._append(
+            turn_id, step, type="turn_end", reason=reason, duration_seconds=duration, error=error, committed=committed,
         )
 
     def read_turns(self) -> list[SavedTurn]:
         turns = []
         user: dict[str, Any]
-        reply: dict[str, Any]
+        steps: list[SavedStep]
         with (self.path / "messages.jsonl").open(encoding="utf-8") as file:
             for line in file:
                 record = json.loads(line)
                 if record["type"] == "turn_end":
                     self._seq = record["seq"]
                     turns.append(SavedTurn(
-                        record["turn_id"], user["content"], user["mode"], reply.get("content", ""),
-                        reply.get("thinking", ""), reply.get("native", []), reply.get("feedback", ""),
-                        record["reason"], record["duration_seconds"], record["error"], record["has_tools"],
+                        record["turn_id"], user["content"], user["mode"], steps,
+                        record["reason"], record["duration_seconds"], record["error"],
+                        record.get("committed", record["reason"] == "completed" and not record.get("has_tools")),
                     ))
+                elif record["type"] == "tool_previews":
+                    for call_id, preview in record["previews"].items():
+                        saved = steps[-1].results[call_id]
+                        saved.preview = replace(saved.result, **preview)
                 elif record["role"] == "user":
                     user = record
-                    reply = {}
+                    steps = []
                 elif record["role"] == "assistant":
-                    reply = record
+                    steps.append(SavedStep(
+                        record["step"], record["content"], record["thinking"], record["native"], record["feedback"],
+                        [ToolCall(**call) for call in record.get("calls", [])],
+                    ))
+                elif record["role"] == "tool_result":
+                    log = CommandLog(**record["log"]) if record["log"] is not None else None
+                    steps[-1].results[record["tool_use_id"]] = SavedResult(
+                        ToolResult(record["status"], record["content"], record["error_code"], record["details"], log=log),
+                        record["duration_seconds"],
+                    )
         return turns

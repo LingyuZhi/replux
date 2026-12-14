@@ -35,8 +35,8 @@ def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, imag
     if call.name.startswith("mcp__") and path:
         return replace(result, output=text, details=details, content=())
     if call.name == "read_file" and result.status == "success" and isinstance(path, str):
-        root = session.existing_path
-        if root is not None and Path(path).resolve().is_relative_to(root.resolve()):
+        source = Path(path).resolve()
+        if any(source.is_relative_to(root.resolve()) for root in session.read_only_paths):
             return result
 
     if "data" in details:

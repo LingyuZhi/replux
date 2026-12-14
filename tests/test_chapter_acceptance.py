@@ -6,13 +6,14 @@ from pathlib import Path
 
 import pytest
 
+from replux.agent import create_agent
 from replux.events import AgentEvent, PlanCompleted, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.tools import ToolRegistry, ToolResult
 from replux.tools.commit import CommitHold
 from replux.tools.run_command import RunCommandParams, RunCommandTool
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
-from tests.support import ControlledSSE, RecordingTransport, reply_events
+from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_parallel_reads import ControlledRead
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, fragmented_reply
 from tests.test_run_command import command_call
@@ -91,7 +92,6 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
             await events.aclose()
         logs = list(session.path.glob("*.log"))
         assert len(logs) == 1 and "1:TODO" in logs[0].read_text(encoding="utf-8")
-        session_path = session.path
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [(event.step, event.call_id) for event in finished] == [
         (1, "reference"), (1, "reused"), (1, "bash"), (1, "after"), (2, "reused"),
@@ -113,7 +113,7 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
     assert sum(isinstance(event, TurnFinished) for event in received) == 1
     assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[3].content.decode()
     assert ("tool-signature+/=" if protocol == "anthropic" else "opaque-offline-data") in transport.requests[3].content.decode()
-    assert not session_path.exists() and transport.closed
+    assert logs[0].is_file() and transport.closed
     assert (tmp_path / paths[0]).read_text(encoding="utf-8") == "TODO\n"
 
 
@@ -240,4 +240,11 @@ async def test_reviewed_plan_retains_real_writes_and_discards_partial_reply_when
                 await stopping
             await events.aclose()
     assert transport.closed and all(stream.closed for stream in streams)
-    assert not session_path.exists()
+    assert len(list(session_path.glob("*.log"))) == 1
+    resumed = RecordingTransport(ControlledSSE(reply_events(protocol)))
+    async with create_agent(provider_config(protocol), transport=resumed) as other:
+        other.switch_session(agent.session.meta.id)
+        _ = [event async for event in other.stream_reply("Check the implementation")]
+    [after_restart] = resumed.requests
+    assert result_pairs(protocol, after_restart) == pairs
+    assert partial_text not in after_restart.content.decode() and not (tmp_path / "later.txt").exists()
