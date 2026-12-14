@@ -22,6 +22,7 @@ from tests.support import (
     reply_events, thinking_events, turn_input, unfinished_events,
 )
 from tests.test_config import VALID_YAML
+from tests.test_sessions_ui import memory_response
 from tests.tui_support import screen_text
 
 
@@ -758,11 +759,18 @@ async def test_recreated_app_starts_with_empty_conversation(tmp_path: Path, prot
     config = tmp_path / "provider.yaml"
     config.write_text(VALID_YAML.replace("protocol: anthropic", f"protocol: {protocol}"), encoding="utf-8")
     field = "messages" if protocol == "anthropic" else "input"
-    for questions in [["remember this", "follow-up"], ["new conversation"]]:
+    for restart, questions in enumerate([["remember this", "follow-up"], ["new conversation"]]):
         streams = [ControlledSSE(reply_events(protocol)) for _ in questions]
+        if restart:
+            streams.insert(0, memory_response(protocol))
         transport = RecordingTransport(streams)
         app = create_app(["--config", str(config)], transport=transport)
         async with app.run_test() as pilot:
+            if restart:
+                await asyncio.wait_for(streams[0].closing.wait(), timeout=2)
+                [memory] = json.loads(transport.requests[0].content)[field]
+                exchanges = json.loads(memory["content"])["exchanges"]
+                assert [e["user"] for e in exchanges if "user" in e] == ["remember this", "follow-up"]
             assert not app.query(".user, .reply")
             expected = [SESSION_ENVIRONMENT]
             for question in questions:
@@ -775,6 +783,6 @@ async def test_recreated_app_starts_with_empty_conversation(tmp_path: Path, prot
             assert len(app.query(".reply")) == len(questions)
             assert "你好，世界" in screen_text(app)
             await pilot.press("ctrl+c")
-        assert len(transport.requests) == len(questions)
+        assert len(transport.requests) == len(streams)
         assert all(stream.closed for stream in streams)
         assert transport.closed
