@@ -18,7 +18,7 @@ from replux.tools.session import SessionDirectory
 
 
 ToolCategory = Literal["read", "write", "execute"]
-ToolStatus = Literal["success", "error", "cancelled", "skipped"]
+ToolStatus = Literal["success", "error", "cancelled", "skipped", "unknown"]
 
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
 OUTPUT_LIMIT_BYTES = 50 * 1024

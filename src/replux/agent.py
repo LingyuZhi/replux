@@ -42,6 +42,7 @@ from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
+from replux.session_history import SavedCompaction
 from replux.sessions import SavedTurn, Session
 
 if TYPE_CHECKING:
@@ -64,16 +65,22 @@ class _PendingPermission:
 class _PinnedMessages(Generic[ContextItem]):
     """Native messages to restore if their Step leaves the retained suffix."""
 
-    step: int
+    seq: int
     items: list[ContextItem]
     user_input: str | None = None
+
+
+@dataclass(frozen=True)
+class _StepStart:
+    seq: int
+    offset: int
 
 
 @dataclass
 class _PendingInput(Generic[ContextItem]):
     """Uncommitted Steps and new messages for the next decision."""
 
-    steps: list[list[ContextItem]]
+    steps: list[tuple[int, list[ContextItem]]]
     messages: list[ContextItem]
 
 
@@ -86,9 +93,10 @@ class _ToolBatch:
 
     def record(
         self, call: ToolCall, result: ToolResult, duration: float | None = None, summary: str | None = None,
+        *, blocked_from: str | None = None,
     ) -> ToolFinished:
         """Persist each outcome before event delivery can block or be cancelled."""
-        self.session.tool_result(self.turn_id, self.step, call.id, result, duration)
+        self.session.tool_result(self.turn_id, self.step, call.id, result, duration, blocked_from)
         if summary is None:
             summary = summarize_arguments(call.arguments)
         event = ToolFinished(
@@ -149,6 +157,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             mode, checker = DEFAULT_PERMISSION_MODE, self._permission_source
         project_root, project, environment = session_environment(root)
         self.session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
+        self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
         if self._active_stream is not None and not callable(self._permission_source):
@@ -166,8 +175,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if instructions:
             self._prefix.append(adapter.user_message("\n\n".join(instructions)))
         self._context = self._prefix.copy()
-        self._step_starts: list[int] = []
-        self._committed_steps = 0
+        self._step_starts: list[_StepStart] = []
         self._latest_request: _PinnedMessages[ContextItem] | None = None
         self._latest_plan: _PinnedMessages[ContextItem] | None = None
         self._retained_step_count = 0
@@ -175,16 +183,38 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._compacting = False
         self._compaction_failures = 0
         self._active_budget: ContextBudget | None = None
-        self._turn_id = 0
         turns = self.session.read_turns() if session_id is not None else []
+        self._turn_id = self.session.recovery.last_turn_id
+        self._restore_context(turns)
+        return turns
+
+    def _restore_context(self, turns: list[SavedTurn]) -> None:
+        adapter = self._adapter
+        if self.session.recovery.interrupted:
+            self._tools.session.recover_results([
+                entry for turn in turns if turn.duration_seconds is None
+                for step in turn.context_steps()
+                for entry in result_index_entries(step.model_results(), turn_id=turn.turn_id, step=step.step)
+            ])
+        summary = self.session.recovery.compaction
+        if summary is not None:
+            self._context = self._summary_prefix(summary.summary)
+            self._retained_step_count = len(summary.retained_steps)
         for turn in turns:
-            self._turn_id = turn.turn_id
             if not turn.committed:
                 continue
             request = [adapter.user_message(mode_reminder(turn.mode)), adapter.user_message(turn.user_input)]
-            self._latest_request = _PinnedMessages(self._committed_steps + 1, request, turn.user_input)
-            for index, step in enumerate(turn.steps):
-                if not step.native:
+            for index, step in enumerate(turn.context_steps()):
+                if index == 0:
+                    self._latest_request = _PinnedMessages(step.seq, request, turn.user_input)
+                plan = not step.calls and turn.turn_id == self.session.meta.pinned_plan_turn
+                if summary is not None and step.seq <= summary.covered_through:
+                    if plan and step.seq == summary.plan_seq:
+                        response = adapter.after_prefix_change(step.native)
+                        self._latest_plan = _PinnedMessages(step.seq, response)
+                        self._context.extend(response)
+                    if step.seq == summary.request_seq:
+                        self._context.extend(request)
                     continue
                 items = [adapter.user_message(step.feedback)]
                 if index == 0:
@@ -192,17 +222,18 @@ class Agent(LLMClient, Generic[ContextItem]):
                 response = adapter.after_prefix_change(step.native)
                 items.extend(response)
                 if step.calls:
-                    pairs = [(call, saved.preview or saved.result) for call, saved in step.pairs()]
-                    items.extend(adapter.tool_results(pairs))
-                self._commit_step(items)
-                if not step.calls and turn.turn_id == self.session.meta.pinned_plan_turn:
-                    self._latest_plan = _PinnedMessages(self._committed_steps, response)
-        return turns
+                    items.extend(adapter.tool_results(step.model_results()))
+                self._commit_step(step.seq, items)
+                if plan:
+                    self._latest_plan = _PinnedMessages(step.seq, response)
 
-    def _commit_step(self, items: list[ContextItem]) -> None:
-        self._step_starts.append(len(self._context))
+    def _commit_step(self, seq: int, items: list[ContextItem]) -> None:
+        self._step_starts.append(_StepStart(seq, len(self._context)))
         self._context.extend(items)
-        self._committed_steps += 1
+
+    def _summary_prefix(self, summary: str) -> list[ContextItem]:
+        boundary = compaction_boundary(self._tools.session.result_index)
+        return [*self._prefix, self._adapter.user_message(summary), self._adapter.user_message(boundary)]
 
     def _require_idle(self, busy_message: str) -> None:
         if self._closed:
@@ -317,26 +348,26 @@ class Agent(LLMClient, Generic[ContextItem]):
     def _compaction_paused(self) -> bool:
         return self._compaction_failures >= 3
 
-    def _recent_steps(self, *, early: bool) -> deque[list[ContextItem]]:
+    def _recent_steps(self, source: CompactionSource) -> deque[list[ContextItem]]:
         """Return the retained suffix, or an empty deque when there is no older prefix."""
-        if len(self._step_starts) <= max(1, self._retained_step_count):
+        if len(self._step_starts) <= 1 or (source != "recovery" and len(self._step_starts) <= self._retained_step_count):
             return deque()
         remaining = min(self._adapter.context_window // 5, 20_000)
         recent: deque[list[ContextItem]] = deque()
         end = len(self._context)
         for start in reversed(self._step_starts):
-            step = self._adapter.after_prefix_change(self._context[start:end])
+            step = self._adapter.after_prefix_change(self._context[start.offset:end])
             remaining -= sum(message_tokens(item) for item in step)
             if remaining < 0 and recent:
                 return recent
             recent.appendleft(step)
-            end = start
+            end = start.offset
         # Only Auto-Compact leaves the entire suffix alone when it fits the retention target.
-        return deque([recent[-1]]) if early else deque()
+        return deque() if source == "auto" else deque([recent[-1]])
 
     def _apply_summary(
         self, response: ModelResponse[ContextItem], recent: deque[list[ContextItem]], before: ContextBudget,
-        pending: _PendingInput[ContextItem], request: _PinnedMessages[ContextItem] | None,
+        pending: _PendingInput[ContextItem], request: _PinnedMessages[ContextItem] | None, started: CompactionStarted,
     ) -> CompactionFinished:
         if response.tool_calls:
             return CompactionFinished("failed", "The summary contained a tool call.")
@@ -345,20 +376,25 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         if summary is None:
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
-        boundary = compaction_boundary(self._tools.session.result_index)
-        candidate = [*self._prefix, self._adapter.user_message(summary), self._adapter.user_message(boundary)]
-        if self._latest_plan is not None and self._latest_plan.step <= self._committed_steps - len(recent):
+        covered = self._step_starts[-len(recent) - 1].seq
+        candidate = self._summary_prefix(summary)
+        if self._latest_plan is not None and self._latest_plan.seq <= covered:
             candidate.extend(self._latest_plan.items)
         if request is not None:
             candidate.extend(request.items)
         starts = []
-        for step in recent:
-            starts.append(len(candidate))
+        for start, step in zip(self._step_starts[-len(recent):], recent, strict=True):
+            starts.append(_StepStart(start.seq, len(candidate)))
             candidate.extend(step)
-        replay = [self._adapter.after_prefix_change(step) for step in pending.steps]
+        replay = [(seq, self._adapter.after_prefix_change(step)) for seq, step in pending.steps]
         _, after = self._step_input(replace(pending, steps=replay), history=candidate)
         if after.input_tokens >= before.input_tokens:
             return CompactionFinished("failed", "The summary did not shorten the context.")
+        assert self._latest_request is not None
+        self.session.compact(self._turn_id, started.step or 0, SavedCompaction(
+            summary, covered, [start.seq for start in starts], self._latest_request.seq,
+            self._latest_plan.seq if self._latest_plan else None, started.source, before.input_tokens, after.input_tokens,
+        ))
         self._context = candidate
         self._step_starts = starts
         self._retained_step_count = len(starts)
@@ -382,7 +418,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     f"/compact cannot reduce them. {advice}"
                 )
         paused = self._compaction_paused and source != "manual"
-        recent = deque() if paused else self._recent_steps(early=source != "auto")
+        recent = deque() if paused else self._recent_steps(source)
         if source == "auto" and not recent:
             return
         if source == "recovery" and not recent:
@@ -397,10 +433,11 @@ class Agent(LLMClient, Generic[ContextItem]):
             if not recent:
                 result = CompactionFinished("skipped", COMPACTION_PAUSED if paused else NO_OLDER_STEPS)
             else:
-                yield CompactionStarted(source, turn_id=turn_id, step=step)
+                started = CompactionStarted(source, turn_id=turn_id, step=step)
+                yield started
                 next_input = pending or _PendingInput([], self._request_messages(""))
                 usage, result = await self._summarize(
-                    focus or "", "" if self._compaction_paused else model_focus, next_input, recent,
+                    focus or "", "" if self._compaction_paused else model_focus, next_input, recent, started,
                 )
                 if result.reason == "completed":
                     self._compaction_failures = 0
@@ -434,6 +471,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _summarize(
         self, focus: str, model_focus: str, pending: _PendingInput[ContextItem], recent: deque[list[ContextItem]],
+        started: CompactionStarted,
     ) -> tuple[CompactionUsage | None, CompactionFinished]:
         usage: CompactionUsage | None = None
         try:
@@ -443,18 +481,18 @@ class Agent(LLMClient, Generic[ContextItem]):
             while True:
                 cut = self._step_starts[-len(recent)]
                 request = self._latest_request
-                if request is not None and request.step > self._committed_steps - len(recent):
+                if request is not None and request.seq >= cut.seq:
                     request = None
                 prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
                 payload = assembleAPIPayload(
-                    self._mode, self._tools, self._context[:cut], [self._adapter.user_message(prompt)],
+                    self._mode, self._tools, self._context[:cut.offset], [self._adapter.user_message(prompt)],
                 )
                 if self._adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
                     break
                 if len(recent) + 1 == len(self._step_starts):
                     return None, CompactionFinished("skipped", "No complete older Step fits the summary budget.")
                 start = self._step_starts[-len(recent) - 1]
-                recent.appendleft(self._adapter.after_prefix_change(self._context[start:cut]))
+                recent.appendleft(self._adapter.after_prefix_change(self._context[start.offset:cut.offset]))
             usage = CompactionUsage()
             response: ModelResponse[ContextItem] | None = None
             async with aclosing(self._adapter.stream_response(**payload, purpose="summary")) as stream:
@@ -464,7 +502,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     elif isinstance(event, ModelResponse):
                         response = event
             assert response is not None
-            result = self._apply_summary(response, recent, self._active_budget, pending, request)
+            result = self._apply_summary(response, recent, self._active_budget, pending, request, started)
         except LLMError as error:
             result = CompactionFinished("failed", str(error))
         except asyncio.CancelledError:
@@ -484,7 +522,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
-        items = [item for step in pending.steps for item in step]
+        items = [item for _, step in pending.steps for item in step]
         payload = assembleAPIPayload(self._mode, self._tools, self._context if history is None else history, items)
         context = payload["context"]
         if self._resume_reminder is not None:
@@ -518,7 +556,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
     ) -> AsyncGenerator[AgentEvent, None]:
         step = 0
-        rejected_step: int | None = None
+        recovery_step: int | None = None
         reason: TurnReason = "step_limit"
         pending_usage: StepCacheUsage | None = None
         classifier = AutoClassifier(user_input, self._adapter.classifier_text)
@@ -548,11 +586,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 pending_entries.clear()
                 if not committed:
                     self._latest_request = _PinnedMessages(
-                        self._committed_steps + 1, self._request_messages(user_input), user_input,
+                        next_input.steps[0][0], self._request_messages(user_input), user_input,
                     )
                     committed = True
-                for items in next_input.steps:
-                    self._commit_step(items)
+                for seq, items in next_input.steps:
+                    self._commit_step(seq, items)
                 next_input.steps.clear()
 
             while step < MAX_STEPS:
@@ -561,7 +599,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 try:
                     payload, self._active_budget = self._step_input(next_input)
                     source: CompactionSource | None = None
-                    if step == rejected_step:
+                    if self._resuming and self._active_budget.input_tokens >= self._active_budget.context_window:
+                        recovery_step = step
+                    if step == recovery_step:
                         source = "recovery"
                     elif self._compact_focus is not None and (step or self._active_budget.should_compact):
                         source = "manual"
@@ -580,6 +620,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                         if self._active_budget is None:
                             payload, self._active_budget = self._step_input(next_input)
                     if self._active_budget.input_tokens >= self._active_budget.context_window:
+                        if source == "recovery":
+                            raise LLMError(
+                                f"The input still exceeds the context window after compaction "
+                                f"({self._active_budget.input_tokens} / {self._active_budget.context_window} tokens). "
+                                "Send a shorter request or use a larger context window."
+                            )
                         raise LLMError(
                             f"The estimated input fills the context window "
                             f"({self._active_budget.input_tokens} / {self._active_budget.context_window} tokens). "
@@ -591,6 +637,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     # A server can reconnect while the model is deciding or the user is approving.
                     offered = self._tools.offered_tools(payload["tools"])
                     request = self._adapter.stream_response(**payload)
+                    self._resuming = False
                     reminded = self._resume_reminder is not None
                     self._resume_reminder = None
                     pending_usage = StepCacheUsage(None, turn_id=turn_id, step=step)
@@ -611,14 +658,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                     assert response is not None
                 except LLMError as error:
                     if isinstance(error, InputTooLongError):
-                        if rejected_step is not None:
+                        if recovery_step is not None:
                             error = InputTooLongError(
                                 "The input still exceeds the context window after compaction. Send a shorter request.",
                                 status_code=error.status_code,
                             )
                         elif not replied and not self._compaction_paused and step < MAX_STEPS:
                             assert pending_usage is not None
-                            rejected_step = step
+                            recovery_step = step
                             usage, pending_usage = pending_usage, None
                             yield usage
                             continue
@@ -633,7 +680,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                     break
                 # Rejected decisions consume a Step but add no messages or budget feedback.
                 current = payload["context"][-1 - len(next_input.messages):]
-                next_input.steps.append(current)
                 next_input.messages.clear()
                 if reminded:
                     # The next request omits the reminder that preceded this response.
@@ -641,10 +687,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._adapter.reset_replay()
                 else:
                     current.extend(response.context_items)
-                self.session.reply(
+                seq = self.session.reply(
                     turn_id, step, response.text, "".join(thinking), response.context_items,
                     self._active_budget.feedback, response.tool_calls,
                 )
+                next_input.steps.append((seq, current))
                 if not response.tool_calls:
                     commit_steps()
                     reason = "completed"
@@ -652,7 +699,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if plan.text is not None:
                         self.session.meta.pinned_plan_turn = turn_id
                         self._latest_plan = _PinnedMessages(
-                            self._committed_steps, self._adapter.after_prefix_change(list(response.context_items)),
+                            seq, self._adapter.after_prefix_change(list(response.context_items)),
                         )
                         yield PlanCompleted(
                             response.stop_reason, response.input_tokens, response.output_tokens,
@@ -902,7 +949,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started
-            pending.append(batch.record(call, result, duration, summary))
+            # A failure rules out the next group, but says nothing about sibling reads.
+            blocked_from = calls[end].id if result.status != "success" and end < len(calls) else None
+            pending.append(batch.record(call, result, duration, summary, blocked_from=blocked_from))
             ready.set()
 
         offset = 0

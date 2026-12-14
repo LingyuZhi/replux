@@ -16,6 +16,7 @@ from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_results import indexed_results
 from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
+from tests.test_sessions import records
 from tests.test_tool_batch import read_call, result_pairs
 from tests.test_write_file import write_call
 
@@ -32,8 +33,8 @@ async def test_read_the_original_log_after_two_compactions_without_rerunning_the
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY * 3),
         tool_response(protocol, command), text_response(protocol, "Collected measurements."),
-        text_response(protocol, RESPONSE), text_response(protocol, "Review ready."),
-        text_response(protocol, RESPONSE), text_response(protocol, "Checking the log."),
+        text_response(protocol, RESPONSE.replace("api.py", "first-summary")), text_response(protocol, "Review ready."),
+        text_response(protocol, RESPONSE.replace("api.py", "second-summary")), text_response(protocol, "Checking the log."),
     ])
     config = replace(provider_config(protocol), context_window=32_000)
     async with create_agent(config, transport=transport) as agent:
@@ -58,6 +59,10 @@ async def test_read_the_original_log_after_two_compactions_without_rerunning_the
         assert str(index) in first.content.decode() and second.content.decode().count(str(index)) == 1
         assert not any(b"loss=" in request.content for request in transport.requests)
 
+    archive = records(index.parent)
+    summaries = [r for r in archive if r["type"] == "compaction"]
+    assert len(summaries) == 2 and "second-summary" in summaries[-1]["summary"]
+    assert any(r.get("content") == OLD_REPLY * 3 for r in archive)
     assert log.read_text() == data
     subprocess.run(
         [sys.executable, "-c",
@@ -80,10 +85,17 @@ async def read_after_restart(protocol: str, saved_index: str) -> None:
         await complete_turn(agent, "Measure independently.", measure="allow_once")
         other_index = agent.session.path / "results.jsonl"
         other_log = Path(json.loads(other_index.read_text())["log_path"])
-        agent.switch_session(index.parent.name)
+        turns = agent.switch_session(index.parent.name)
+        assert turns[0].reply == OLD_REPLY * 3 and turns[1].reply == "Collected measurements."
         assert len(transport.requests) == 2
         transport.enqueue(tool_response(protocol, read_call("index", str(index))), text_response(protocol, "Found it."))
         await complete_turn(agent, "Find the original log.")
+        resumed = transport.requests[2]
+        assert resumed.content.count(str(index).encode()) == 1 and not result_pairs(protocol, resumed)
+        for once in (b"second-summary", b"Review ready.", b"Checking the log.", b"The summary above"):
+            assert resumed.content.count(once) == 1
+        for hidden in (b"first-summary", b"Old details.", b"Collected measurements.", b"echo ran"):
+            assert hidden not in resumed.content
         assert b"loss=" not in transport.requests[-1].content and b"unrelated" not in transport.requests[-1].content
         _, listing = result_pairs(protocol, transport.requests[-1])[-1]
         entry = json.loads(listing["output"].split("\t", 1)[1])

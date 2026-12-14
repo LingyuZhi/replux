@@ -86,6 +86,27 @@ class SessionDirectory:
                 for entry in entries:
                     file.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
+    def recover_results(self, entries: list[dict[str, object]]) -> None:
+        """An interrupted batch may have saved its files before indexing them."""
+        if not entries:
+            return
+        missing = {(e["turn"], e["step"], e["call"], e["call_id"]): e for e in entries}
+        index = self.result_index
+        if index is not None:
+            needs_newline = False
+            with index.open("rb") as file:
+                for line in file:
+                    needs_newline = not line.endswith(b"\n")
+                    try:
+                        row = json.loads(line)
+                        missing.pop((row["turn"], row["step"], row["call"], row["call_id"]), None)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            if missing and needs_newline:
+                with index.open("ab") as file:
+                    file.write(b"\n")
+        self.append_results(list(missing.values()))
+
     def cleanup(self) -> None:
         if self._archive is None and self._path is not None:
             shutil.rmtree(self._path)

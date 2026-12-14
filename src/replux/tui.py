@@ -31,6 +31,7 @@ from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permis
 from replux.plan import PlanDelivery, parse_plan
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
+from replux.session_history import Recovery
 from replux.session_menu import Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
@@ -44,7 +45,9 @@ SPARK_LOGO = "\n".join((
     "     ▀█▀     ",
 ))
 
-_TOOL_STATUS_LABELS = {"success": "Success", "error": "Failed", "cancelled": "Cancelled", "skipped": "Skipped"}
+_TOOL_STATUS_LABELS = {
+    "success": "Success", "error": "Failed", "cancelled": "Cancelled", "skipped": "Skipped", "unknown": "Unknown",
+}
 _OUTCOMES = {
     "completed": "Finished in", "step_limit": "Stopped after", "cancelled": "Cancelled after", "failed": "Failed after",
 }
@@ -83,9 +86,27 @@ async def _show_outcome(content: Vertical, reason: TurnReason, duration: float) 
     await content.mount(Static(f"{_OUTCOMES[reason]} {duration:.1f}s", classes="turn-outcome", markup=False))
 
 
-async def _show_history(content: Vertical, turns: list[SavedTurn]) -> None:
+def _compaction_message(event: CompactionFinished) -> str:
+    if event.reason == "completed":
+        source = "overflow recovery" if event.source == "recovery" else event.source
+        return f"Context compacted ({source}) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
+    if event.reason == "cancelled":
+        return "Compaction cancelled."
+    return f"Compaction {event.reason}. {event.detail}"
+
+
+async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Recovery) -> None:
+    async def show_notes(turn_id: int, step: int | None) -> None:
+        for note in recovery.notes.get((turn_id, step), ()):
+            if isinstance(note, CompactionFinished):
+                await content.mount(Static(_compaction_message(note), classes="turn-outcome", markup=False))
+            else:
+                await content.mount(Static(note, classes="turn-status", markup=False))
+
+    await show_notes(0, None)
     for turn in turns:
         await content.mount(UserMessage(turn.user_input))
+        await show_notes(turn.turn_id, 0)
         plan_mode = turn.mode == "plan"
         plan = parse_plan(turn.reply) if plan_mode and turn.reason == "completed" else PlanDelivery()
         for step in turn.steps:
@@ -105,9 +126,19 @@ async def _show_history(content: Vertical, turns: list[SavedTurn]) -> None:
                 view = ToolCallView(call.name, call.arguments, running=False)
                 await content.mount(view)
                 view.finish(saved.display, saved.duration_seconds)
+            await show_notes(turn.turn_id, step.step)
         if notice := turn.error or plan.notice:
             await content.mount(Static(notice, classes="turn-status", markup=False))
-        await _show_outcome(content, turn.reason, turn.duration_seconds)
+        if turn.duration_seconds is not None:
+            await _show_outcome(content, turn.reason, turn.duration_seconds)
+        await show_notes(turn.turn_id, None)
+    if recovery.invalid or recovery.unknown or recovery.interrupted:
+        report = (
+            f"Recovered {len(turns)} Turn{'s' if len(turns) != 1 else ''} · "
+            f"{recovery.invalid} invalid record{'s' if recovery.invalid != 1 else ''} · "
+            f"{recovery.unknown} unknown call{'s' if recovery.unknown != 1 else ''}"
+        )
+        await content.mount(Static(report, classes="turn-status", markup=False))
 
 
 class ReadOnlyHistory(ModalScreen[None]):
@@ -127,7 +158,8 @@ class ReadOnlyHistory(ModalScreen[None]):
             yield Vertical(id="transcript-content")
 
     async def on_mount(self) -> None:
-        await _show_history(self.query_one("#transcript-content", Vertical), self.session.read_turns())
+        turns = self.session.read_turns()
+        await _show_history(self.query_one("#transcript-content", Vertical), turns, self.session.recovery)
         self.query_one(TranscriptScroll).anchor()
 
     def action_back(self) -> None:
@@ -710,7 +742,7 @@ class RepluxApp(App[None]):
         await content.remove_children([child for child in content.children if child.id != "startup"])
         for warning in self._agent.startup_warnings:
             await content.mount(Static(warning, classes="startup-warning", markup=False))
-        await _show_history(content, turns)
+        await _show_history(content, turns, self._agent.session.recovery)
         if gap := self._agent.session.resume_gap:
             await content.mount(Static(f"Resumed session · Last active {gap} ago", classes="turn-outcome", markup=False))
         self.query_one(TranscriptScroll).anchor()
@@ -783,13 +815,7 @@ class RepluxApp(App[None]):
             self._show_activity("Compacting context…")
             return
         self._show_activity("Working…")
-        if event.reason == "completed":
-            source = "overflow recovery" if event.source == "recovery" else event.source
-            message = f"Context compacted ({source}) · ~{event.before_tokens} → ~{event.after_tokens} tokens"
-        elif event.reason == "cancelled":
-            message = "Compaction cancelled."
-        else:
-            message = f"Compaction {event.reason}. {event.detail}"
+        message = _compaction_message(event)
         async with self.query_one(TranscriptScroll).preserve_reading_position():
             self._follow_transcript()
             await self.query_one("#transcript-content", Vertical).mount(

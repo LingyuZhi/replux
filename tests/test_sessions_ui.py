@@ -12,16 +12,19 @@ from textual.pilot import Pilot
 from textual.widgets import TextArea
 
 from replux.agent import create_agent
-from replux.events import PermissionRequested, ToolFinished
+from replux.events import CompactionFinished, PermissionRequested, ToolFinished
 from replux.tools import ToolRegistry
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
+from tests.test_manual_compaction import RESPONSE
+from tests.test_mcp_tool_calls import call
 from tests.test_parallel_reads import ControlledRead
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN_RESPONSE
 from tests.test_project_instructions import main_checkout as main_checkout
 from tests.test_run_command import command_call
+from tests.test_sessions import records
 from tests.test_tool_batch import open_client, read_call, result_pairs
 from tests.test_tool_ui import statuses
 from tests.test_write_file import write_call
@@ -33,6 +36,85 @@ async def submit(app: RepluxApp, pilot: Pilot[None], text: str) -> None:
     await pilot.press("enter")
     await asyncio.wait_for(app.workers.wait_for_complete(), 5)
     await pilot.pause()
+
+
+async def test_recovery_shows_unpaired_evidence_and_unknown_calls_without_replaying_them() -> None:
+    Path("note").write_text("Evidence for the user.")
+    transport = RecordingTransport([
+        tool_response("anthropic", read_call("known", "note"), read_call("bad", "missing"),
+                      write_call("later", "later", "no")),
+        text_response("anthropic", "Unreliable conclusion."),
+    ])
+    config = provider_config()
+    async with create_agent(config, transport=transport) as previous:
+        await complete_turn(previous, "Read both files")
+        directory = previous.session.path
+    rows = records(directory)
+    next(r for r in rows if r.get("tool_use_id") == "known")["tool_use_id"] = "orphan"
+    (directory / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows) + "{")
+    resumed = RecordingTransport(text_response("anthropic", "Ready."))
+    app = RepluxApp(create_agent(config, transport=resumed), model=config.model)
+    async with app.run_test(size=(130, 54)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await pilot.pause()
+        assert not resumed.requests
+        screen = screen_text(app)
+        assert "Recovered 1 Turn" in screen and "2 invalid records" in screen and "1 unknown call" in screen
+        assert "History gap" in screen and "orphan" in screen and "Evidence for the user." in screen
+        assert statuses(app) == ["Unknown", "Failed", "Skipped"]
+        await submit(app, pilot, "Continue.")
+    [request] = resumed.requests
+    assert b"Evidence for the user." not in request.content and b"Unreliable conclusion." not in request.content
+    assert b"skipped" in request.content and b"Verify the actual state" in request.content
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_resume_two_mid_turn_compactions_shows_history_and_replays_latest_summary(protocol: str) -> None:
+    Path("notes").write_text("Old evidence. " * 300)
+    Path("AGENTS.md").write_text("Previous instructions.")
+    config = provider_config(protocol)
+    transport = RecordingTransport(text_response(protocol, PLAN_RESPONSE))
+    async with create_agent(config, transport=transport) as previous:
+        previous.switch_mode("plan")
+        await complete_turn(previous, "Prepare the plan.")
+        previous.switch_mode("work")
+        for label in ("First", "Second"):
+            transport.enqueue(
+                tool_response(protocol, read_call("read", "notes")),
+                tool_response(protocol, call("compact", "compact_context", focus="Keep the plan.")),
+                text_response(protocol, RESPONSE.replace("api.py", f"{label} summary")),
+                text_response(protocol, f"{label} conclusion."),
+            )
+            await complete_turn(previous, f"{label} inspection.")
+    Path("AGENTS.md").write_text("Fresh instructions.")
+    resumed = RecordingTransport([
+        text_response(protocol, "New conclusion."), text_response(protocol, RESPONSE),
+        text_response(protocol, "Ready."),
+    ])
+    agent = create_agent(config, transport=resumed)
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(130, 72)) as pilot:
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert screen.count("Context compacted (model)") == 2 and "History gap" not in screen
+        assert "First conclusion." in screen and "Second conclusion." in screen and "Update the notes." in screen
+        assert statuses(app) == ["Success"] * 4 and not resumed.requests
+        await submit(app, pilot, "Continue.")
+        assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
+        await submit(app, pilot, "Next.")
+    first, summary, following = resumed.requests
+    for once in ("Fresh instructions.", "Second summary", "Second inspection.", "Second conclusion.",
+                 PLAN_RESPONSE.replace("\n", "\\n")):
+        assert first.content.count(once.encode()) == 1
+    for hidden in (b"Previous instructions.", b"First inspection.", b"Old evidence.", b"First summary",
+                   b"First conclusion.", b"tool-signature", b"opaque-offline-data"):
+        assert hidden not in first.content
+    assert [key for key, _ in result_pairs(protocol, first)] == ["compact"]
+    assert result_pairs(protocol, first) == result_pairs(protocol, summary)
+    assert not result_pairs(protocol, following) and following.content.count(b"New conclusion.") == 1
 
 
 async def test_session_menu_starts_fresh_or_resumes_only_this_directory(
