@@ -47,7 +47,7 @@ class Command:
     description: str
     usage: str
     type: Literal["local", "local.ui", "prompt"]
-    handler: Callable[["CommandContext"], CommandResult | Awaitable[CommandResult] | None]
+    handler: Callable[["CommandContext"], CommandResult | Awaitable[CommandResult | None] | None]
     aliases: tuple[str, ...] = ()
     argument_hint: str = ""
     hidden: bool = False
@@ -102,6 +102,8 @@ class UIController(Protocol):
     def command_warning(self, message: str) -> None: ...
     def show_result(self, result: CommandResult) -> None: ...
     def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
+    async def new_session(self) -> None: ...
+    def exit(self) -> None: ...
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None: ...
     def show_permission_mode(self) -> None: ...
     def switch_permission_mode(self, mode: PermissionMode) -> None: ...
@@ -128,7 +130,7 @@ class CommandDispatcher:
         self.agent = agent
 
     def dispatch(self, text: str) -> Awaitable[None] | None:
-        """Submit tasks immediately and return any pending local query to the caller."""
+        """Submit tasks immediately and return any pending command work to the caller."""
         parsed = CommandParser.parse(text)
         if parsed is None:
             if text.strip() and not self.ui.is_busy:
@@ -148,15 +150,18 @@ class CommandDispatcher:
         except InvalidArguments:
             self.ui.command_warning(f"Usage: {command.usage}")
             return None
-        if command.type == "local":
-            assert result is not None
-            if isinstance(result, Awaitable):
-                return self._show_query(result)
-            self.ui.show_result(result)
+        if isinstance(result, Awaitable):
+            return self._finish_async(command, result)
+        self._finish(command, result)
         return None
 
-    async def _show_query(self, result: Awaitable[CommandResult]) -> None:
-        self.ui.show_result(await result)
+    async def _finish_async(self, command: Command, result: Awaitable[CommandResult | None]) -> None:
+        self._finish(command, await result)
+
+    def _finish(self, command: Command, result: CommandResult | None) -> None:
+        if command.type == "local":
+            assert result is not None
+            self.ui.show_result(result)
 
 
 def _help(context: CommandContext) -> CommandResult:
@@ -318,5 +323,13 @@ def create_command_registry() -> CommandRegistry:
         usage="/mcp [tools <server> | reconnect <server>]", argument_hint="Use the server name shown by /mcp.",
         candidates=_MCP_ACTIONS,
         type="local", handler=_mcp,
+    ))
+    registry.register(Command(
+        name="clear", aliases=("new",), description="Start a new session and keep the current one in history.",
+        usage="/clear", type="local.ui", handler=lambda ctx: ctx.ui.new_session(),
+    ))
+    registry.register(Command(
+        name="exit", aliases=("quit",), description="Exit Replux.", usage="/exit",
+        type="local.ui", handler=lambda ctx: ctx.ui.exit(),
     ))
     return registry

@@ -19,10 +19,11 @@ from tests.support import (
 from tests.test_context_budget import budgets
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_discovery import config_file, records, server
-from tests.test_permission_acceptance import complete_turn, text_response
+from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN_RESPONSE
-from tests.test_sessions_ui import submit
-from tests.test_tool_batch import batch_events, read_call
+from tests.test_run_command import command_call
+from tests.test_sessions_ui import memory_response, submit
+from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_write_file import write_call
 from tests.tui_support import screen_lines, screen_text, text_position
 
@@ -122,6 +123,73 @@ async def test_compress_sends_multiline_focus_only_to_the_summary_request(protoc
         assert [turn.user_input for turn in agent.session.read_turns()] == ["Earlier", "Recent"]
 
 
+@pytest.mark.parametrize(("protocol", "command"), [("anthropic", "/clear"), ("openai", "/NeW")])
+async def test_clear_starts_fresh_and_keeps_the_old_session_and_attachments(protocol: str, command: str) -> None:
+    subprocess.run(["git", "init", "-q"], check=True)
+    extraction = memory_response(protocol)
+    transport = RecordingTransport([
+        tool_response(protocol, command_call("run", "printf 'archived\\nevidence'", tail_lines=1)),
+        text_response(protocol, "Old reply."),
+        extraction, text_response(protocol, "New reply."), memory_response(protocol),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(110, 40)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        await submit(app, pilot, "/permission bypassPermissions")
+        await submit(app, pilot, "Old task")
+        original = agent.session
+        result = dict(result_pairs(protocol, transport.requests[-1]))["run"]
+        log = Path(result["details"]["log_path"])
+        await submit(app, pilot, "/plan")
+        Path("AGENTS.md").write_text("Updated instructions.")
+        (original.project_directory / "memories.md").write_text("Project note.")
+        (Path.home() / ".replux/permissions.yaml").write_text("mode: strict\n")
+
+        await submit(app, pilot, command)
+        assert agent.session.meta.id != original.meta.id and not agent.session.read_turns()
+        assert prompt.has_focus and not prompt.text
+        screen = screen_text(app)
+        assert "Work Mode" in screen and "strict" in screen
+        assert "Old task" not in screen and "Old reply." not in screen and "evidence" not in screen
+        await asyncio.wait_for(extraction.closing.wait(), 3)
+        _, _, memory = transport.requests
+        assert "tools" not in json.loads(memory.content) and b"Old task" in memory.content
+
+        await submit(app, pilot, "New task")
+        environment, instructions, note, *turn = request_messages(protocol, transport.requests[-1])
+        assert f"Working directory: {Path.cwd()}" in environment["content"] and "?? AGENTS.md" in environment["content"]
+        assert instructions["content"] == "Updated instructions." and note["content"] == "Project note."
+        assert turn == turn_input("New task")
+
+        await submit(app, pilot, "/session")
+        await pilot.press("end", "enter")
+        await pilot.pause()
+        assert agent.session.meta.id == original.meta.id
+        screen = screen_text(app)
+        assert "Old task" in screen and "Old reply." in screen and "New task" not in screen
+        assert log.read_text() == "archived\nevidence"
+        assert all(command.encode() not in request.content for request in transport.requests)
+
+
+@pytest.mark.parametrize(("protocol", "command"), [("anthropic", "/exit"), ("openai", "/QuIt")])
+async def test_idle_exit_closes_background_extraction_and_transport(protocol: str, command: str) -> None:
+    extraction = memory_response(protocol)
+    extraction.gate_after = 0
+    transport = RecordingTransport([text_response(protocol, "Done."), extraction])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        await submit(app, pilot, "Remember this")
+        await submit(app, pilot, "/clear")
+        await asyncio.wait_for(extraction.blocked.wait(), 3)
+        await pilot.press(*command, "enter")
+        assert not app.is_running
+    assert app.return_code == 0 and transport.closed
+    assert extraction.cancelled.is_set() and extraction.closed
+    assert len(transport.requests) == 2 and command.encode() not in transport.requests[-1].content
+
+
 async def test_tool_output_thinking_plan_and_history_do_not_run_commands() -> None:
     Path("notes").write_text("/help")
     transport = RecordingTransport([
@@ -176,6 +244,7 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
             "/help (/h)", "/status", "/plan [task]", "/work [task]", "/compact [focus] (/compress)",
             "/session (/sessions)", "/memory",
             "/permission [mode] (/permissions)", "/mcp",
+            "/clear (/new) · idle only", "/exit (/quit) · idle only",
         ]
         commands = screen.split("Commands", 1)[1]
         positions = [commands.index(usage) for usage in usages]
@@ -229,6 +298,8 @@ async def test_status_uses_the_current_model_and_workspace_after_resuming_a_sess
     ("/mcp restart Docs", "Usage: /mcp"),
     ("/mcp tools My  Service", "Unknown MCP server: My  Service"),
     ("/mcp reconnect Missing", "Unknown MCP server: Missing"),
+    ("/new extra", "Usage: /clear"),
+    ("/quit now", "Usage: /exit"),
 ])
 async def test_invalid_command_keeps_the_draft_for_correction(draft: str, feedback: str) -> None:
     transport = RecordingTransport(ControlledSSE())
@@ -278,16 +349,18 @@ async def test_mcp_tools_and_reconnect_use_the_exact_configured_name(tmp_path: P
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("cancel", [False, True], ids=["streaming", "cleanup"])
-@pytest.mark.parametrize(("session", "permission"), [
-    ("/session", "/permission strict"), ("/sessions", "/permissions auto"),
+@pytest.mark.parametrize(("session", "permission", "clear", "exit_command"), [
+    ("/session", "/permission strict", "/clear", "/exit"),
+    ("/sessions", "/permissions auto", "/new", "/quit"),
 ])
 async def test_busy_management_commands_keep_the_draft_without_queuing(
-    protocol: str, cancel: bool, session: str, permission: str,
+    protocol: str, cancel: bool, session: str, permission: str, clear: str, exit_command: str,
 ) -> None:
     stream = ControlledSSE(reply_events(protocol), gate_after=0)
     stream.release_close.clear()
     transport = RecordingTransport(stream)
     agent = create_agent(provider_config(protocol), transport=transport)
+    session_id = agent.session.meta.id
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(110, 40), notifications=True) as pilot:
         prompt = app.query_one("#prompt", TextArea)
@@ -299,6 +372,7 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
                 await asyncio.wait_for(stream.closing.wait(), 3)
             for draft, command in (
                 (session, "/session"), ("/memory", "/memory"), (permission, "/permission"), ("/mcp", "/mcp"),
+                (clear, "/clear"), (exit_command, "/exit"),
             ):
                 prompt.text = draft
                 await pilot.press("enter")
@@ -306,6 +380,7 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
                 screen = screen_text(app)
                 assert "Cancel the active Turn" in screen and f"{command}." in screen
                 assert prompt.has_focus and prompt.text == draft
+            assert app.is_running and not stream.closed and not agent.is_idle
         finally:
             stream.release.set()
             stream.release_close.set()
@@ -315,8 +390,10 @@ async def test_busy_management_commands_keep_the_draft_without_queuing(
         else:
             await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.pause()
+        assert app.is_running and agent.session.meta.id == session_id
+        assert stream.closed and stream.cancelled.is_set() == cancel
         assert agent.is_idle and agent.permission_mode == "default"
-        assert prompt.has_focus and prompt.text == "/mcp"
+        assert prompt.has_focus and prompt.text == exit_command
         assert "No MCP servers configured" not in screen_text(app)
         assert len(transport.requests) == 1
 

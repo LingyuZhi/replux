@@ -779,6 +779,9 @@ class RepluxApp(App[None]):
         self._composer.start()
         self._run_request(text, draft, compact=compact)
 
+    async def new_session(self) -> None:
+        await self._select_session("new")
+
     async def _select_session(self, selected: Selection) -> None:
         prompt = self.query_one("#prompt", TextArea)
         prompt.focus()
