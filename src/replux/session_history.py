@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from itertools import chain, pairwise
 import json
 from pathlib import Path
 from typing import Any, get_args
@@ -30,6 +31,14 @@ class SavedResult:
         return replace(self.result, details={**self.result.details, **paths})
 
 
+@dataclass(frozen=True)
+class ExecutionGroup:
+    """Exclusive end in the Tool Batch and maximum simultaneous executions."""
+
+    end: int
+    limit: int
+
+
 @dataclass
 class SavedStep:
     seq: int
@@ -39,8 +48,8 @@ class SavedStep:
     native: list[Any]
     feedback: str
     calls: list[ToolCall]
+    groups: list[ExecutionGroup]
     results: dict[str, SavedResult] = field(default_factory=dict)
-    blocked_from: str | None = None
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -49,6 +58,33 @@ class SavedStep:
 
     def model_results(self) -> list[tuple[ToolCall, ToolResult]]:
         return [(call, saved.preview or saved.result) for call, saved in self.pairs()]
+
+    def recover_results(self, *, interrupted: bool) -> int:
+        if len(self.calls) == len(self.results):
+            return 0
+        unknown = 0
+        blocked = None
+        not_started = ToolResult("skipped", "Not run before the Turn was interrupted.")
+        start = 0
+        # Without saved group boundaries, any call could have started.
+        for group in self.groups or [ExecutionGroup(len(self.calls), len(self.calls))]:
+            calls = self.calls[start:group.end]
+            start = group.end
+            missing = [c for c in calls if c.id not in self.results]
+            failed = any(c.id in self.results and self.results[c.id].result.status != "success" for c in calls)
+            for index, call in enumerate(missing):
+                if interrupted and index >= group.limit and blocked is None:
+                    blocked = not_started
+                if blocked is None:
+                    unknown += 1
+                self.results[call.id] = SavedResult(blocked or ToolResult(
+                    "unknown", "Execution status unknown. Verify the actual state before retrying.",
+                ), None)
+            if failed:
+                blocked = ToolResult.skipped_after_failure()
+            elif interrupted and missing and blocked is None:
+                blocked = not_started
+        return unknown
 
 
 @dataclass
@@ -67,19 +103,12 @@ class SavedTurn:
     def recover_results(self) -> int:
         unknown = 0
         for step in self.steps:
-            blocked = False
-            for call in step.calls:
-                blocked = blocked or call.id == step.blocked_from
-                if call.id not in step.results:
-                    if blocked:
-                        result = ToolResult("skipped", "Not run because an earlier tool call in this batch did not succeed.")
-                    else:
-                        result = ToolResult("unknown", "Execution status unknown. Verify the actual state before retrying.")
-                        unknown += 1
-                    step.results[call.id] = SavedResult(result, None)
-                saved = step.results[call.id]
-                if saved.duration_seconds is not None or saved.result.status == "unknown":
-                    self.committed = True
+            # A gap can hide earlier completions. Only a clean interruption proves
+            # that an unfinished group could not have released the next group.
+            interrupted = not self.damaged and self.duration_seconds is None and step is self.steps[-1]
+            unknown += step.recover_results(interrupted=interrupted)
+            if unknown or any(saved.duration_seconds is not None for saved in step.results.values()):
+                self.committed = True
         return unknown
 
     @property
@@ -162,9 +191,15 @@ def _blocks(value: Any) -> list[dict[str, Any]]:
 
 def _assistant(row: dict[str, Any], protocol: str) -> SavedStep:
     calls = [ToolCall(**call) for call in _blocks(row.get("calls", []))]
+    groups = [ExecutionGroup(**group) for group in _blocks(row.get("groups", []))]
+    end = 0
+    for group in groups:
+        _require(type(group.end) is int and group.end > end and type(group.limit) is int and group.limit > 0)
+        end = group.end
+    _require(not groups or end == len(calls))
     step = SavedStep(
         row["seq"], row["step"], _text(row, "content"), _text(row, "thinking"), _blocks(row["native"]),
-        _text(row, "feedback"), calls,
+        _text(row, "feedback"), calls, groups,
     )
     if not step.native:
         _require(not calls and not step.feedback)
@@ -245,38 +280,65 @@ class Recovery:
             turn.damaged = True
         self._note(turn, f"History gap · {message}")
 
-    def read(self, path: Path, protocol: str) -> list[SavedTurn]:
-        turns: list[SavedTurn] = []
-        turn = None
-        unnumbered = 0
+    def _lines(self, path: Path) -> Iterator[dict[str, Any] | None]:
         with path.open("rb") as file:
-            for number, line in enumerate(file, 1):
+            for line in file:
                 self.needs_newline = not line.endswith(b"\n")
                 try:
                     row = json.loads(line)
                     _require(isinstance(row, dict) and type(row.get("seq")) is int)
                 except ValueError:
-                    self._gap(turn, f"Invalid line {number}.")
-                    unnumbered += 1
+                    yield None
+                else:
+                    yield row
+
+    def read(self, path: Path, protocol: str, recorded_seq: int) -> list[SavedTurn]:
+        turns: list[SavedTurn] = []
+        turn = None
+        unnumbered = 0
+        reserved_turn = 0
+        # One line of lookahead keeps an isolated jump from hiding the rest of the file.
+        rows = chain(self._lines(path), [None])
+        for number, (row, following) in enumerate(pairwise(rows), 1):
+            if row is None:
+                self._gap(turn, f"Invalid line {number}.")
+                unnumbered += 1
+                continue
+            seq = row["seq"]
+            if following and self.last_seq < following["seq"] < seq:
+                self._gap(turn, f"Out-of-order record {seq}.")
+                unnumbered += 1
+                continue
+            if seq <= self.last_seq:
+                self._gap(turn, f"Out-of-order record {seq}.")
+                continue
+            missing = seq - self.last_seq - 1 - unnumbered
+            if missing > 0:
+                self._gap(turn, f"Missing records before {seq}.", missing)
+            self.last_seq, unnumbered = seq, 0
+            turn_id = row.get("turn_id")
+            next_id = following.get("turn_id") if following else None
+            if type(turn_id) is int:
+                if type(next_id) is int and self.last_turn_id < next_id < turn_id:
+                    self._gap(turn, f"Out-of-order Turn at record {seq}.")
                     continue
-                seq = row["seq"]
-                if seq <= self.last_seq:
-                    self._gap(turn, f"Out-of-order record {seq}.")
-                    continue
-                missing = seq - self.last_seq - 1 - unnumbered
-                if missing > 0:
-                    self._gap(turn, f"Missing records before {seq}.", missing)
-                self.last_seq, unnumbered = seq, 0
-                try:
-                    turn = self._record(row, protocol, turn, turns)
-                except (KeyError, TypeError, ValueError):
-                    self._gap(None if row.get("type") == "compaction" else turn, f"Invalid record {seq}.")
+                # A surviving result reserves its Turn even when the user line was lost.
+                if turn_id == self.last_turn_id + 1:
+                    reserved_turn = turn_id
+            try:
+                turn = self._record(row, protocol, turn, turns)
+            except (KeyError, TypeError, ValueError):
+                self._gap(None if row.get("type") == "compaction" else turn, f"Invalid record {seq}.")
+        missing = recorded_seq - self.last_seq - unnumbered
+        if missing > 0:
+            self._gap(turn, f"Missing records through {recorded_seq}.", missing)
         for saved in turns:
             self.unknown += saved.recover_results()
             if saved.duration_seconds is None:
                 self.interrupted = True
         if self._summaries:
             self._select_summary(turns)
+        self.last_turn_id = max(reserved_turn, self.last_turn_id)
         return turns
 
     def _select_summary(self, turns: list[SavedTurn]) -> None:
@@ -341,10 +403,6 @@ class Recovery:
                 self._gap(turn, f"Unpaired result for {call_id} (Turn {turn_id}, Step {step})\n{result.result.to_json()}")
             else:
                 last.results[call_id] = result
-                if result.result.status != "success" and row.get("blocked_from") is not None:
-                    ids = [call.id for call in last.calls]
-                    _require(ids.index(row["blocked_from"]) > ids.index(call_id))
-                    last.blocked_from = row["blocked_from"]
             return turn
         if turn is None or turn_id != turn.turn_id:
             raise ValueError("No matching Turn")

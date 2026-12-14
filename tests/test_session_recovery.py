@@ -91,6 +91,35 @@ async def test_failed_parallel_read_only_rules_out_later_groups() -> None:
     ]
 
 
+@pytest.mark.parametrize("lost_tail", [False, True])
+async def test_only_a_clean_interruption_proves_later_groups_did_not_start(lost_tail: bool) -> None:
+    calls = [read_call(f"read{i}", "notes") for i in range(5)]
+    calls.extend([write_call("write", "out", "text"), read_call("after", "out")])
+    config = provider_config()
+    transport = RecordingTransport(tool_response("anthropic", *calls))
+    async with create_agent(config, transport=transport, permission_mode="strict") as agent:
+        stream = agent.stream_reply("Check the notes.")
+        async for event in stream:
+            if isinstance(event, PermissionRequested):
+                path = agent.session.path / "messages.jsonl"
+                interrupted = path.read_bytes()
+                meta = agent.session.path / "meta.json"
+                snapshot = meta.read_bytes()
+                break
+        await stream.aclose()
+        path.write_bytes(interrupted)
+        if not lost_tail:
+            meta.write_bytes(snapshot)
+        agent.switch_session(agent.session.meta.id)
+        transport.enqueue(text_response("anthropic", "Done."))
+        await complete_turn(agent, "What ran?")
+    later = "unknown" if lost_tail else "skipped"
+    assert [(key, r["status"]) for key, r in result_pairs("anthropic", transport.requests[-1])] == [
+        ("read0", "unknown"), ("read1", "unknown"), ("read2", "unknown"), ("read3", "unknown"),
+        ("read4", later), ("write", later), ("after", later),
+    ]
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_damaged_history_recovers_later_turns_and_appends_on_a_fresh_line(protocol: str) -> None:
     transport = RecordingTransport([
@@ -157,6 +186,45 @@ async def test_invalid_structure_never_turns_into_native_history(protocol: str) 
     assert b"Still usable." in request.content and not result_pairs(protocol, request)
     for hidden in (b"Forged message.", b"Step mismatch", b"Turn mismatch", b"Tool mismatch", b"Unpaired."):
         assert hidden not in request.content
+
+
+@pytest.mark.parametrize("field", ["seq", "turn_id"])
+async def test_one_out_of_order_record_cannot_hide_the_next_complete_turn(field: str) -> None:
+    config = provider_config()
+    transport = RecordingTransport([text_response("anthropic", "Damaged."), text_response("anthropic", "Intact.")])
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "First task.")
+        await complete_turn(agent, "Next task.")
+        directory = agent.session.path
+    rows = records(directory)
+    rows[0][field] = 90
+    (directory / "messages.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    resumed = RecordingTransport(text_response("anthropic", "Done."))
+    async with create_agent(config, transport=resumed) as agent:
+        agent.switch_session(directory.name)
+        events = await complete_turn(agent, "Continue.")
+        assert events[-1] == TurnFinished("completed", turn_id=3, step=1)
+    assert b"Intact." in resumed.requests[0].content and b"Damaged." not in resumed.requests[0].content
+
+
+async def test_missing_user_message_does_not_reuse_the_turn_of_an_orphaned_log() -> None:
+    config = provider_config()
+    transport = RecordingTransport([
+        tool_response("anthropic", command_call("run", "echo once")), text_response("anthropic", "Old log."),
+        tool_response("anthropic", command_call("run", "echo twice")), text_response("anthropic", "New log."),
+    ])
+    async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent:
+        await complete_turn(agent, "Record the first log.")
+        directory = agent.session.path
+        path = directory / "messages.jsonl"
+        path.write_bytes(b"broken\n" + path.read_bytes().split(b"\n", 1)[1])
+        index = directory / "results.jsonl"
+        index.write_bytes(index.read_bytes().rstrip(b"\n"))
+        agent.switch_session(directory.name)
+        events = await complete_turn(agent, "Record the second log.")
+        assert events[-1] == TurnFinished("completed", turn_id=2, step=2)
+    assert b"Old log." not in transport.requests[-1].content
+    assert [json.loads(line)["turn"] for line in index.read_bytes().splitlines()] == [1, 2]
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

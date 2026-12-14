@@ -42,7 +42,7 @@ from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
-from replux.session_history import SavedCompaction
+from replux.session_history import ExecutionGroup, SavedCompaction
 from replux.sessions import SavedTurn, Session
 
 if TYPE_CHECKING:
@@ -89,14 +89,14 @@ class _ToolBatch:
     session: Session
     turn_id: int
     step: int
+    groups: tuple[ExecutionGroup, ...]
     finished: dict[str, ToolFinished] = field(default_factory=dict)
 
     def record(
         self, call: ToolCall, result: ToolResult, duration: float | None = None, summary: str | None = None,
-        *, blocked_from: str | None = None,
     ) -> ToolFinished:
         """Persist each outcome before event delivery can block or be cancelled."""
-        self.session.tool_result(self.turn_id, self.step, call.id, result, duration, blocked_from)
+        self.session.tool_result(self.turn_id, self.step, call.id, result, duration)
         if summary is None:
             summary = summarize_arguments(call.arguments)
         event = ToolFinished(
@@ -687,9 +687,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._adapter.reset_replay()
                 else:
                     current.extend(response.context_items)
+                groups = self._execution_groups(response.tool_calls)
                 seq = self.session.reply(
                     turn_id, step, response.text, "".join(thinking), response.context_items,
-                    self._active_budget.feedback, response.tool_calls,
+                    self._active_budget.feedback, response.tool_calls, groups,
                 )
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:
@@ -716,7 +717,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 text.clear()
                 thinking.clear()
                 usage, pending_usage = pending_usage, None
-                batch = _ToolBatch(self.session, turn_id, step)
+                batch = _ToolBatch(self.session, turn_id, step, groups)
                 pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
                 shown: set[str] = set()
                 stop: asyncio.CancelledError | GeneratorExit | None = None
@@ -888,6 +889,20 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return None
             raise ValueError(f"Unsupported permission decision: {resolution!r}.")
 
+    def _execution_groups(self, calls: Sequence[ToolCall]) -> tuple[ExecutionGroup, ...]:
+        """Save the same concurrency boundaries that execution will use."""
+        groups = []
+        offset = 0
+        while offset < len(calls):
+            end = offset + 1
+            parallel = self._tools.can_run_in_parallel(calls[offset].name)
+            if parallel:
+                while end < len(calls) and self._tools.can_run_in_parallel(calls[end].name):
+                    end += 1
+            groups.append(ExecutionGroup(end, MAX_PARALLEL_READS if parallel else 1))
+            offset = end
+        return tuple(groups)
+
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
@@ -949,30 +964,22 @@ class Agent(LLMClient, Generic[ContextItem]):
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started
-            # A failure rules out the next group, but says nothing about sibling reads.
-            blocked_from = calls[end].id if result.status != "success" and end < len(calls) else None
-            pending.append(batch.record(call, result, duration, summary, blocked_from=blocked_from))
+            pending.append(batch.record(call, result, duration, summary))
             ready.set()
 
         offset = 0
         failed = False
-        while offset < len(calls):
+        for group in batch.groups:
             if failed:
                 for call in calls[offset:]:
-                    result = ToolResult("skipped", "Not run because an earlier tool call in this batch did not succeed.")
-                    yield batch.record(call, result)
+                    yield batch.record(call, ToolResult.skipped_after_failure())
                 return
-            end = offset + 1
-            parallel = self._tools.can_run_in_parallel(calls[offset].name)
-            if parallel:
-                while end < len(calls) and self._tools.can_run_in_parallel(calls[end].name):
-                    end += 1
-            limit = MAX_PARALLEL_READS if parallel else 1
+            end = group.end
             next_call = offset
             running: set[asyncio.Task[None]] = set()
             try:
                 while running or next_call < end:
-                    while next_call < end and len(running) < limit:
+                    while next_call < end and len(running) < group.limit:
                         task = asyncio.create_task(run(calls[next_call]))
                         task.add_done_callback(lambda _: ready.set())
                         running.add(task)

@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from replux.events import TurnReason
 from replux.llm import AgentMode, ToolCall
-from replux.session_history import Recovery, SavedCompaction, SavedTurn as SavedTurn
+from replux.session_history import ExecutionGroup, Recovery, SavedCompaction, SavedTurn as SavedTurn
 from replux.tools import ToolResult
 from replux.tools.session import projects_directory
 
@@ -151,11 +151,11 @@ class Session:
 
     def reply(
         self, turn_id: int, step: int, text: str, thinking: str, native: tuple[Any, ...] = (), feedback: str = "",
-        calls: tuple[ToolCall, ...] = (),
+        calls: tuple[ToolCall, ...] = (), groups: tuple[ExecutionGroup, ...] = (),
     ) -> int:
         self._append(
             turn_id, step, type="message", role="assistant", content=text, thinking=thinking, native=native,
-            feedback=feedback, calls=[asdict(call) for call in calls],
+            feedback=feedback, calls=[asdict(call) for call in calls], groups=[asdict(group) for group in groups],
         )
         return self._seq
 
@@ -164,12 +164,11 @@ class Session:
 
     def tool_result(
         self, turn_id: int, step: int, call_id: str, result: ToolResult, duration_seconds: float | None,
-        blocked_from: str | None = None,
     ) -> None:
         self._append(
             turn_id, step, type="message", role="tool_result", tool_use_id=call_id, content=result.output,
             status=result.status, error_code=result.error_code, details=result.details, duration_seconds=duration_seconds,
-            log=asdict(result.log) if result.log is not None else None, blocked_from=blocked_from,
+            log=asdict(result.log) if result.log is not None else None,
         )
 
     def tool_previews(self, turn_id: int, step: int, previews: dict[str, ToolResult]) -> None:
@@ -189,4 +188,4 @@ class Session:
     def read_turns(self) -> list[SavedTurn]:
         self._seq = self.meta.last_seq
         self.recovery = Recovery()
-        return self.recovery.read(self.path / "messages.jsonl", self.meta.protocol)
+        return self.recovery.read(self.path / "messages.jsonl", self.meta.protocol, self.meta.last_seq)

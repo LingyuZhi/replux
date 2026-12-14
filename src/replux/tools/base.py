@@ -54,6 +54,10 @@ class ToolResult:
         json.dumps(self.details)
 
     @classmethod
+    def skipped_after_failure(cls) -> "ToolResult":
+        return cls("skipped", "Not run because an earlier tool call in this batch did not succeed.")
+
+    @classmethod
     def from_content(
         cls, status: ToolStatus, parts: list[str | ToolImage], error_code: str | None, details: dict[str, object],
     ) -> "ToolResult":
