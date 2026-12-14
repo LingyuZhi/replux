@@ -107,10 +107,22 @@ async def test_only_worktrees_of_the_same_local_repository_share_a_project(
     projects = []
     for root in (main_checkout, linked, nested, clone, plain, tmp_path):
         monkeypatch.chdir(root)
-        async with create_agent(provider_config(), transport=RecordingTransport(ControlledSSE())) as agent:
+        transport = RecordingTransport(ControlledSSE())
+        async with create_agent(provider_config(), transport=transport) as agent:
+            if root == main_checkout:
+                (agent.session.path.parent.parent / "memories.md").write_text("Repository feedback.")
+                (Path.home() / ".replux/memories.md").write_text("Personal preference.")
+                agent.switch_session()
+            elif root == plain:
+                (agent.session.path.parent.parent / "memories.md").write_text("Plain project note.")
+                agent.switch_session()
             await complete_turn(agent, root.name)
             assert agent.session.meta.cwd == str(root)
             projects.append((agent.session.path.parent, agent.session.meta.project))
+            request = transport.requests[0].content
+            assert b"Personal preference." in request
+            assert (b"Repository feedback." in request) == (root in (main_checkout, linked, nested))
+            assert (b"Plain project note." in request) == (root == plain)
     assert projects[0] == projects[1] == projects[2]
     assert len(set(projects)) == 4
 

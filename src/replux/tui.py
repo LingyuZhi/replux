@@ -26,6 +26,7 @@ from replux.events import (
     ToolStarted, TurnFinished, TurnReason,
 )
 from replux.llm import IncompleteReplyError, LLMClient
+from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
 from replux.plan import PlanDelivery, parse_plan
@@ -631,6 +632,13 @@ class RepluxApp(App[None]):
         prompt = self.query_one("#prompt", TextArea)
         user_input = prompt.text
         command = user_input.strip()
+        if command == "/memory":
+            if self._generating or not self._agent.is_idle:
+                self.notify("Wait for the active Turn to finish before using /memory.", severity="warning")
+                return
+            prompt.clear()
+            self.push_screen(MemoryMenu(self._agent))
+            return
         if command == "/session":
             if self._generating or not self._agent.is_idle:
                 self.notify("Wait for the active Turn to finish before switching sessions.", severity="warning")

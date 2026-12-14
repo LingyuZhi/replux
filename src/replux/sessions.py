@@ -111,6 +111,22 @@ class Session:
         self.meta.manual_title = True
         self._save_meta()
 
+    def unextracted_turns(self) -> tuple[list[SavedTurn], int]:
+        through = max(self.meta.last_seq, self.recovery.last_seq)
+        if through <= self.meta.last_extracted_seq:
+            return [], through
+        turns = Recovery().read(
+            self.path / "messages.jsonl", self.meta.protocol, through, after_seq=self.meta.last_extracted_seq,
+        )
+        return turns, through
+
+    def finish_extraction(self, title: str, summary: str, through: int) -> None:
+        if not self.meta.manual_title:
+            self.meta.title = title
+        self.meta.summary = summary
+        self.meta.last_extracted_seq = through
+        self._save_meta()
+
     def delete(self) -> None:
         shutil.rmtree(self.path)
 

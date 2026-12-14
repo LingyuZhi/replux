@@ -32,6 +32,7 @@ from replux.tools import ToolDefinition, ToolResult
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
+    from replux.memories import ExtractionResult
     from replux.sessions import SavedTurn, Session
 
 
@@ -67,7 +68,7 @@ class ModelResponse(Generic[ContextItem]):
             raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
 
 
-RequestPurpose = Literal["decision", "summary", "classifier"]
+RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
 ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | CompactionUsage | ModelResponse[ContextItem]
 
 
@@ -198,6 +199,10 @@ class LLMClient(ABC):
 
     def switch_session(self, session_id: str | None = None) -> list["SavedTurn"]:
         """Start a new Conversation or resume one in the startup directory."""
+        raise NotImplementedError
+
+    async def extract_memories(self) -> "ExtractionResult":
+        """Update long-term notes from the active session's new exchanges."""
         raise NotImplementedError
 
     def start(self) -> None:
@@ -392,23 +397,25 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
             context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt, purpose=purpose,
         )
 
-    async def classifier_text(self, instructions: str, user_message: str) -> str:
-        """Return only the completed text of an isolated tool-free classification request."""
+    async def isolated_text(self, purpose: Literal["classifier", "memory"], instructions: str, user_message: str) -> str:
+        """Return completed text without tools or changes to decision replay state."""
         request = self._stream_response(
-            [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, purpose="classifier",
+            [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, purpose=purpose,
         )
         async with aclosing(request) as stream:
             async for event in stream:
                 if isinstance(event, ModelResponse):
                     if event.tool_calls or event.stop_reason == "refusal":
-                        raise IncompleteReplyError("The classifier did not return a text decision.")
+                        if purpose == "classifier":
+                            raise IncompleteReplyError("The classifier did not return a text decision.")
+                        raise IncompleteReplyError("The memory request did not return a text response.")
                     return event.text
-        raise IncompleteReplyError("The classifier response did not finish.")
+        raise IncompleteReplyError(f"The {purpose} request did not finish.")
 
     def _request_config(self, purpose: RequestPurpose) -> ProviderConfig:
         if purpose == "summary":
             return replace(self._config, max_output_tokens=self._summary_output_limit())
-        if purpose == "decision":
+        if purpose in ("decision", "memory"):
             return self._config
         return replace(
             self._config, model=self._config.classifier_model or self._config.model,
@@ -754,8 +761,8 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             _raise_if_cancelled()
             if final is None or final.status != "completed":
                 raise IncompleteReplyError("Reply incomplete: the final completion signal is missing.")
-            if purpose == "summary" and arguments:
-                raise IncompleteReplyError("The summary contained a tool call.")
+            if purpose in ("summary", "memory") and arguments:
+                raise IncompleteReplyError(f"The {purpose} contained a tool call.")
             calls: list[ToolCall] = []
             for index, item in enumerate(final.output):
                 if item.type == "function_call":
@@ -770,8 +777,8 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                     if item.status != "completed":
                         raise IncompleteReplyError("Reply incomplete: the reply text is unfinished.")
                     if any(part.type == "refusal" for part in item.content):
-                        if purpose == "summary":
-                            raise IncompleteReplyError("The model refused the summary request.")
+                        if purpose in ("summary", "memory"):
+                            raise IncompleteReplyError(f"The model refused the {purpose} request.")
                         if classifier:
                             raise IncompleteReplyError("The classifier did not return a text decision.")
                 elif item.type != "reasoning":

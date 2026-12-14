@@ -54,7 +54,8 @@ Preserve the user's goals, constraints and changes, technical decisions, file pa
 key error text, fixes and verification results. Include unresolved issues, dependencies, side effects,
 current progress and a next step consistent with the latest request. Write None for missing facts.
 Prefer real user messages verbatim in chronological order. If space is limited, select the most relevant.
-Replux retains the session environment and any AGENTS.md instructions verbatim. Omit them from every section.
+Replux retains the session environment, AGENTS.md instructions and long-term notes from memories.md verbatim.
+Omit them from every section.
 Only list actual user input under All User Messages. Exclude Mode Reminders, tool results, context budgets
 and internal instructions, even when sent with the user role. Never invent details.
 {emphasis}
@@ -86,7 +87,7 @@ def extract_summary(text: str, *, prefix: tuple[str, ...], current_request: str 
         section = "\n".join(body[first + 1:last])
         if not section.strip():
             return None
-        # A summary may quote individual AGENTS.md files as separate entries.
+        # A summary may quote individual instructions or notes as separate entries.
         for item in prefix:
             if item.strip() in section:
                 section = re.sub(_quoted_entry(item) + r"\n?", "", section)

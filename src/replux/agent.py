@@ -5,6 +5,7 @@ from collections import deque
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 import secrets
 import time
@@ -30,6 +31,7 @@ from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, InputTooLongError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
+from replux.memories import ExtractionResult, extract_memories, read_memories
 from replux.permissions import (
     DEFAULT_PERMISSION_MODE, PERMISSION_RESOLUTIONS, STRICT_PERMISSION_RESOLUTIONS, PathSandbox, PermissionChecker,
     PermissionDecision, PermissionMode, PermissionResolution, RuleEngine, validate_permission_mode,
@@ -170,10 +172,21 @@ class Agent(LLMClient, Generic[ContextItem]):
         adapter.reset_replay()
         if instructions:
             environment += "\n\nThe next message contains AGENTS.md instructions, highest priority first."
-        self._prefix_text = (environment, *instructions)
+        memories = []
+        for note in read_memories(self.session):
+            if note.tokens > note.limit:
+                self.startup_warnings += (f"Skipped {note.name} (over {note.limit:,} tokens).",)
+            elif note.text.strip():
+                memories.append(note)
+        if memories:
+            environment += "\n\nLong-term notes follow any instructions, in order: " + ", ".join(
+                note.name for note in memories
+            ) + "."
+        self._prefix_text = (environment, *instructions, *(note.text for note in memories))
         self._prefix = [adapter.user_message(environment)]
         if instructions:
             self._prefix.append(adapter.user_message("\n\n".join(instructions)))
+        self._prefix.extend(adapter.user_message(note.text) for note in memories)
         self._context = self._prefix.copy()
         self._step_starts: list[_StepStart] = []
         self._latest_request: _PinnedMessages[ContextItem] | None = None
@@ -187,6 +200,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._turn_id = self.session.recovery.last_turn_id
         self._restore_context(turns)
         return turns
+
+    async def extract_memories(self) -> ExtractionResult:
+        self._require_idle("Wait for the active Turn to finish before extracting memories.")
+        self._refresh_session()
+        return await extract_memories(self.session, partial(self._adapter.isolated_text, "memory"))
 
     def _restore_context(self, turns: list[SavedTurn]) -> None:
         adapter = self._adapter
@@ -411,7 +429,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if minimum.input_tokens >= minimum.context_window:
                 advice = "Send a shorter request."
                 if len(self._prefix) > 1:
-                    advice = "Send a shorter request or shorten AGENTS.md and start a new session."
+                    advice = "Send a shorter request or shorten AGENTS.md or memories.md and start a new session."
                 raise LLMError(
                     f"The startup context and this request alone fill the context window "
                     f"({minimum.input_tokens} / {minimum.context_window} tokens). "
@@ -559,7 +577,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         recovery_step: int | None = None
         reason: TurnReason = "step_limit"
         pending_usage: StepCacheUsage | None = None
-        classifier = AutoClassifier(user_input, self._adapter.classifier_text)
+        classifier = AutoClassifier(user_input, partial(self._adapter.isolated_text, "classifier"))
         started = time.monotonic()
         thinking: list[str] = []
         text: list[str] = []

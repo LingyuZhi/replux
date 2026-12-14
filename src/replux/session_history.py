@@ -292,7 +292,8 @@ class Recovery:
                 else:
                     yield row
 
-    def read(self, path: Path, protocol: str, recorded_seq: int) -> list[SavedTurn]:
+    def read(self, path: Path, protocol: str, recorded_seq: int, *, after_seq: int = 0) -> list[SavedTurn]:
+        self.last_seq = after_seq
         turns: list[SavedTurn] = []
         turn = None
         unnumbered = 0
@@ -305,6 +306,8 @@ class Recovery:
                 unnumbered += 1
                 continue
             seq = row["seq"]
+            if after_seq and seq <= after_seq:
+                continue
             if following and self.last_seq < following["seq"] < seq:
                 self._gap(turn, f"Out-of-order record {seq}.")
                 unnumbered += 1
