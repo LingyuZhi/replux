@@ -93,6 +93,7 @@ class SavedTurn:
     user_input: str
     mode: AgentMode
     steps: list[SavedStep]
+    seq: int
     reason: TurnReason = "failed"
     duration_seconds: float | None = None
     error: str = "Interrupted before the Turn ended."
@@ -392,7 +393,7 @@ class Recovery:
             return turn
         if kind == "message" and row["role"] == "user":
             _require(step == 1 and turn_id > self.last_turn_id and row["mode"] in get_args(AgentMode))
-            turn = SavedTurn(turn_id, _text(row, "content"), row["mode"], [])
+            turn = SavedTurn(turn_id, _text(row, "content"), row["mode"], [], row["seq"])
             turns.append(turn)
             self.last_turn_id = turn_id
             return turn

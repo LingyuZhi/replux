@@ -2,7 +2,7 @@
 
 from abc import ABC, abstractmethod
 import asyncio
-from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, replace
 import json
@@ -23,7 +23,7 @@ from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, T
 from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
-    AgentEvent, CompactionUsage, ReplyCompleted as ReplyCompleted, StepCacheUsage, TextDelta as TextDelta,
+    AgentEvent, ReplyCompleted as ReplyCompleted, RequestUsage, StepCacheUsage, TextDelta as TextDelta,
     ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
@@ -69,7 +69,7 @@ class ModelResponse(Generic[ContextItem]):
 
 
 RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
-ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | CompactionUsage | ModelResponse[ContextItem]
+ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | RequestUsage | ModelResponse[ContextItem]
 
 
 class LLMError(RuntimeError):
@@ -366,8 +366,8 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
         tokens = current.estimate(self._last_input if calibrate else None)
         return ContextBudget.including_feedback(tokens, self._config.context_window)
 
-    def _summary_output_limit(self) -> int:
-        # Reserve the same headroom as Auto-Compact for the draft and final summary.
+    def _reserved_output_tokens(self) -> int:
+        # Summaries and memory extraction reserve the same headroom as Auto-Compact.
         limit = self._config.context_window // 5
         thinking = self._config.thinking
         if thinking is not None and thinking["type"] == "enabled":
@@ -379,7 +379,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     ) -> bool:
         # The summary replaces the new budget feedback with its own instructions.
         tokens = self._request_input(system_prompt, context, tools).estimate(None)
-        return tokens + self._summary_output_limit() <= self._config.context_window
+        return tokens + self._reserved_output_tokens() <= self._config.context_window
+
+    def memory_message_budget(self, instructions: str) -> int:
+        """Tokens available for one JSON message after native framing and output."""
+        config = self._request_config("memory")
+        fixed = RequestInput(config.model, instructions, (), [self.user_message("")])
+        assert config.max_output_tokens is not None
+        return config.context_window - config.max_output_tokens - fixed.estimate(None)
 
     @abstractmethod
     def user_message(self, user_input: str) -> ContextItem:
@@ -397,25 +404,36 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
             context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt, purpose=purpose,
         )
 
-    async def isolated_text(self, purpose: Literal["classifier", "memory"], instructions: str, user_message: str) -> str:
+    async def isolated_text(
+        self, purpose: Literal["classifier", "memory"], instructions: str, user_message: str, *,
+        on_usage: Callable[[str, RequestUsage], None] | None = None,
+    ) -> str:
         """Return completed text without tools or changes to decision replay state."""
         request = self._stream_response(
             [self.user_message(user_message)], (), tools_allowed=False, system_prompt=instructions, purpose=purpose,
         )
-        async with aclosing(request) as stream:
-            async for event in stream:
-                if isinstance(event, ModelResponse):
-                    if event.tool_calls or event.stop_reason == "refusal":
-                        if purpose == "classifier":
-                            raise IncompleteReplyError("The classifier did not return a text decision.")
-                        raise IncompleteReplyError("The memory request did not return a text response.")
-                    return event.text
+        usage = RequestUsage()
+        try:
+            async with aclosing(request) as stream:
+                async for event in stream:
+                    if isinstance(event, RequestUsage):
+                        usage = event
+                    elif isinstance(event, ModelResponse):
+                        if event.tool_calls or event.stop_reason == "refusal":
+                            if purpose == "classifier":
+                                raise IncompleteReplyError("The classifier did not return a text decision.")
+                            raise IncompleteReplyError("The memory request did not return a text response.")
+                        return event.text
+        finally:
+            if on_usage is not None:
+                on_usage(self._request_config(purpose).model, usage)
         raise IncompleteReplyError(f"The {purpose} request did not finish.")
 
     def _request_config(self, purpose: RequestPurpose) -> ProviderConfig:
-        if purpose == "summary":
-            return replace(self._config, max_output_tokens=self._summary_output_limit())
-        if purpose in ("decision", "memory"):
+        if purpose in ("summary", "memory"):
+            model = self._config.memory_model if purpose == "memory" else self.model
+            return replace(self._config, model=model or self.model, max_output_tokens=self._reserved_output_tokens())
+        if purpose == "decision":
             return self._config
         return replace(
             self._config, model=self._config.classifier_model or self._config.model,
@@ -581,10 +599,10 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             cache_read = cached
                         if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
                             cache_creation = created
-                        if purpose == "summary":
+                        if purpose in ("summary", "memory"):
                             if (reported := getattr(usage, "cost", None)) is not None:
                                 cost = reported
-                            yield CompactionUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
+                            yield RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
                         elif cached is not None or created is not None:
                             yield StepCacheUsage(cache_read, cache_creation)
                     elif event.type == "content_block_start":
@@ -729,8 +747,8 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         details = getattr(usage, "input_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         created = getattr(details, "cache_write_tokens", None)
-                        if purpose == "summary":
-                            yield CompactionUsage(
+                        if purpose in ("summary", "memory"):
+                            yield RequestUsage(
                                 getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
                                 cached, created, getattr(usage, "cost", None),
                             )

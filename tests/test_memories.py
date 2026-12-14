@@ -10,15 +10,19 @@ import pytest
 from textual.pilot import Pilot
 
 from replux.agent import create_agent
-from replux.events import CompactionFinished, TurnFinished
+from replux.config import ConfigError, load_config
+from replux.events import CompactionFinished, PermissionRequested, TurnFinished
 from replux.sessions import SessionChanged
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events, turn_input
+from tests.test_config import PROVIDERS_YAML, VALID_YAML
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import PLAN, PLAN_RESPONSE
+from tests.test_run_command import command_call
 from tests.test_sessions_ui import submit
 from tests.test_tool_batch import read_call
+from tests.test_write_file import write_call
 from tests.tui_support import screen_text
 
 
@@ -115,6 +119,68 @@ async def extract(app: RepluxApp, pilot: Pilot[None]) -> str:
     await asyncio.wait_for(app.workers.wait_for_complete(), 5)
     await pilot.pause()
     return screen_text(app)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_memory_model_only_changes_extraction_requests(protocol: str) -> None:
+    path = Path("config.yaml")
+    document, indent = (PROVIDERS_YAML, "    ") if protocol == "anthropic" else (VALID_YAML, "")
+    document = document.replace("protocol: anthropic", f"protocol: {protocol}")
+    for bad in ("null", "42", "'  '"):
+        path.write_text(document + f"{indent}memory_model: {bad}\n")
+        with pytest.raises(ConfigError, match="memory_model must be a non-empty string"):
+            load_config(path)
+    path.write_text(document + f"{indent}memory_model: note-model\n{indent}classifier_model: classifier\n")
+    config = load_config(path)
+    transport = RecordingTransport([
+        text_response(protocol, "First."), text_response(protocol, extraction(None, None)),
+        text_response(protocol, "Second."),
+    ])
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "One")
+        before = agent.context_budget()
+        assert await agent.extract_memories() == "unchanged"
+        assert agent.context_budget() == before
+        assert (await complete_turn(agent, "Two"))[-1] == TurnFinished("completed", turn_id=2, step=1)
+    first, memory, second = [json.loads(r.content) for r in transport.requests]
+    assert first["model"] == second["model"] == config.model
+    assert memory["model"] == "note-model" and "tools" not in memory
+
+
+def metered_response(protocol: str, text: str, cost: float) -> ControlledSSE:
+    events = reply_events(protocol, text=text)
+    if protocol == "anthropic":
+        events[0]["message"]["usage"].update(input_tokens=123, cache_read_input_tokens=45, cache_creation_input_tokens=6)
+        events[-2]["usage"].update(output_tokens=17, cost=cost)
+    else:
+        events[-1]["response"]["usage"].update(
+            input_tokens=123, output_tokens=17, input_tokens_details={"cached_tokens": 45, "cache_write_tokens": 6},
+            cost=cost,
+        )
+    return ControlledSSE(events)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_menu_shows_only_reported_extraction_usage_including_failed_attempts(protocol: str) -> None:
+    config = replace(provider_config(protocol), memory_model="note-model")
+    transport = RecordingTransport([
+        metered_response(protocol, "Chat.", 1.0), metered_response(protocol, "invalid", 0.125),
+        metered_response(protocol, extraction(None, None), 0.0),
+    ])
+    agent = create_agent(config, transport=transport)
+    archive = agent.session.path
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await submit(app, pilot, "Remember this.")
+        await submit(app, pilot, "/memory")
+        screen = await extract(app, pilot)
+        assert "Extraction failed" in screen and "Cost 0.125" in screen
+        screen = await extract(app, pilot)
+        assert "No changes needed" in screen and "Cost 0.125" in screen
+        assert "Input 246" in screen and "Output 34" in screen and "Cache read 90" in screen and "write 12" in screen
+    usage = [json.loads(line) for line in (archive / "memory_usage.jsonl").read_text().splitlines()]
+    assert [(r["model"], r["cost"]) for r in usage] == [("note-model", 0.125), ("note-model", 0.0)]
+    assert all(r["input_tokens"] == 123 and r["output_tokens"] == 17 for r in usage)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -293,12 +359,13 @@ async def test_extraction_reads_original_input_and_complete_replies_even_after_c
     field = "messages" if protocol == "anthropic" else "input"
     [message] = json.loads(extraction_request.content)[field]
     exchanges = json.loads(message["content"])["exchanges"]
-    assert exchanges == [
-        {"user": "Early request", "replies": [OLD_REPLY]},
-        {"user": "Another request", "replies": ["Recent reply."]},
-        {"user": "Remember this correction", "replies": []},
-        {"user": "Plan the work", "replies": []},
+    assert [e["user"] for e in exchanges if "user" in e] == [
+        "Early request", "Another request", "Remember this correction", "Plan the work",
     ]
+    assert [e["reply"] for e in exchanges if "reply" in e] == [OLD_REPLY, "Recent reply."]
+    assert [e["plan"] for e in exchanges if "plan" in e] == [PLAN]
+    for excluded in ("Unfinished answer.", "Review this proposal", "private draft", "Keep the API stable."):
+        assert excluded not in message["content"]
     assert b"Review preferences" not in next_request.content and b"Early request" not in next_request.content
 
 
@@ -315,8 +382,108 @@ async def test_extraction_preserves_replies_before_and_after_a_tool_call(protoco
     field = "messages" if protocol == "anthropic" else "input"
     [message] = json.loads(transport.requests[-1].content)[field]
     text = message["content"]
-    assert text.index("Read my notes") < text.index("我先读文件。") < text.index("Read complete.")
-    assert "File contents." not in text and "先看文件" not in text and "offline reasoning summary" not in text
+    assert text.index("Read my notes") < text.index("我先读文件。") < text.index("File contents.") < text.index("Read complete.")
+    assert "先看文件" not in text and "offline reasoning summary" not in text
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_verified_fix_replaces_stale_project_advice_after_compaction(
+    protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    Path("check.sh").write_text(
+        "echo log-only-value\n"
+        "grep -q isolated db.conf || { echo 'Shared database conflict'; exit 7; }\n"
+        "echo 'Parallel checks passed'\n"
+    )
+    Path("db.conf").write_text("shared")
+    config = provider_config(protocol)
+    old = "Parallel checks always fail. Disable them."
+    corrected = "For parallel checks here, isolate the database. Verified by check.sh."
+    check = command_call("check", "bash check.sh", tail_lines=1)
+    transport = RecordingTransport([
+        tool_response(protocol, check, write_call("skip", "unused", "unused")),
+        text_response(protocol, "Perhaps parallel checks are broken. " + OLD_REPLY),
+        tool_response(protocol, write_call("fix", "db.conf", "isolated")),
+        tool_response(protocol, check), text_response(protocol, "Isolation fixed the conflict."),
+        text_response(protocol, RESPONSE), text_response(protocol, extraction(None, corrected)),
+        text_response(protocol, "New task."), text_response(protocol, "Other project."),
+    ])
+    agent = create_agent(config, transport=transport, permission_mode="bypassPermissions")
+    project = agent.session.project_directory / "memories.md"
+    project.write_text(old)
+    agent.switch_session()
+    await complete_turn(agent, "Diagnose parallel checks.")
+    await complete_turn(agent, "Check the database setting and verify.")
+    assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await submit(app, pilot, "/memory")
+        assert "Memories updated" in await extract(app, pilot)
+        await pilot.press("home", "enter")
+        assert corrected in screen_text(app) and old not in screen_text(app)
+        await pilot.press("escape", "escape")
+        await submit(app, pilot, "/session")
+        await pilot.press("enter")
+        await submit(app, pilot, "New task")
+    monkeypatch.chdir(tmp_path)
+    async with create_agent(config, transport=transport) as other:
+        await complete_turn(other, "Other project")
+
+    request, fresh, separate = [json.loads(r.content) for r in transport.requests[-3:]]
+    field = "messages" if protocol == "anthropic" else "input"
+    [message] = request[field]
+    evidence = json.loads(message["content"])
+    assert evidence["project_memory"] == old and message["content"].count(old) == 1
+    assert "log-only-value" not in message["content"] and "Keep the API stable." not in message["content"]
+    calls = [e for e in evidence["exchanges"] if "call_id" in e]
+    assert [(e["turn"], e["step"], e["call_id"], e["status"]) for e in calls] == [
+        (1, 1, "check", "error"), (1, 1, "skip", "skipped"),
+        (2, 1, "fix", "success"), (2, 2, "check", "success"),
+    ]
+    assert calls[0]["tool"] == "run_command" and "bash check.sh" in calls[0]["arguments"]
+    assert calls[0]["exit_code"] == 7 and "Shared database conflict" in calls[0]["output"]
+    assert "isolated" in calls[2]["arguments"] and "Parallel checks passed" in calls[3]["output"]
+    assert fresh[field][1]["content"] == corrected and fresh[field][2:] == turn_input("New task")
+    assert separate[field][1:] == turn_input("Other project")
+
+
+async def test_interrupted_turns_keep_known_actions_and_distinguish_unknown_from_skipped() -> None:
+    transport = RecordingTransport([
+        tool_response("anthropic", write_call("cancel", "never", "unused")),
+        tool_response("anthropic", write_call("saved", "data", "saved")),
+        ControlledSSE(reply_events(text="Everything passed.")[:-1]),
+        tool_response("anthropic", read_call("read", "data"), write_call("pending", "out", "pending"),
+                      write_call("later", "later", "later")),
+        text_response("anthropic", extraction(None, None)),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent:
+        async for event in agent.stream_reply("Cancel before writing."):
+            if isinstance(event, PermissionRequested):
+                agent.cancel()
+        assert event == TurnFinished("cancelled", turn_id=1, step=1)
+        async for event in agent.stream_reply("Save the data."):
+            if isinstance(event, PermissionRequested):
+                agent.resolve_permission(event.request_id, "allow_once")
+        assert event == TurnFinished("failed", turn_id=2, step=2)
+        path = agent.session.path
+        stream = agent.stream_reply("Read, then write twice.")
+        async for event in stream:
+            if isinstance(event, PermissionRequested):
+                assert event.call_id == "pending"
+                snapshot = {file: file.read_bytes() for file in (path / "messages.jsonl", path / "meta.json")}
+                break
+        await stream.aclose()
+        for file, data in snapshot.items():
+            file.write_bytes(data)
+        agent.switch_session(path.name)
+        assert await agent.extract_memories() == "unchanged"
+    [message] = json.loads(transport.requests[-1].content)["messages"]
+    assert "Everything passed." not in message["content"]
+    evidence = json.loads(message["content"])["exchanges"]
+    assert [(e["call_id"], e["status"]) for e in evidence if "call_id" in e] == [
+        ("cancel", "skipped"), ("saved", "success"), ("read", "success"),
+        ("pending", "unknown"), ("later", "skipped"),
+    ]
 
 
 async def test_escape_during_extraction_keeps_the_batch_available() -> None:
@@ -358,6 +525,23 @@ async def test_failed_file_replacement_leaves_the_increment_for_retry() -> None:
         assert "Memories updated" in await extract(app, pilot)
     assert project.read_text() == "Revised."
     assert b"Revise this note" in transport.requests[-1].content
+
+
+async def test_menu_only_reports_saved_batches_after_progress_is_durable() -> None:
+    result = extraction(None, None)
+    transport = RecordingTransport([
+        ControlledSSE(), text_response("anthropic", result), text_response("anthropic", result),
+    ])
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(96, 26)) as pilot:
+        await submit(app, pilot, "Remember my preference")
+        await submit(app, pilot, "/memory")
+        with patch("os.replace", side_effect=OSError("disk full")):
+            screen = await extract(app, pilot)
+        assert "Extraction failed" in screen and "Earlier batches saved" not in screen
+        assert "No changes needed" in await extract(app, pilot)
+    assert transport.requests[1].content == transport.requests[2].content
 
 
 async def test_late_extraction_cannot_overwrite_a_newer_batch_or_rewind_progress() -> None:

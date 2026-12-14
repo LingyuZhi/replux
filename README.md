@@ -49,6 +49,11 @@ uv run replux
 可在当前供应商配置中设置正整数 `context_window`，单位为 token，默认值为 `128000`。
 此设置不改变单次输出上限。
 
+输入 `/memory` 可查看项目笔记、用户笔记和当前会话的提取用量与费用。
+选择 `Extract memories now` 整理新增交流。长会话会分批保存，中断后再次提取可从上次成功的位置继续。
+提取默认使用 `model`，可在同一供应商下设置 `memory_model` 指定其他模型。
+两个模型共用 `context_window`，窗口大小不同时请填较小值。费用以服务端报告为准。
+
 在 `auto` 权限模式中，Replux 会评估未命中权限规则的 `run_command`。
 可在供应商配置中设置 `classifier_model` 选择同一服务商的轻量模型，省略时使用 `model`。
 分类请求最多输出 128 个 token。Anthropic 请求省略 `thinking`，需要无推理分类时请选择默认关闭推理的模型。

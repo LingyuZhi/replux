@@ -169,6 +169,7 @@ class ProviderConfig:
     mcp_servers: dict[str, MCPServerConfig] = field(default_factory=dict, repr=False)
     image_input: bool = True
     context_window: int = DEFAULT_CONTEXT_WINDOW
+    memory_model: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.context_window) is not int or self.context_window <= 0:
@@ -202,7 +203,10 @@ def load_config(path: Path | None = None) -> ProviderConfig:
         if not isinstance(values, dict):
             raise ConfigError("Each provider must be a YAML mapping.")
         name = _required_string(values, "name")
-    allowed = {"protocol", "model", "classifier_model", "base_url", "api_key", "thinking", "image_input", "context_window"}
+    allowed = {
+        "protocol", "model", "classifier_model", "memory_model", "base_url", "api_key", "thinking",
+        "image_input", "context_window",
+    }
     allowed.update({"name"} if name is not None else {"max_output_tokens", "timeout_seconds"})
     if values.keys() - allowed:
         raise ConfigError(f"Configuration contains unknown fields. Supported fields: {', '.join(sorted(allowed))}.")
@@ -215,6 +219,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     if not isinstance(image_input, bool):
         raise ConfigError("image_input must be a boolean.")
     classifier_model = _required_string(values, "classifier_model") if "classifier_model" in values else None
+    memory_model = _required_string(values, "memory_model") if "memory_model" in values else None
     base_url = _required_string(values, "base_url")
     api_key = _required_string(values, "api_key")
     if not valid_header_value(api_key):
@@ -253,7 +258,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     return ProviderConfig(
         protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
         classifier_model=classifier_model, mcp_servers=servers, image_input=image_input,
-        context_window=values.get("context_window", DEFAULT_CONTEXT_WINDOW),
+        context_window=values.get("context_window", DEFAULT_CONTEXT_WINDOW), memory_model=memory_model,
     )
 
 

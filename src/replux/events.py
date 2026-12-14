@@ -56,14 +56,19 @@ class CompactionStarted(EventLocation):
 
 
 @dataclass(frozen=True)
-class CompactionUsage(EventLocation):
-    """Provider counters for one summary request, separate from decision Steps."""
+class RequestUsage:
+    """Provider counters for one independent request, with unreported values left unset."""
 
     input_tokens: int | None = None
     output_tokens: int | None = None
     cache_read_input_tokens: int | None = None
     cache_creation_input_tokens: int | None = None
     cost: float | None = None
+
+
+@dataclass(frozen=True)
+class CompactionUsage(EventLocation, RequestUsage):
+    """Usage of one summary request, separate from decision Steps."""
 
 
 @dataclass(frozen=True)

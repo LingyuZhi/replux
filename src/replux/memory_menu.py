@@ -9,7 +9,27 @@ from textual.widgets import OptionList, Static
 
 from replux.llm import LLMClient, LLMError
 from replux.memories import read_memories
-from replux.sessions import SessionChanged
+from replux.sessions import Session, SessionChanged
+
+
+def _usage_text(session: Session) -> str:
+    requests = session.memory_usage()
+    if not requests:
+        return ""
+
+    def total(field: str) -> str:
+        reported = [value for row in requests if (value := getattr(row, field)) is not None]
+        if not reported:
+            return "—"
+        value = sum(reported)
+        text = f"{value:.10g}" if field == "cost" else f"{value:,}"
+        return text if len(reported) == len(requests) else text + " + ?"
+
+    return (
+        f"Session extraction usage · Input {total('input_tokens')} · Output {total('output_tokens')}\n"
+        f"Cache read {total('cache_read_input_tokens')} · write {total('cache_creation_input_tokens')} "
+        f"· Cost {total('cost')}"
+    )
 
 
 class MemoryMenu(ModalScreen[None]):
@@ -54,8 +74,9 @@ class MemoryMenu(ModalScreen[None]):
         self.heading.update("Memory")
         self.viewer.display = self.actions.display = False
         self.choices.display = True
-        self.status.display = bool(message)
-        self.status.update(message)
+        status = "\n".join(filter(None, (message, _usage_text(self.agent.session))))
+        self.status.display = bool(status)
+        self.status.update(status)
         index = self.choices.highlighted or 0
         rows = [f"{note.name} · ~{note.tokens:,} / {note.limit:,} tokens" for note in self.notes]
         self.choices.set_options([*rows, "Extract memories now"])
@@ -98,10 +119,13 @@ class MemoryMenu(ModalScreen[None]):
 
     @work
     async def _extract(self) -> None:
+        start = self.agent.session.meta.extraction_position
         try:
             result = await self.agent.extract_memories()
         except (LLMError, SessionChanged, OSError) as error:
-            message = f"Extraction failed. {error}"
+            saved = self.agent.session.meta.extraction_position > start
+            progress = " Earlier batches saved. Retry to continue." if saved else ""
+            message = f"Extraction failed.{progress}\n{error}"
         else:
             message = {
                 "updated": "Memories updated.",

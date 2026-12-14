@@ -1,17 +1,17 @@
 """Append-only Conversation records and the small overview used by the session menu."""
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
-from replux.events import TurnReason
+from replux.events import RequestUsage, TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.session_history import ExecutionGroup, Recovery, SavedCompaction, SavedTurn as SavedTurn
 from replux.tools import ToolResult
@@ -20,6 +20,13 @@ from replux.tools.session import projects_directory
 
 class SessionChanged(RuntimeError):
     """The open Conversation no longer matches the archive on disk."""
+
+
+class ExtractionPosition(NamedTuple):
+    """Last complete log prefix and evidence items already used in the following Turn."""
+
+    seq: int
+    turn_offset: int = 0
 
 
 @dataclass
@@ -37,7 +44,12 @@ class SessionMeta:
     message_count: int = 0
     last_seq: int = 0
     last_extracted_seq: int = 0
+    extracted_turn_items: int = 0
     pinned_plan_turn: int | None = None
+
+    @property
+    def extraction_position(self) -> ExtractionPosition:
+        return ExtractionPosition(self.last_extracted_seq, self.extracted_turn_items)
 
     @classmethod
     def load(cls, directory: Path) -> "SessionMeta":
@@ -93,10 +105,12 @@ class Session:
         session._save_meta()
         return session
 
-    def _save_meta(self) -> None:
+    def _save_meta(self, updated: SessionMeta | None = None) -> None:
+        meta = updated or self.meta
         pending = self.path / "meta.tmp"
-        pending.write_text(json.dumps(asdict(self.meta), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        pending.write_text(json.dumps(asdict(meta), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         pending.replace(self.path / "meta.json")
+        self.meta = meta
 
     def list_sessions(self) -> list["Session"]:
         """Read only overviews, keeping the active Session for edits to its title."""
@@ -125,12 +139,23 @@ class Session:
         )
         return turns, through
 
-    def finish_extraction(self, title: str, summary: str, through: int) -> None:
-        if not self.meta.manual_title:
-            self.meta.title = title
-        self.meta.summary = summary
-        self.meta.last_extracted_seq = through
-        self._save_meta()
+    def finish_extraction(self, title: str, summary: str, through: ExtractionPosition) -> None:
+        self._save_meta(replace(
+            self.meta, title=self.meta.title if self.meta.manual_title else title, summary=summary,
+            last_extracted_seq=through.seq, extracted_turn_items=through.turn_offset,
+        ))
+
+    def record_memory_usage(self, model: str, usage: RequestUsage) -> None:
+        """Keep billed attempts independent of the success cursor and Turn history."""
+        with (self.path / "memory_usage.jsonl").open("a", encoding="utf-8") as file:
+            file.write(json.dumps({"model": model, **asdict(usage)}) + "\n")
+
+    def memory_usage(self) -> list[RequestUsage]:
+        path = self.path / "memory_usage.jsonl"
+        if not path.exists():
+            return []
+        with path.open(encoding="utf-8") as file:
+            return [RequestUsage(**{k: v for k, v in json.loads(line).items() if k != "model"}) for line in file]
 
     def delete(self) -> None:
         shutil.rmtree(self.path)

@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 import secrets
@@ -24,7 +24,7 @@ from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
-    ThinkingDelta, TurnFinished, TurnReason, UserMessageAccepted,
+    RequestUsage, ThinkingDelta, TurnFinished, TurnReason, UserMessageAccepted,
 )
 from replux.instructions import load_instructions
 from replux.llm import (
@@ -204,7 +204,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     async def extract_memories(self) -> ExtractionResult:
         self._require_idle("Wait for the active Turn to finish before extracting memories.")
         self._refresh_session()
-        return await extract_memories(self.session, partial(self._adapter.isolated_text, "memory"))
+        return await extract_memories(self.session, self._adapter)
 
     def _restore_context(self, turns: list[SavedTurn]) -> None:
         adapter = self._adapter
@@ -515,8 +515,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             response: ModelResponse[ContextItem] | None = None
             async with aclosing(self._adapter.stream_response(**payload, purpose="summary")) as stream:
                 async for event in stream:
-                    if isinstance(event, CompactionUsage):
-                        usage = event
+                    if isinstance(event, RequestUsage):
+                        usage = CompactionUsage(**asdict(event))
                     elif isinstance(event, ModelResponse):
                         response = event
             assert response is not None
@@ -667,6 +667,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                             elif isinstance(event, StepCacheUsage):
                                 pending_usage = replace(event, turn_id=turn_id, step=step)
                             else:
+                                assert isinstance(event, (TextDelta, ThinkingDelta))
                                 if isinstance(event, TextDelta):
                                     text.append(event.text)
                                     replied = replied or bool(event.text)
