@@ -94,6 +94,7 @@ class SavedTurn:
     mode: AgentMode
     steps: list[SavedStep]
     seq: int
+    started_at: datetime
     reason: TurnReason = "failed"
     duration_seconds: float | None = None
     error: str = "Interrupted before the Turn ended."
@@ -385,7 +386,7 @@ class Recovery:
     def _record(
         self, row: dict[str, Any], protocol: str, turn: SavedTurn | None, turns: list[SavedTurn],
     ) -> SavedTurn | None:
-        datetime.fromisoformat(_text(row, "ts"))
+        timestamp = datetime.fromisoformat(_text(row, "ts"))
         kind, turn_id, step = row["type"], row["turn_id"], row["step"]
         _require(type(turn_id) is int and turn_id > 0 and type(step) is int and step >= 0)
         if kind == "compaction":
@@ -393,7 +394,7 @@ class Recovery:
             return turn
         if kind == "message" and row["role"] == "user":
             _require(step == 1 and turn_id > self.last_turn_id and row["mode"] in get_args(AgentMode))
-            turn = SavedTurn(turn_id, _text(row, "content"), row["mode"], [], row["seq"])
+            turn = SavedTurn(turn_id, _text(row, "content"), row["mode"], [], row["seq"], timestamp)
             turns.append(turn)
             self.last_turn_id = turn_id
             return turn

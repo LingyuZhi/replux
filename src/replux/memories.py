@@ -1,10 +1,14 @@
 """Editable long-term notes for one local project and the current user."""
 
-from collections.abc import Iterator
+import asyncio
+from bisect import bisect_right
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
+from datetime import UTC, datetime
 import json
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Generic, Literal
 
 from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
@@ -30,6 +34,7 @@ Retain known effects before failure or cancellation. Never infer success from an
 unverified guess, omitted content or a tool request alone.
 Project knowledge belongs only in project_memory. For the other categories, use user_memory only when they apply
 across projects. When the scope is unclear, prefer project_memory.
+If an input note is null, return null for that scope. Do not move its entries to the other scope.
 Compare new evidence with both notes. Add, correct, merge or delete entries as needed. Prefer later verified
 results over earlier assumptions. Deduplicate and condense within each limit. Omit handwritten instructions,
 guesses, temporary task progress and readily available code facts.
@@ -61,6 +66,17 @@ class MemoryNote:
     @property
     def tokens(self) -> int:
         return text_tokens(self.text)
+
+    @property
+    def cleared_at(self) -> datetime:
+        try:
+            return datetime.fromisoformat(self.path.with_suffix(".cleared_at").read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return datetime.min.replace(tzinfo=UTC)
+
+    def clear(self) -> None:
+        commit_file(self.path.with_suffix(".cleared_at"), datetime.now(UTC).isoformat().encode(), lambda: None)
+        commit_file(self.path, b"", lambda: None)
 
 
 def read_memories(session: Session) -> tuple[MemoryNote, MemoryNote]:
@@ -123,6 +139,7 @@ def _json(value: object) -> str:
 @dataclass(frozen=True)
 class _Record:
     start: ExtractionPosition
+    started_at: datetime
     evidence: dict[str, object]
 
 
@@ -148,16 +165,16 @@ def _shorten(item: dict[str, object], room: int) -> dict[str, object]:
 
 
 def _batch(
-    records: list[_Record], begin: int, budget: int, summary: str, project: MemoryNote, user: MemoryNote,
+    records: list[_Record], begin: int, stop: int, budget: int, summary: str, project: str | None, user: str | None,
 ) -> tuple[str, int]:
     payload: dict[str, object] = {
-        "previous_summary": summary, "project_memory": project.text, "user_memory": user.text,
+        "previous_summary": summary, "project_memory": project, "user_memory": user,
         "exchanges": [],
     }
     # Count escaped JSON and commas in bytes, rounding to tokens only for the whole message.
     room = budget * TEXT_BYTES_PER_TOKEN - len(_json(payload).encode())
     turn_end = step_end = None
-    for index in range(begin, len(records)):
+    for index in range(begin, stop):
         item = records[index].evidence
         if index > begin:
             previous = records[index - 1].evidence
@@ -171,7 +188,7 @@ def _batch(
             break
         room -= size
     else:
-        end = len(records)
+        end = stop
     if end == begin:
         payload["exchanges"] = [_shorten(records[begin].evidence, room)]
         end += 1
@@ -182,7 +199,7 @@ def _batch(
 
 def _commit(
     session: Session, start: ExtractionPosition, through: ExtractionPosition,
-    project: MemoryNote, user: MemoryNote, response: str,
+    project: MemoryNote, user: MemoryNote, response: str, started_at: datetime,
 ) -> bool:
     try:
         result = _Extraction.model_validate_json(response)
@@ -190,13 +207,14 @@ def _commit(
         raise LLMError("Invalid memory JSON or fields.") from None
     updates = []
     for note, text in ((project, result.project_memory), (user, result.user_memory)):
-        if text is None:
+        if text is None or started_at <= note.cleared_at:
             continue
         if text_tokens(text) > note.limit:
             raise LLMError(f"{note.name} exceeds {note.limit:,} tokens.")
         updates.append((note, text))
 
-    session.check_current()
+    # Appending a later Turn does not invalidate the immutable batch we read.
+    session.refresh_meta()
     if session.meta.extraction_position != start:
         raise SessionChanged("Another extraction already processed this batch.")
     for note, text in updates:
@@ -206,23 +224,74 @@ def _commit(
 
 
 async def extract_memories(session: Session, adapter: ProtocolAdapter[ContextItem]) -> ExtractionResult:
-    turns, through = session.unextracted_turns()
+    turns, through = await asyncio.to_thread(session.unextracted_turns)
     if not turns:
         return "empty"
     budget = adapter.memory_message_budget(_INSTRUCTIONS)
-    outcome: ExtractionResult = "unchanged"
+    outcome: ExtractionResult = "empty"
     records = [
-        _Record(ExtractionPosition(turn.seq - 1, index), item)
+        _Record(ExtractionPosition(turn.seq - 1, index), turn.started_at, item)
         for turn in turns for index, item in enumerate(_evidence(turn))
     ]
     begin = session.meta.extracted_turn_items
     while begin < len(records):
         start = session.meta.extraction_position
         project, user = read_memories(session)
-        message, end = _batch(records, begin, budget, session.meta.summary, project, user)
+        # Skip exchanges cleared for both notes. Never mix scopes in one replacement.
+        project_from, user_from = (
+            bisect_right(records, note.cleared_at, lo=begin, key=lambda r: r.started_at)
+            for note in (project, user)
+        )
+        begin = min(project_from, user_from)
+        if begin == len(records):
+            break
+        stop = len(records) if project_from == user_from else max(project_from, user_from)
+        message, end = _batch(
+            records, begin, stop, budget, session.meta.summary,
+            project.text if begin == project_from else None, user.text if begin == user_from else None,
+        )
         response = await adapter.isolated_text("memory", _INSTRUCTIONS, message, on_usage=session.record_memory_usage)
         position = ExtractionPosition(through) if end == len(records) else records[end].start
-        if _commit(session, start, position, project, user, response):
+        if _commit(session, start, position, project, user, response, records[begin].started_at):
             outcome = "updated"
+        elif outcome == "empty":
+            outcome = "unchanged"
         begin = end
     return outcome
+
+
+class MemoryUpdates(Generic[ContextItem]):
+    """Serialize application requests that replace the same user notes."""
+
+    def __init__(
+        self, current: Session, adapter: ProtocolAdapter[ContextItem], on_update: Callable[[str], None],
+    ) -> None:
+        self.adapter = adapter
+        self.on_update = on_update
+        self.pending: asyncio.Queue[Session] = asyncio.Queue()
+        self.lock = asyncio.Lock()
+        self.task = asyncio.create_task(self._run(current), name="memory-updates")
+
+    async def extract(self, session: Session) -> ExtractionResult:
+        async with self.lock:
+            session.refresh_meta()
+            return await extract_memories(session, self.adapter)
+
+    async def _run(self, current: Session) -> None:
+        for session in await asyncio.to_thread(current.pending_extractions):
+            self.pending.put_nowait(session)
+        while True:
+            session = await self.pending.get()
+            try:
+                result = await self.extract(session)
+            except (LLMError, SessionChanged, OSError) as error:
+                if session.path.exists():
+                    self.on_update(f"Memory extraction failed. {error}")
+            else:
+                if result != "empty":
+                    self.on_update("")
+
+    async def aclose(self) -> None:
+        self.task.cancel()
+        with suppress(asyncio.CancelledError):
+            await self.task

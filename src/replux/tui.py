@@ -544,8 +544,15 @@ class RepluxApp(App[None]):
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
         self._agent.start()
+        self._agent.start_memory_updates(self._memory_updated)
         if self._agent.mcp_servers:
             self._show_discovered_budget()
+
+    def _memory_updated(self, error: str) -> None:
+        if error:
+            self.notify(error, severity="warning")
+        if isinstance(self.screen, MemoryMenu):
+            self.screen.reload_memories()
 
     @work
     async def _show_discovered_budget(self) -> None:

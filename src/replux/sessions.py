@@ -130,14 +130,40 @@ class Session:
         self.meta.manual_title = True
         self._save_meta()
 
+    def _has_pending_records(self) -> bool:
+        if max(self._seq, self.recovery.last_seq) > self.meta.last_extracted_seq:
+            return True
+        # An interrupted append can leave a complete record ahead of the overview.
+        return (self.path / "messages.jsonl").stat().st_mtime_ns > (self.path / "meta.json").stat().st_mtime_ns
+
+    def pending_extractions(self) -> list["Session"]:
+        """Find older sessions across projects, including nested project keys."""
+        pending = []
+        for path in projects_directory().glob("**/sessions/*/meta.json"):
+            if path.parent == self.path:
+                continue
+            try:
+                meta = SessionMeta.load(path.parent)
+                session = Session(path.parent, meta, _seq=meta.last_seq)
+                if session._has_pending_records():
+                    pending.append(session)
+            except FileNotFoundError:
+                # The user may delete a session while discovery is running.
+                continue
+        return sorted(pending, key=lambda session: session.meta.last_active_at)
+
     def unextracted_turns(self) -> tuple[list[SavedTurn], int]:
-        through = max(self.meta.last_seq, self.recovery.last_seq)
-        if through <= self.meta.last_extracted_seq:
+        # A queued Session keeps the log boundary from when the user left it.
+        through = max(self._seq, self.recovery.last_seq)
+        if not self._has_pending_records():
             return [], through
-        turns = Recovery().read(
+        recovery = Recovery()
+        turns = recovery.read(
             self.path / "messages.jsonl", self.meta.protocol, through, after_seq=self.meta.last_extracted_seq,
         )
-        return turns, through
+        if self.meta.last_seq > through:
+            return [turn for turn in turns if turn.seq <= through], through
+        return turns, max(through, recovery.last_seq)
 
     def finish_extraction(self, title: str, summary: str, through: ExtractionPosition) -> None:
         self._save_meta(replace(
@@ -165,16 +191,26 @@ class Session:
         self.meta.pinned_plan_turn = None
         self._save_meta()
 
-    def check_current(self) -> None:
-        """Do not append from an older window using stale Turn and sequence numbers."""
+    def refresh_meta(self) -> None:
         try:
             self.meta = SessionMeta.load(self.path)
         except FileNotFoundError:
             raise SessionChanged("Session deleted. Use /session to start a new conversation.") from None
+
+    def check_current(self) -> None:
+        """Do not append from an older window using stale Turn and sequence numbers."""
+        self.refresh_meta()
         if self.meta.last_seq != self._seq:
             raise SessionChanged("Session changed elsewhere. Use /session to resume the latest conversation.")
 
     def _append(self, turn_id: int, step: int, **fields: object) -> None:
+        # Extraction may have committed a new title, summary and cursor during this Turn.
+        if self._seq:
+            previous = self.meta
+            self.check_current()
+            self.meta.model = previous.model
+            if previous.pinned_plan_turn == turn_id:
+                self.meta.pinned_plan_turn = turn_id
         self._seq = max(self._seq, self.recovery.last_seq) + 1
         ts = datetime.now(UTC).isoformat()
         record = {"seq": self._seq, "ts": ts, "turn_id": turn_id, "step": step, **fields}

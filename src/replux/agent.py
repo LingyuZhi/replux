@@ -31,7 +31,7 @@ from replux.llm import (
     AgentMode, AnthropicAdapter, ContextItem, InputTooLongError, LLMClient, LLMError, ModelResponse, OpenAIAdapter,
     ProtocolAdapter, ToolCall,
 )
-from replux.memories import ExtractionResult, extract_memories, read_memories
+from replux.memories import ExtractionResult, MemoryUpdates, extract_memories, read_memories
 from replux.permissions import (
     DEFAULT_PERMISSION_MODE, PERMISSION_RESOLUTIONS, STRICT_PERMISSION_RESOLUTIONS, PathSandbox, PermissionChecker,
     PermissionDecision, PermissionMode, PermissionResolution, RuleEngine, validate_permission_mode,
@@ -146,6 +146,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._hitl_lock = asyncio.Lock()
         self._pending_permissions: dict[str, _PendingPermission] = {}
         self._rules_version = 0
+        self._memory_updates: MemoryUpdates[ContextItem] | None = None
         self.switch_session()
 
     def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
@@ -158,7 +159,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         else:
             mode, checker = DEFAULT_PERMISSION_MODE, self._permission_source
         project_root, project, environment = session_environment(root)
-        self.session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
+        session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
+        if self._memory_updates is not None and self.session.path != session.path:
+            self._memory_updates.pending.put_nowait(self.session)
+        self.session = session
         self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
@@ -201,9 +205,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._restore_context(turns)
         return turns
 
+    def start_memory_updates(self, on_update: Callable[[str], None]) -> None:
+        self._memory_updates = MemoryUpdates(self.session, self._adapter, on_update)
+
     async def extract_memories(self) -> ExtractionResult:
         self._require_idle("Wait for the active Turn to finish before extracting memories.")
         self._refresh_session()
+        if self._memory_updates is not None:
+            return await self._memory_updates.extract(self.session)
         return await extract_memories(self.session, self._adapter)
 
     def _restore_context(self, turns: list[SavedTurn]) -> None:
@@ -1046,6 +1055,8 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _close_resources(self) -> None:
         try:
+            if self._memory_updates is not None:
+                await self._memory_updates.aclose()
             for stream in tuple(self._streams):
                 await stream.aclose()
         finally:

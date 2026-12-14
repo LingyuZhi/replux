@@ -8,7 +8,7 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static
 
 from replux.llm import LLMClient, LLMError
-from replux.memories import read_memories
+from replux.memories import MemoryNote, read_memories
 from replux.sessions import Session, SessionChanged
 
 
@@ -54,7 +54,8 @@ class MemoryMenu(ModalScreen[None]):
         self.status = Static("", markup=False)
         self.body = Static("", markup=False)
         self.viewer = VerticalScroll(self.body)
-        self.actions = OptionList("Show file path", "Back", compact=True)
+        self.actions = OptionList("Show file path", "Clear memory", "Back", compact=True)
+        self.confirm = OptionList("Cancel", "Clear memory", compact=True)
         self.hint = Static("", classes="hint", markup=False)
 
     def compose(self) -> ComposeResult:
@@ -64,30 +65,41 @@ class MemoryMenu(ModalScreen[None]):
             yield self.status
             yield self.viewer
             yield self.actions
+            yield self.confirm
             yield self.hint
 
     def on_mount(self) -> None:
         self._show_menu()
 
+    def reload_memories(self) -> None:
+        if self.choices.display and not self.choices.disabled:
+            self._show_menu()
+        elif self.actions.display:
+            self.body.update(self.selected.text or "No memories yet.")
+
+    @property
+    def selected(self) -> MemoryNote:
+        index = self.choices.highlighted
+        assert index is not None
+        return read_memories(self.agent.session)[index]
+
     def _show_menu(self, message: str = "") -> None:
-        self.notes = read_memories(self.agent.session)
         self.heading.update("Memory")
-        self.viewer.display = self.actions.display = False
+        self.viewer.display = self.actions.display = self.confirm.display = False
         self.choices.display = True
         status = "\n".join(filter(None, (message, _usage_text(self.agent.session))))
         self.status.display = bool(status)
         self.status.update(status)
         index = self.choices.highlighted or 0
-        rows = [f"{note.name} · ~{note.tokens:,} / {note.limit:,} tokens" for note in self.notes]
+        rows = [f"{note.name} · ~{note.tokens:,} / {note.limit:,} tokens" for note in read_memories(self.agent.session)]
         self.choices.set_options([*rows, "Extract memories now"])
         self.choices.highlighted = index
         self.choices.focus()
         self.hint.update("↑/↓ select · Enter open · Esc back")
 
     def _show_note(self, *, path: bool = False) -> None:
-        index = self.choices.highlighted
-        assert index is not None
-        note = self.notes[index]
+        note = self.selected
+        self.confirm.display = False
         self.heading.update(note.name + (" · File path" if path else ""))
         self.body.update(str(note.path) if path else note.text or "No memories yet.")
         self.choices.display = False
@@ -105,15 +117,26 @@ class MemoryMenu(ModalScreen[None]):
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         if event.option_list is self.choices:
-            if event.option_index < len(self.notes):
+            if event.option_index < 2:
                 self._show_note()
             else:
                 self.choices.disabled = True
                 self.status.display = False
                 self.hint.update("Extracting memories… · Esc cancel")
                 self._extract()
+        elif event.option_list is self.confirm:
+            if event.option_index == 1:
+                self.selected.clear()
+            self._show_note()
         elif event.option_index == 0:
             self._show_note(path=True)
+        elif event.option_index == 1:
+            self.heading.update(f"Clear {self.selected.name}?")
+            self.viewer.display = self.actions.display = False
+            self.confirm.display = True
+            self.confirm.highlighted = 0
+            self.confirm.focus()
+            self.hint.update("↑/↓ select · Enter confirm · Esc cancel")
         else:
             self._show_menu()
 

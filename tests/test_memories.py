@@ -65,7 +65,10 @@ async def test_compaction_keeps_both_notes_once_and_resume_reads_the_latest_file
 
 async def test_menu_shows_disk_usage_markdown_and_full_paths_without_changing_the_prefix() -> None:
     config = provider_config()
-    transport = RecordingTransport([text_response("anthropic", "OK."), text_response("anthropic", "Ready.")])
+    transport = RecordingTransport([
+        text_response("anthropic", "OK."), text_response("anthropic", extraction(None, None)),
+        text_response("anthropic", "Ready."),
+    ])
     agent = create_agent(config, transport=transport)
     project = agent.session.path.parent.parent / "memories.md"
     user = Path.home() / ".replux/memories.md"
@@ -84,7 +87,7 @@ async def test_menu_shows_disk_usage_markdown_and_full_paths_without_changing_th
             assert sample in screen and "Show file path" in screen and "Back" in screen
             await pilot.press("enter")
             assert str(path) in "".join(screen_text(app).replace("│", "").split())
-            await pilot.press("escape", "down", "enter")
+            await pilot.press("escape", "end", "enter")
             assert "Extract memories now" in screen_text(app)
             await pilot.press("down")
         await pilot.press("escape")
@@ -103,7 +106,8 @@ async def test_menu_shows_disk_usage_markdown_and_full_paths_without_changing_th
         await pilot.press("enter")
         assert "User memory" in screen_text(app) and "2,000" in screen_text(app)
         await submit(app, pilot, "New task")
-    same, fresh = [json.loads(r.content)["messages"] for r in transport.requests]
+    same, memory, fresh = [json.loads(r.content)["messages"] for r in transport.requests]
+    assert "Same session" in str(memory)
     assert same[1:] == turn_input("Same session")
     assert fresh[1]["content"] == revised and fresh[2:] == turn_input("New task")
     assert user.read_text() == "文" * 2_001

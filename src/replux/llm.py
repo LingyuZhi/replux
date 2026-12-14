@@ -206,6 +206,9 @@ class LLMClient(ABC):
         """Update long-term notes from the active session's new exchanges."""
         raise NotImplementedError
 
+    def start_memory_updates(self, on_update: Callable[[str], None]) -> None:
+        """Start automatic extraction for the application and report any failure."""
+
     def start(self) -> None:
         """Start any background discovery once the event loop is running."""
 
