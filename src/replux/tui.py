@@ -7,6 +7,7 @@ import json
 from math import cos, tau
 from pathlib import Path
 from time import monotonic
+from typing import Literal
 
 from textual import work
 from textual.app import App, ComposeResult
@@ -20,12 +21,13 @@ from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 
+from replux.commands import CommandDispatcher, CommandParser, CommandResult, InvalidArguments, create_command_registry
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
     PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
     ToolStarted, TurnFinished, TurnReason,
 )
-from replux.llm import IncompleteReplyError, LLMClient
+from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
@@ -140,6 +142,38 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
             f"{recovery.unknown} unknown call{'s' if recovery.unknown != 1 else ''}"
         )
         await content.mount(Static(report, classes="turn-status", markup=False))
+
+
+class CommandPanel(ModalScreen[None]):
+    BINDINGS = [
+        Binding("escape", "close_panel", "Close", priority=True),
+        Binding("ctrl+c", "app.cancel_or_quit", "Cancel / Quit", priority=True),
+    ]
+    DEFAULT_CSS = """
+    CommandPanel { align: center middle; }
+    CommandPanel > Vertical {
+        width: 92%; max-width: 92; height: auto;
+        border: round #c6b8eb; background: $surface; padding: 0 1;
+    }
+    CommandPanel .heading { text-style: bold; color: #c6b8eb; }
+    CommandPanel VerticalScroll { height: auto; max-height: 70vh; scrollbar-size: 1 1; }
+    CommandPanel .hint { color: $text-muted; }
+    """
+
+    def __init__(self, title: str, content: str) -> None:
+        super().__init__()
+        self.heading = title
+        self.content = content
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static(self.heading, classes="heading", markup=False)
+            with VerticalScroll():
+                yield Static(self.content, markup=False)
+            yield Static("↑/↓ scroll · Esc close", classes="hint", markup=False)
+
+    def action_close_panel(self) -> None:
+        self.dismiss()
 
 
 class ReadOnlyHistory(ModalScreen[None]):
@@ -393,7 +427,7 @@ class TurnActivity(Horizontal):
         self.set_class(event.size.width < 100, "narrow")
 
     def update_budget(self, draft: str = "") -> None:
-        budget = self._agent.context_budget(draft)
+        budget = self._agent.context_budget(draft if CommandParser.parse(draft) is None else "")
         text = f"Context ~{_token_count(budget.input_tokens)} / {_token_count(budget.context_window)}"
         indicator = self.query_one("#context-budget", Static)
         if text != indicator.content:
@@ -513,6 +547,7 @@ class RepluxApp(App[None]):
     def __init__(self, agent: LLMClient, *, model: str) -> None:
         super().__init__()
         self._agent = agent
+        self._commands = CommandDispatcher(create_command_registry(), self, agent)
         self._model = model
         self._generating = False
         self._cancelling = False
@@ -566,7 +601,7 @@ class RepluxApp(App[None]):
 
     def on_key(self, event: Key) -> None:
         panel = self._permission_panel
-        if panel is None:
+        if panel is None or self.screen is not self.default_screen:
             return
         if self.focused is panel.choices and event.key == "pageup":
             self.query_one(TranscriptScroll).scroll_page_up()
@@ -597,141 +632,88 @@ class RepluxApp(App[None]):
             self.query_one("#prompt-entry").display = True
             self.query_one("#prompt", TextArea).focus()
 
-    def _mcp_report(self, command: str) -> str:
-        servers = self._agent.mcp_servers
-        parts = command.split(maxsplit=2)
-        if len(parts) == 1:
-            if not servers:
-                return "No MCP servers configured."
-            lines = []
-            for name, status in servers.items():
-                line = (
-                    f"{name} ({status.transport}) {status.state} · "
-                    f"{len(status.tools)} available, {len(status.loaded)} loaded"
-                )
-                if status.error:
-                    line += f" · {status.error}"
-                if status.tool_errors:
-                    line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
-                lines.append(line)
-            return "\n".join(lines)
-        if len(parts) != 3 or parts[1] not in {"tools", "reconnect"}:
-            return "Usage: /mcp, /mcp tools <server> or /mcp reconnect <server>"
-        name = parts[2]
-        if parts[1] == "reconnect":
-            try:
-                self._agent.reconnect_mcp(name)
-            except ValueError as error:
-                return str(error)
-            return f"Reconnecting to {name}…"
-        if name not in servers:
-            return f"Unknown MCP server: {name}"
-        status = servers[name]
-        if not status.tools and not status.tool_errors:
-            return f"{name} ({status.state}) · {status.error or 'No tools available.'}"
-        lines = [f"{name} tools"]
-        for tool in status.tools:
-            lines.append(f"  {tool} ({'loaded' if tool in status.loaded else 'not loaded'})")
-        lines.extend(f"  Skipped {reason}" for reason in status.tool_errors)
-        return "\n".join(lines)
+    @property
+    def is_busy(self) -> bool:
+        return self._generating or not self._agent.is_idle
 
     def action_submit_prompt(self) -> None:
-        prompt = self.query_one("#prompt", TextArea)
-        user_input = prompt.text
-        command = user_input.strip()
-        if command in {"/memory", "/session"}:
-            if self._generating or not self._agent.is_idle:
-                self.notify(f"Wait for the active Turn to finish before using {command}.", severity="warning")
-                return
-            prompt.clear()
-            if command == "/memory":
-                self.push_screen(MemoryMenu(self._agent))
-            else:
-                self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
-            return
-        if command in {"/plan", "/work"}:
-            if self._generating or not self._agent.is_idle:
-                self.notify("Cancel the active Turn and wait for cleanup before switching modes.", severity="warning")
-                return
-            try:
-                self._agent.switch_mode("plan" if command == "/plan" else "work")
-            except SessionChanged as error:
-                self.notify(str(error), severity="warning")
-                return
-            prompt.clear()
-            self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
-            if self._agent.mode == "work":
-                self.notify("Work Mode. Submit a new task to implement changes.")
-            return
-        parts = command.split()
-        if parts and parts[0] == "/mcp":
-            if self._generating or not self._agent.is_idle:
-                self.notify("Cancel the active Turn and wait for cleanup before using /mcp.", severity="warning")
-                return
-            prompt.clear()
+        self._commands.dispatch(self.query_one("#prompt", TextArea).text)
+
+    def command_warning(self, message: str) -> None:
+        self.notify(message, severity="warning", markup=False)
+
+    def show_result(self, result: CommandResult) -> None:
+        if not result.keep_draft:
+            self.query_one("#prompt", TextArea).clear()
+        if result.panel_title is not None:
+            self.push_screen(CommandPanel(result.panel_title, result.content))
+        else:
             self._follow_transcript()
-            self.query_one("#transcript-content", Vertical).mount(
-                Static(self._mcp_report(command), classes="message", markup=False),
+            self.query_one("#transcript-content", Vertical).mount(Static(result.content, classes="message", markup=False))
+
+    def open_menu(self, menu: Literal["memory", "session"]) -> None:
+        self.query_one("#prompt", TextArea).clear()
+        if menu == "memory":
+            self.push_screen(MemoryMenu(self._agent))
+        else:
+            self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
+
+    def switch_agent_mode(self, mode: AgentMode) -> None:
+        try:
+            self._agent.switch_mode(mode)
+        except SessionChanged as error:
+            self.command_warning(str(error))
+            return
+        self.query_one("#prompt", TextArea).clear()
+        self.query_one("#mode", Static).update(f"{self._agent.mode.title()} Mode")
+        if self._agent.mode == "work":
+            self.notify("Work Mode. Submit a new task to implement changes.")
+
+    def permission_command(self, arguments: str) -> None:
+        prompt = self.query_one("#prompt", TextArea)
+        parts = arguments.split()
+        if not parts:
+            prompt.clear()
+            self.notify(
+                f"Permission mode: {self._agent.permission_mode}. "
+                f"Available modes: {', '.join(PERMISSION_MODES)}.",
+                markup=False,
             )
             return
-        if parts and parts[0] == "/permission":
-            if self._generating or not self._agent.is_idle:
-                self.notify(
-                    "Cancel the active Turn and wait for cleanup before switching permission modes.",
-                    severity="warning",
-                    markup=False,
-                )
+        if len(parts) != 1:
+            raise InvalidArguments
+        try:
+            target = validate_permission_mode(parts[0])
+        except ValueError:
+            self.notify(
+                f"Unknown permission mode: {parts[0]}. "
+                f"Available modes: {', '.join(PERMISSION_MODES)}.",
+                severity="error",
+                markup=False,
+            )
+            return
+        self._agent.switch_permission_mode(target)
+        prompt.clear()
+        self.query_one(TurnActivity).set_permission_mode(self._agent.permission_mode)
+        if self._agent.permission_mode == "bypassPermissions":
+            self.command_warning(
+                "Permission mode set to bypassPermissions. Prompts are bypassed; dangerous commands remain blocked."
+            )
+        else:
+            self.notify(f"Permission mode set to {self._agent.permission_mode}.", markup=False)
+
+    def submit_task(self, text: str, *, compact: bool = False) -> None:
+        prompt = self.query_one("#prompt", TextArea)
+        if compact and self.is_busy:
+            if self._cancelling or self._agent.is_idle:
                 return
-            if len(parts) == 1:
-                prompt.clear()
-                self.notify(
-                    f"Permission mode: {self._agent.permission_mode}. "
-                    f"Available modes: {', '.join(PERMISSION_MODES)}.",
-                    markup=False,
-                )
-                return
-            if len(parts) != 2:
-                self.notify(
-                    f"Usage: /permission [{'|'.join(PERMISSION_MODES)}]",
-                    severity="warning",
-                    markup=False,
-                )
-                return
-            try:
-                target = validate_permission_mode(parts[1])
-            except ValueError:
-                self.notify(
-                    f"Unknown permission mode: {parts[1]}. "
-                    f"Available modes: {', '.join(PERMISSION_MODES)}.",
-                    severity="error",
-                    markup=False,
-                )
-                return
-            self._agent.switch_permission_mode(target)
             prompt.clear()
-            self.query_one(TurnActivity).set_permission_mode(self._agent.permission_mode)
-            if self._agent.permission_mode == "bypassPermissions":
-                self.notify(
-                    "Permission mode set to bypassPermissions. Prompts are bypassed; dangerous commands remain blocked.",
-                    severity="warning",
-                    markup=False,
-                )
+            if self._agent.queue_compaction(text):
+                self._compaction_queued = True
+                self.query_one(TurnActivity).show_action("Compaction queued…")
             else:
-                self.notify(f"Permission mode set to {self._agent.permission_mode}.", markup=False)
-            return
-        if not parts or self._cancelling:
-            return
-        compact = parts[0] == "/compact"
-        text = command.removeprefix("/compact").strip() if compact else user_input
-        if self._generating or not self._agent.is_idle:
-            if compact and not self._agent.is_idle:
-                prompt.clear()
-                if self._agent.queue_compaction(text):
-                    self._compaction_queued = True
-                    self.query_one(TurnActivity).show_action("Compaction queued…")
-                else:
-                    status = "queued" if self._compaction_queued else "in progress"
-                    self.notify(f"Compaction already {status}.")
+                status = "queued" if self._compaction_queued else "in progress"
+                self.notify(f"Compaction already {status}.")
             return
         self._generating = True
         prompt.clear()

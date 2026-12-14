@@ -1,0 +1,249 @@
+"""User commands submitted from the prompt."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+import re
+from typing import Literal, Protocol
+
+from replux.llm import AgentMode, LLMClient
+from replux.permissions import PERMISSION_MODES
+
+
+@dataclass(frozen=True)
+class ParsedCommand:
+    raw: str
+    name: str
+    arguments: str
+
+
+class CommandParser:
+    @staticmethod
+    def parse(text: str) -> ParsedCommand | None:
+        if not text.startswith("/"):
+            return None
+        if text.rstrip() == "/":
+            return ParsedCommand(text, "help", "")
+        match = re.match(r"/([\w-]+)(?=\s|$)", text)
+        if match is None:
+            return None
+        arguments = text[match.end():].lstrip(" \t").removeprefix("\n")
+        return ParsedCommand(text, match[1], arguments)
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    """Local output goes to the Transcript unless it has a temporary panel title."""
+
+    content: str
+    panel_title: str | None = None
+    keep_draft: bool = False
+
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    description: str
+    usage: str
+    type: Literal["local", "local.ui", "prompt"]
+    handler: Callable[["CommandContext"], CommandResult | None]
+    aliases: tuple[str, ...] = ()
+    argument_hint: str = ""
+    hidden: bool = False
+    candidates: tuple[str, ...] | Callable[["CommandContext"], tuple[str, ...]] = ()
+    allow_while_busy: bool = False
+
+
+class CommandRegistry:
+    """Names and aliases share a single case-insensitive namespace."""
+
+    def __init__(self) -> None:
+        self._commands: list[Command] = []
+        self._names: dict[str, Command] = {}
+
+    def register(self, command: Command) -> None:
+        names: dict[str, Command] = {}
+        for name in (command.name, *command.aliases):
+            key = name.casefold()
+            if key in self._names or key in names:
+                raise ValueError(f"Duplicate command name or alias: /{name}")
+            names[key] = command
+        self._names.update(names)
+        self._commands.append(command)
+
+    def get(self, name: str) -> Command | None:
+        return self._names.get(name.casefold())
+
+    def complete(self, prefix: str = "") -> list[Command]:
+        """List visible commands, preferring exact matches, then names, then aliases."""
+        prefix = prefix.casefold()
+        exact = self.get(prefix)
+        matches: list[Command] = []
+        aliases = []
+        for command in self._commands:
+            if command.hidden:
+                continue
+            if command is exact:
+                matches.insert(0, command)
+            elif command.name.casefold().startswith(prefix):
+                matches.append(command)
+            elif any(alias.casefold().startswith(prefix) for alias in command.aliases):
+                aliases.append(command)
+        return matches + aliases
+
+
+class UIController(Protocol):
+    @property
+    def is_busy(self) -> bool: ...
+
+    def command_warning(self, message: str) -> None: ...
+    def show_result(self, result: CommandResult) -> None: ...
+    def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
+    def switch_agent_mode(self, mode: AgentMode) -> None: ...
+    def permission_command(self, arguments: str) -> None: ...
+    def submit_task(self, text: str, *, compact: bool = False) -> None: ...
+
+
+@dataclass(frozen=True)
+class CommandContext:
+    input: ParsedCommand
+    registry: CommandRegistry
+    ui: UIController
+    agent: LLMClient
+
+
+class InvalidArguments(ValueError):
+    """Show the command's usage and leave the input in place."""
+
+
+class CommandDispatcher:
+    def __init__(self, registry: CommandRegistry, ui: UIController, agent: LLMClient) -> None:
+        self.registry = registry
+        self.ui = ui
+        self.agent = agent
+
+    def dispatch(self, text: str) -> None:
+        parsed = CommandParser.parse(text)
+        if parsed is None:
+            if text.strip() and not self.ui.is_busy:
+                self.ui.submit_task(text)
+            return
+        command = self.registry.get(parsed.name)
+        if command is None:
+            self.ui.command_warning(f"Unknown command: /{parsed.name}. Try /help.")
+            return
+        if not command.allow_while_busy and self.ui.is_busy:
+            self.ui.command_warning(f"Cancel the active Turn and wait for cleanup before using /{command.name}.")
+            return
+        try:
+            if parsed.arguments.strip() and not command.argument_hint:
+                raise InvalidArguments
+            result = command.handler(CommandContext(parsed, self.registry, self.ui, self.agent))
+        except InvalidArguments:
+            self.ui.command_warning(f"Usage: {command.usage}")
+            return
+        if command.type == "local":
+            assert result is not None
+            self.ui.show_result(result)
+
+
+def _help(context: CommandContext) -> CommandResult:
+    lines = ["Commands"]
+    for command in context.registry.complete():
+        aliases = ", ".join(f"/{alias}" for alias in command.aliases)
+        usage = command.usage + (f" ({aliases})" if aliases else "")
+        lines.append(usage if command.allow_while_busy else f"{usage} · idle only")
+        lines.append(f"  {command.description}")
+        if command.argument_hint:
+            lines.append(f"  {command.argument_hint}")
+    lines.extend((
+        "",
+        "Keyboard shortcuts",
+        "  Enter               Submit a message or command",
+        "  Ctrl+J              Insert a new line",
+        "  Tab / Shift+Tab     Move focus",
+        "  PageUp / PageDown   Scroll the focused view",
+        "  Home / End          Jump to the top or bottom",
+        "  Esc                 Close this panel",
+        "  Ctrl+C              Cancel the Turn or quit when idle",
+    ))
+    return CommandResult("\n".join(lines), panel_title="Help")
+
+
+def _mcp(context: CommandContext) -> CommandResult:
+    servers = context.agent.mcp_servers
+    parts = context.input.arguments.rstrip().split(maxsplit=1)
+    if not parts:
+        if not servers:
+            return CommandResult("No MCP servers configured.")
+        lines = []
+        for name, status in servers.items():
+            line = (
+                f"{name} ({status.transport}) {status.state} · "
+                f"{len(status.tools)} available, {len(status.loaded)} loaded"
+            )
+            if status.error:
+                line += f" · {status.error}"
+            if status.tool_errors:
+                line += f" · {len(status.tool_errors)} skipped (see /mcp tools {name})"
+            lines.append(line)
+        return CommandResult("\n".join(lines))
+    if len(parts) != 2 or parts[0] not in {"tools", "reconnect"}:
+        raise InvalidArguments
+    name = parts[1]
+    if parts[0] == "reconnect":
+        try:
+            context.agent.reconnect_mcp(name)
+        except ValueError as error:
+            return CommandResult(str(error), keep_draft=True)
+        return CommandResult(f"Reconnecting to {name}…")
+    if name not in servers:
+        return CommandResult(f"Unknown MCP server: {name}", keep_draft=True)
+    status = servers[name]
+    if not status.tools and not status.tool_errors:
+        return CommandResult(f"{name} ({status.state}) · {status.error or 'No tools available.'}")
+    lines = [f"{name} tools"]
+    for tool in status.tools:
+        lines.append(f"  {tool} ({'loaded' if tool in status.loaded else 'not loaded'})")
+    lines.extend(f"  Skipped {reason}" for reason in status.tool_errors)
+    return CommandResult("\n".join(lines))
+
+
+def create_command_registry() -> CommandRegistry:
+    registry = CommandRegistry()
+    registry.register(Command(
+        name="help", aliases=("h",), description="Show commands and keyboard shortcuts.", usage="/help",
+        type="local", handler=_help, allow_while_busy=True,
+    ))
+    registry.register(Command(
+        name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan",
+        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("plan"),
+    ))
+    registry.register(Command(
+        name="work", description="Switch to Work Mode.", usage="/work",
+        type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("work"),
+    ))
+    registry.register(Command(
+        name="compact", description="Summarize older context and keep the Transcript.", usage="/compact [focus]",
+        argument_hint="Describe what to keep. Can be queued once during a Turn.", type="prompt", allow_while_busy=True,
+        handler=lambda ctx: ctx.ui.submit_task(ctx.input.arguments, compact=True),
+    ))
+    registry.register(Command(
+        name="session", description="Open the session menu.", usage="/session",
+        type="local.ui", handler=lambda ctx: ctx.ui.open_menu("session"),
+    ))
+    registry.register(Command(
+        name="memory", description="View and manage project and user memories.", usage="/memory",
+        type="local.ui", handler=lambda ctx: ctx.ui.open_menu("memory"),
+    ))
+    registry.register(Command(
+        name="permission", description="Show or change the permission mode.", usage="/permission [mode]",
+        argument_hint=", ".join(PERMISSION_MODES), candidates=PERMISSION_MODES,
+        type="local.ui", handler=lambda ctx: ctx.ui.permission_command(ctx.input.arguments),
+    ))
+    registry.register(Command(
+        name="mcp", description="Show MCP server status, list tools or reconnect.",
+        usage="/mcp [tools <server> | reconnect <server>]", argument_hint="Use the server name shown by /mcp.",
+        candidates=("tools", "reconnect"),
+        type="local", handler=_mcp,
+    ))
+    return registry

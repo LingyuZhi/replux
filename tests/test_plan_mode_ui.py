@@ -119,7 +119,7 @@ async def test_tui_plan_explores_refuses_writes_and_continues_clarification_befo
         assert agent.mode == "plan" and len(transport.requests) == 4
         assert len(app.query(".user-message")) == 2
         assert not (tmp_path / "saved.txt").exists()
-        prompt.text = " /work "
+        prompt.text = "/work "
         await pilot.press("enter")
         await pilot.pause()
         assert app.query_one("#mode", Static).content == "Work Mode"
