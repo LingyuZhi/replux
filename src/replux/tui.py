@@ -445,10 +445,11 @@ class Composer(Vertical):
         self._set_width(event.size.width)
 
     def _set_width(self, width: int) -> None:
+        self.set_class(width < 72, "narrow")
         self.set_class(width >= 108, "wide")
-        narrow = width < 72
-        if narrow != self.has_class("narrow"):
-            self.set_class(narrow, "narrow")
+        compact = width < 88
+        if compact != self.has_class("compact"):
+            self.set_class(compact, "compact")
             if self._budget is not None:
                 self._show_token_counts(self._budget)
 
@@ -466,7 +467,7 @@ class Composer(Vertical):
     def _show_token_counts(self, budget: ContextBudget) -> None:
         label = "Context"
         if budget.should_compact:
-            label = "High" if self.has_class("narrow") else "High context"
+            label = "High" if self.has_class("compact") else "High context"
         indicator = self.query_one("#context-budget", Static)
         indicator.update(f"{label} ~{_token_count(budget.input_tokens)} / {_token_count(budget.context_window)}")
         indicator.set_class(budget.should_compact, "warning")
@@ -547,10 +548,10 @@ class RepluxApp(App[None]):
     #statusline #current-model { width: 1fr; text-overflow: ellipsis; }
     #context-bar { display: none; margin-left: 2; }
     #composer.wide #context-bar { display: block; }
-    #composer.narrow #statusline { padding: 0 1; }
+    #composer.compact #statusline { padding: 0 1 0 0; }
+    #composer.compact #statusline Static { margin-left: 1; }
     #composer.narrow #current-model, #composer.narrow #commands-hint { display: none; }
-    #composer.narrow #permission-mode { margin-left: 1; }
-    #composer.narrow #context-budget { width: 1fr; text-align: right; margin-left: 1; }
+    #composer.narrow #context-budget { width: 1fr; text-align: right; }
     #statusline .warning { color: $warning; text-style: bold; }
     #transcript { height: 1fr; padding: 0 2 1 2; }
     #transcript-content { height: auto; min-height: 100%; }

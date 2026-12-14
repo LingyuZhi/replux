@@ -60,20 +60,23 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
         assert "High" not in screen_lines(app)[-1] and not transport.requests
 
 
-async def test_narrow_statusline_preserves_the_window_unit_when_both_counts_have_decimals() -> None:
+async def test_resizing_keeps_both_warnings_and_the_complete_context_window() -> None:
     events = reply_events()
     events[0]["message"]["usage"].update(input_tokens=105_000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
-    config = replace(provider_config(), context_window=131_072)
+    config = replace(provider_config(), context_window=131_072, model="nova-code")
     agent = create_agent(config, transport=RecordingTransport(ControlledSSE(events)), permission_mode="bypassPermissions")
     app = RepluxApp(agent, model=config.model)
     async with app.run_test(size=(120, 24)) as pilot:
         await pilot.press("h", "i", "enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
-        await pilot.resize_terminal(56, 24)
-        await pilot.pause()
-        line = screen_lines(app)[-1]
-        for item in ("Work Mode", "bypassPermissions", "High", "~105.", "131.1k"):
-            assert item in line
+        for width in (56, 74, 80, 120):
+            await pilot.resize_terminal(width, 24)
+            await pilot.pause()
+            line = screen_lines(app)[-1]
+            for item in ("Work Mode", "bypassPermissions", "High", "~105.", "131.1k"):
+                assert item in line
+            if width != 56:
+                assert config.model in line and "/ commands" in line
 
 
 @pytest.mark.parametrize("protocol,width", [("anthropic", 80), ("openai", 120)])
