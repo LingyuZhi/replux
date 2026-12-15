@@ -79,7 +79,6 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
         "For a necessary extra check or test, submit one supported command with a purpose for one-time approval. "
         "Tests and scripts may write caches or other files. Source changes, dependency installation and implementation "
         "require Work Mode. If refused, use another read operation or explain what remains unverified. "
-        "Ask clarification questions in ordinary replies. "
         "Deliver a formal plan as Markdown inside one non-empty <plan>...</plan> block with the goal, implementation "
         "steps, and validation. Wait for the user to switch with /work and submit an implementation task."
     ),
@@ -87,7 +86,13 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
 
 
 def mode_reminder(mode: AgentMode) -> str:
-    return f"<system-reminder>\n{_MODE_INSTRUCTIONS[mode]}\n</system-reminder>"
+    return (
+        f"<system-reminder>\n{_MODE_INSTRUCTIONS[mode]}\n"
+        "Investigate first. Use request_user_input alone for important choices you cannot resolve from the project. "
+        "Group independent questions and wait for answers before asking dependent ones. "
+        "Answers do not authorize tool calls. Ordinary clarification can use a Reply.\n"
+        "</system-reminder>"
+    )
 
 
 class APIPayload(TypedDict, Generic[ContextItem]):

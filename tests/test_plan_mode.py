@@ -95,7 +95,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     work_tools = bodies[0]["tools"]
     plan_tools = bodies[1]["tools"]
     assert {tool["name"] for tool in plan_tools} == {
-        "read_file", "find_files", "search_content", "run_command", "compact_context",
+        "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
     }
     command = next(tool for tool in plan_tools if tool["name"] == "run_command")
     for instructions in (plan_reminder["content"], command["description"]):

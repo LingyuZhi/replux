@@ -12,6 +12,7 @@ Run both commands from the checkout containing this script, with Git, Bash and r
 Both runs use ~/.replux/config.yaml by default. Pass --config to select another file.
 run.json records the conditions. Compare matching SCENARIO.TURN.json files for
 ordered events, per-Step cache reads (null means unreported), and the file diff.
+The fixed scenarios skip structured questions and record the unanswered results.
 Review the first Plan Mode Turn, then press Enter to submit the Work Mode task.
 A failed model request ends the run after its Turn record is saved.
 """
@@ -29,7 +30,7 @@ from tempfile import TemporaryDirectory
 
 from replux.agent import MAX_PARALLEL_READS, MAX_STEPS, create_agent
 from replux.config import ProviderConfig, load_config
-from replux.events import AgentFailed, PlanCompleted, ReplyCompleted, TextDelta, ThinkingDelta
+from replux.events import AgentFailed, PlanCompleted, ReplyCompleted, TextDelta, ThinkingDelta, ToolStarted
 from replux.llm import AgentMode, LLMClient
 
 
@@ -77,6 +78,13 @@ async def record_turn(agent: LLMClient, task: str, workspace: Path, destination:
                 fields = {
                     "turn_id": event.turn_id, "step": event.step, "error": str(failure), "status_code": failure.status_code,
                 }
+            elif isinstance(event, ToolStarted) and event.name == "request_user_input":
+                # Baseline checkouts may predate interactive tools.
+                from replux.events import UserInputRequested
+
+                assert isinstance(event, UserInputRequested)
+                fields = {key: value for key, value in vars(event).items() if key != "request"}
+                event.request.skip()
             else:
                 fields = asdict(event)
             records.append({"event": type(event).__name__, **fields})

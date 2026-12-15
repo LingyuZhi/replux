@@ -28,13 +28,14 @@ from replux.context_budget import ContextBudget
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
     PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
-    ToolStarted, TurnFinished, TurnReason,
+    ToolStarted, TurnFinished, TurnReason, UserInputRequested,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
 from replux.permissions import PermissionMode
 from replux.plan import PlanDelivery, parse_plan
+from replux.question_panel import QuestionPanel
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
 from replux.session_history import Recovery
@@ -62,6 +63,7 @@ _TOOL_ACTIONS = {
     "edit_file": ("Edit", "Editing…"), "find_files": ("Find", "Finding…"),
     "search_content": ("Search", "Searching…"), "run_command": ("Run", "Running…"),
     "compact_context": ("Request compaction", "Requesting compaction…"),
+    "request_user_input": ("Questions", "Waiting for answers…"),
 }
 
 
@@ -297,7 +299,12 @@ class ToolCallView(Vertical):
         self.set_class(result.status == "error", "failed")
         self._update_title(result)
         self.query_one(".tool-status", Static).update(status)
-        self.query_one(".tool-preview", Static).update(f"└ {_tool_summary(self._tool_name, result)}")
+        preview = self.query_one(".tool-preview", Static)
+        if self._tool_name == "request_user_input" and duration_seconds is not None:
+            preview.add_class("questions")
+            preview.update(_question_summary(self._arguments, result))
+        else:
+            preview.update(f"└ {_tool_summary(self._tool_name, result)}")
         metadata = f"Tool: {self._tool_name}\nStatus: {status} ({result.status})"
         if result.error_code is not None:
             metadata += f"\nError code: {result.error_code}"
@@ -336,6 +343,20 @@ def _tool_title(name: str, arguments: str, result: ToolResult | None = None, *, 
     if key != "path" and isinstance(scope, str):
         title += f" in {scope}"
     return " ".join(title.split())
+
+
+def _question_summary(arguments: str, result: ToolResult) -> str:
+    data = result.details.get("data")
+    if isinstance(data, dict):
+        lines: list[str] = []
+        for row in data["answers"]:
+            lines.extend((row["question"], f"  › {row['answer']}"))
+            if row["note"]:
+                lines.append(f"  Note: {row['note']}")
+    else:
+        lines = [item["question"] for item in json.loads(arguments)["questions"]]
+        lines.append(result.output)
+    return "\n".join(lines)
 
 
 def _tool_summary(name: str, result: ToolResult) -> str:
@@ -616,6 +637,7 @@ class RepluxApp(App[None]):
     .tool-status { width: auto; color: $text-muted; }
     .tool-arrow { width: 2; margin-left: 1; color: $text-muted; }
     .tool-preview { height: 1; margin-left: 2; text-wrap: nowrap; text-overflow: ellipsis; }
+    .tool-preview.questions { height: auto; text-wrap: wrap; }
     .tool-preview, .tool-details { color: $text-muted; }
     .tool-details { display: none; height: auto; margin-left: 2; }
     .tool-call.failed .tool-status, .tool-call.failed .tool-preview { color: $error; }
@@ -632,7 +654,7 @@ class RepluxApp(App[None]):
         self._cancelling = False
         self._manual_compaction: Literal["queued", "running", "finished"] | None = None
         self._activity_task: asyncio.Task[None] | None = None
-        self._permission_panel: PermissionPanel | None = None
+        self._panel: PermissionPanel | QuestionPanel | None = None
 
     def compose(self) -> ComposeResult:
         yield self._composer
@@ -676,12 +698,17 @@ class RepluxApp(App[None]):
             self._composer.update_budget(event.text_area.text)
 
     def on_key(self, event: Key) -> None:
-        if self.screen is not self.default_screen:
+        panel = self._panel
+        if self.screen is not self.default_screen or panel is None:
             return
-        panel = self._permission_panel
-        if panel is None:
-            return
-        if self.focused is panel.choices and event.key == "pageup":
+        if isinstance(panel, QuestionPanel):
+            if event.key == "tab" and self.focused is self._composer.prompt:
+                self._focus_questions(panel)
+            elif event.key == "escape":
+                panel.request.skip()
+            else:
+                return
+        elif self.focused is panel.choices and event.key == "pageup":
             self.query_one(TranscriptScroll).scroll_page_up()
         elif self.focused is panel.choices and event.key == "pagedown":
             self.query_one(TranscriptScroll).scroll_page_down()
@@ -696,19 +723,26 @@ class RepluxApp(App[None]):
         event.prevent_default()
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        panel = self._permission_panel
-        if panel is not None and event.option_list is panel.choices:
+        panel = self._panel
+        if isinstance(panel, PermissionPanel) and event.option_list is panel.choices:
             request = panel.request
             self._agent.resolve_permission(request.request_id, request.allowed_decisions[event.option_index])
-            self._dismiss_permission()
-            self._show_activity("Working…")
+            self._dismiss_panel()
+            self._show_activity()
 
-    def _dismiss_permission(self) -> None:
-        if self._permission_panel is not None:
-            self._permission_panel.remove()
-            self._permission_panel = None
+    def _focus_questions(self, panel: QuestionPanel) -> None:
+        self._composer.prompt.menu.display = False
+        self.query_one("#prompt-entry").display = False
+        panel.display = True
+        panel.show_question(0)
+        self._show_activity()
+
+    def _dismiss_panel(self) -> None:
+        if self._panel is not None:
+            self._panel.remove()
+            self._panel = None
             self.query_one("#prompt-entry").display = True
-            self.query_one("#prompt", TextArea).focus()
+            self._composer.prompt.focus()
 
     @property
     def is_busy(self) -> bool:
@@ -783,7 +817,7 @@ class RepluxApp(App[None]):
             self.notify("Compaction already in progress.")
         else:
             self._manual_compaction = "queued"
-            self._composer.show_action("Compaction queued…")
+            self._show_activity()
 
     def submit_task(self, text: str, *, compact: bool = False) -> None:
         prompt = self.query_one("#prompt", TextArea)
@@ -821,7 +855,7 @@ class RepluxApp(App[None]):
             self._cancelling = True
             self._composer.show_cancellation()
             self._agent.cancel()
-            self._dismiss_permission()
+            self._dismiss_panel()
 
     def _follow_transcript(self) -> None:
         transcript = self.query_one("#transcript", VerticalScroll)
@@ -829,11 +863,16 @@ class RepluxApp(App[None]):
             # Scrolling past the bottom can release Textual's anchor as well.
             transcript.anchor()
 
-    def _show_activity(self, action: str | ToolCallView) -> None:
-        if not self._cancelling and self._permission_panel is None:
+    def _show_activity(self, action: str | ToolCallView = "Working…") -> None:
+        if self._cancelling or isinstance(self._panel, PermissionPanel):
+            return
+        if isinstance(self._panel, QuestionPanel):
+            action = "Waiting for answers…" if self._panel.display else "Tab to answer questions"
             if self._manual_compaction == "queued":
-                action = "Compaction queued…"
-            self._composer.show_action(action)
+                action += " · Compaction queued…"
+        elif self._manual_compaction == "queued":
+            action = "Compaction queued…"
+        self._composer.show_action(action)
 
     @work(name="request", description="Show Agent activity")
     async def _run_request(self, text: str, draft: str, *, compact: bool = False) -> None:
@@ -860,7 +899,7 @@ class RepluxApp(App[None]):
             self._cancelling = False
             self._manual_compaction = None
             if self.is_running:
-                self._dismiss_permission()
+                self._dismiss_panel()
                 self._composer.stop()
                 self._composer.update_budget(self.query_one("#prompt", TextArea).text)
 
@@ -984,10 +1023,21 @@ class RepluxApp(App[None]):
                     thinking.update(thinking_text)
             elif isinstance(event, PermissionRequested):
                 if not self._cancelling:
-                    panel = self._permission_panel = PermissionPanel(event)
+                    panel = self._panel = PermissionPanel(event)
                     await self._composer.show_permission_request(panel)
-                    if self._permission_panel is panel:
+                    if self._panel is panel:
                         panel.choices.focus()
+            elif isinstance(event, UserInputRequested):
+                await update_reply(complete=True)
+                if not self._cancelling:
+                    questions = self._panel = QuestionPanel(event.request)
+                    questions.display = False
+                    await self._composer.mount(questions, before="#statusline")
+                    if self._panel is questions:
+                        if self._composer.prompt.text:
+                            self._show_activity()
+                        else:
+                            self._focus_questions(questions)
             elif isinstance(event, ToolStarted):
                 await update_reply(complete=True)
                 view = ToolCallView(event.name, event.arguments)
@@ -997,6 +1047,8 @@ class RepluxApp(App[None]):
                 reply = None
                 text = ""
             elif isinstance(event, ToolFinished):
+                if isinstance(self._panel, QuestionPanel):
+                    self._dismiss_panel()
                 await update_reply(complete=True)
                 key = (event.turn_id, event.step, event.call_id)
                 finished = running_tools.pop(key, None)

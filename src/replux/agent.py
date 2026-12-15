@@ -24,7 +24,7 @@ from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
-    RequestUsage, ThinkingDelta, TurnFinished, TurnReason, UserMessageAccepted,
+    RequestUsage, ThinkingDelta, TurnFinished, TurnReason, UserInputRequested, UserMessageAccepted,
 )
 from replux.instructions import load_instructions
 from replux.llm import (
@@ -41,7 +41,8 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
-from replux.tools.base import RegisteredTool
+from replux.tools.base import RegisteredTool, error_result
+from replux.tools.request_user_input import UserInput
 from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction
@@ -785,7 +786,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         # delivery was blocked. Preserve those events after joining them.
                         while pending:
                             tool_event = pending.popleft()
-                            if isinstance(tool_event, PermissionRequested):
+                            if isinstance(tool_event, (PermissionRequested, UserInputRequested)):
                                 continue
                             if isinstance(tool_event, ToolFinished):
                                 shown.add(tool_event.call_id)
@@ -942,6 +943,16 @@ class Agent(LLMClient, Generic[ContextItem]):
         classifier: AutoClassifier,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
+        interactive = next((call.name for call in calls
+                            if call.name in offered and offered[call.name].category == "interactive"), None)
+        if interactive and len(calls) > 1:
+            for call in calls:
+                yield batch.record(call, error_result(
+                    "exclusive_tool_batch",
+                    f"{call.name} was not run. Call {interactive} alone, once per Step.",
+                ))
+            return
+
         ready = asyncio.Event()
         owner = asyncio.current_task()
         assert owner is not None
@@ -959,7 +970,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 )
                 if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
-                if not isinstance(prepared, ToolResult):
+                if not isinstance(prepared, ToolResult) and prepared.category != "interactive":
                     awaiting_permission = True
                     rules_version = self._rules_version
                     decision = await self._check_permission(prepared, owner, classifier)
@@ -987,7 +998,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 result = prepared
             else:
                 started = time.monotonic()
-                pending.append(ToolStarted(call.id, call.name, summary, call.arguments))
+                if isinstance(prepared.execute, UserInput):
+                    pending.append(UserInputRequested(call.id, call.name, summary, call.arguments, prepared.execute))
+                else:
+                    pending.append(ToolStarted(call.id, call.name, summary, call.arguments))
                 ready.set()
                 try:
                     result = await prepared.execute()

@@ -17,7 +17,7 @@ from replux.tools.image import ToolImage
 from replux.tools.session import SessionDirectory
 
 
-ToolCategory = Literal["read", "write", "execute"]
+ToolCategory = Literal["read", "write", "execute", "interactive"]
 ToolStatus = Literal["success", "error", "cancelled", "skipped", "unknown"]
 
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
@@ -160,7 +160,7 @@ class RegisteredTool(ABC):
 
     @property
     def plan_allowed(self) -> bool:
-        return self.category == "read"
+        return self.category in {"read", "interactive"}
 
     def plan_denied(self) -> ToolResult:
         return error_result(
@@ -173,7 +173,7 @@ class RegisteredTool(ABC):
 Params = TypeVar("Params", bound=BaseModel)
 
 
-class Tool(RegisteredTool, Generic[Params]):
+class BuiltinTool(RegisteredTool, Generic[Params]):
     """A built-in tool with a strict Pydantic parameter model."""
 
     description: str
@@ -201,12 +201,21 @@ class Tool(RegisteredTool, Generic[Params]):
             return error_result("invalid_arguments", f"Invalid arguments for {self.name}: {problems}.")
         if read_only and not self.plan_allowed:
             return self.plan_denied()
-        call = PreparedToolCall(self.name, params.model_dump(), self.category, partial(self.execute, params))
+        call = PreparedToolCall(self.name, params.model_dump(), self.category, self.bind(params))
         return await self.prepare_plan(params, call) if read_only else call
+
+    @abstractmethod
+    def bind(self, params: Params) -> Callable[[], Awaitable[ToolResult]]:
+        """Create the operation for this call without starting it."""
 
     async def prepare_plan(self, params: Params, call: PreparedToolCall) -> PreparedToolCall | ToolResult:
         """Apply Plan Mode constraints before checking permissions."""
         return call
+
+
+class Tool(BuiltinTool[Params]):
+    def bind(self, params: Params) -> Callable[[], Awaitable[ToolResult]]:
+        return partial(self.execute, params)
 
     @abstractmethod
     async def execute(self, params: Params) -> ToolResult:
@@ -295,7 +304,11 @@ class ToolRegistry:
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""
         prepared = await self.prepare(name, arguments)
-        return prepared if isinstance(prepared, ToolResult) else await prepared.execute()
+        if isinstance(prepared, ToolResult):
+            return prepared
+        if prepared.category == "interactive":
+            raise RuntimeError(f"{name} requires a Turn to receive user input.")
+        return await prepared.execute()
 
 
 def summarize_arguments(arguments: str, *, width: int = 100) -> str:

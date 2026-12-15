@@ -6,6 +6,7 @@ from typing import Literal, TYPE_CHECKING
 from replux.permissions.types import PermissionResolution
 from replux.tools import ToolResult
 from replux.tools.base import PlanVerification
+from replux.tools.request_user_input import UserInput
 
 if TYPE_CHECKING:
     from replux.llm import LLMError
@@ -103,6 +104,13 @@ class ToolStarted(EventLocation):
     name: str
     summary: str
     arguments: str
+
+
+@dataclass(frozen=True)
+class UserInputRequested(ToolStarted):
+    """Submit all answers or skip this call to continue the Turn."""
+
+    request: UserInput
 
 
 @dataclass(frozen=True)

@@ -10,9 +10,12 @@ import pytest
 from replux.agent import create_agent
 from replux.config import ProviderConfig
 from replux.llm import AuthenticationError, LLMClient
-from scripts.compare_prompt_behavior import record_run
+from scripts.compare_prompt_behavior import record_run, record_turn
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_tool_batch import ToolRequest, batch_events, read_call
+from tests.test_mcp_tool_calls import call
+from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_request_user_input import FORMAT
+from tests.test_tool_batch import ToolRequest, batch_events, read_call, result_pairs
 
 
 def report(output: Path, name: str) -> dict[str, Any]:
@@ -27,6 +30,22 @@ def events(record: dict[str, Any], kind: str) -> list[dict[str, Any]]:
 @pytest.fixture(autouse=True)
 def press_enter_at_handoff(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("builtins.input", lambda prompt: "")
+
+
+async def test_fixed_scenario_records_an_unanswered_question_without_inventing_a_choice(tmp_path: Path) -> None:
+    workspace = tmp_path / "sample"
+    workspace.mkdir()
+    transport = RecordingTransport([
+        tool_response("anthropic", call("ask", "request_user_input", questions=[FORMAT])),
+        text_response("anthropic", "No choice made."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent:
+        await record_turn(agent, "Prepare a report.", workspace, tmp_path / "report.json")
+    record = report(tmp_path, "report")
+    [request] = events(record, "UserInputRequested")
+    assert request["call_id"] == "ask" and "Which format?" in request["arguments"]
+    [(_, result)] = result_pairs("anthropic", transport.requests[1])
+    assert result["status"] == "skipped" and "No answers" in result["output"]
 
 
 async def test_five_fresh_scenarios_keep_the_actual_reply_and_share_only_the_handoff(

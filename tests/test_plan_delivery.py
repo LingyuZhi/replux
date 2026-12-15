@@ -106,7 +106,7 @@ async def test_clarification_then_one_formal_plan_preserves_native_context(proto
     reminder = context[-2]["content"]
     assert "<plan>" in reminder and "</plan>" in reminder and "Markdown" in reminder
     assert {tool["name"] for tool in body["tools"]} == {
-        "read_file", "find_files", "search_content", "run_command", "compact_context",
+        "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
     }
 
 
