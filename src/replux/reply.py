@@ -248,27 +248,50 @@ class PlanHeading(Horizontal):
 
 
 class ReplyMessage(Horizontal):
-    """Keep the Reply or formal Plan label separate from its rendered body."""
+    """Keep the Step's Reply and each submitted Markdown body separate."""
 
     def __init__(self) -> None:
         super().__init__(classes="message reply-message")
         self.body = ReplyMarkdown(classes="reply", open_links=False)
+        self._drafts: dict[str, ReplyMarkdown] = {}
 
     def compose(self) -> ComposeResult:
         yield Static("●", classes="message-marker", markup=False)
         yield self.body
 
     async def update(self, text: str) -> None:
-        # Parse the real source, including incomplete syntax and reference links.
-        await self.body.update_reply(text)
+        self.body.display = bool(text.strip())
+        if text != self.body.source:
+            await self.body.update_reply(text)
+
+    async def _add_plan(self, heading: Widget) -> ReplyMarkdown:
+        if not self._drafts:
+            self.add_class("with-plan")
+            await self.query_one(".message-marker", Static).remove()
+            self.body.display = bool(self.body.source.strip())
+        body = ReplyMarkdown(classes="plan-body", open_links=False)
+        await self.mount(heading, body)
+        return body
+
+    async def append_plan(self, call_id: str, text: str) -> None:
+        if call_id not in self._drafts:
+            self._drafts[call_id] = await self._add_plan(Static("Plan draft", classes="plan-draft"))
+        body = self._drafts[call_id]
+        await body.update_reply(body.source + text)
 
     async def mark_plan(self, turn_id: int | None, markdown: str, surrounding: tuple[str, str]) -> None:
         before, after = surrounding
+        await self.update(before)
         self.add_class("plan-message")
-        await self.query_one(".message-marker", Static).remove()
         heading = PlanHeading(turn_id, markdown)
-        await self.mount(heading, before=self.body)
-        if before.strip():
-            await self.mount(ReplyMarkdown(before, open_links=False), before=heading)
+        if self._drafts:
+            # A successful submission is the only Tool Call in this Step.
+            [body] = self._drafts.values()
+            await self.query_one(".plan-draft").remove()
+            await self.mount(heading, before=body)
+        else:
+            body = await self._add_plan(heading)
+        if body.source != markdown:
+            await body.update_reply(markdown)
         if after.strip():
             await self.mount(ReplyMarkdown(after, open_links=False))

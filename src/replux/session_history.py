@@ -51,6 +51,7 @@ class SavedStep:
     groups: list[ExecutionGroup]
     results: dict[str, SavedResult] = field(default_factory=dict)
     plan: PlanDelivery = field(default_factory=PlanDelivery)
+    plan_drafts: dict[str, str] = field(default_factory=dict)
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -207,6 +208,9 @@ def _assistant(row: dict[str, Any], protocol: str) -> SavedStep:
         row["seq"], row["step"], _text(row, "content"), _text(row, "thinking"), _blocks(row["native"]),
         _text(row, "feedback"), calls, groups,
     )
+    drafts = row.get("plan_drafts", {})
+    _require(isinstance(drafts, dict) and all(isinstance(value, str) for value in drafts.values()))
+    step.plan_drafts = drafts
     if not step.native:
         _require(not calls and not step.feedback)
         return step
@@ -275,6 +279,8 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
     # Older archives could display a Plan without retaining its tool history for replay.
     if last is not None and not turn.damaged:
         last.plan = plan
+        if plan.text is not None:
+            last.plan_drafts.clear()
 
 
 @dataclass

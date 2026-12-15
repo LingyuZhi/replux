@@ -4,7 +4,7 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 from types import TracebackType
@@ -18,17 +18,19 @@ import openai
 from openai.types.responses import FunctionToolParam, Response
 from openai.types.responses.response_function_call_output_item_list_param import ResponseFunctionCallOutputItemListParam
 from openai.types.responses.response_input_param import ResponseInputItemParam
+from pydantic import TypeAdapter, ValidationError
 
 from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
 from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
-    AgentEvent, PlanCompleted, ReplyCompleted as ReplyCompleted, RequestUsage, StepCacheUsage, TextDelta as TextDelta,
+    AgentEvent, PlanCompleted, PlanDelta, ReplyCompleted as ReplyCompleted, RequestUsage, StepCacheUsage, TextDelta as TextDelta,
     ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
 from replux.permissions import PermissionMode, PermissionResolution
 from replux.tools import ToolDefinition, ToolResult
+from replux.tools.request_plan_approval import RequestPlanApprovalTool
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
@@ -51,6 +53,37 @@ class ToolCall:
     arguments: str
 
 
+_PARTIAL_ARGUMENTS = TypeAdapter(dict[str, object])
+
+
+@dataclass
+class _ToolArguments:
+    """Accumulate one native call. Only complete characters enter the draft."""
+
+    call_id: str = ""
+    name: str = ""
+    pieces: list[str] = field(default_factory=list)
+    draft: str = ""
+
+    def append(self, piece: str) -> PlanDelta | None:
+        self.pieces.append(piece)
+        if self.name != RequestPlanApprovalTool.name:
+            return None
+        try:
+            arguments = _PARTIAL_ARGUMENTS.validate_json(
+                "".join(self.pieces), experimental_allow_partial="trailing-strings",
+            )
+        except ValidationError:
+            # Leave malformed arguments to the normal protocol and tool validation.
+            return None
+        plan = arguments.get("plan")
+        if not isinstance(plan, str) or not plan.strip() or not plan.startswith(self.draft):
+            return None
+        text = plan[len(self.draft):]
+        self.draft = plan
+        return PlanDelta(self.call_id, text) if text else None
+
+
 @dataclass(frozen=True)
 class ModelResponse(Generic[ContextItem]):
     """One complete model response, kept in native form for replay."""
@@ -70,7 +103,7 @@ class ModelResponse(Generic[ContextItem]):
 
 RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
 _SUMMARY_REQUESTS = ("summary", "memory")
-ResponseEvent = TextDelta | ThinkingDelta | StepCacheUsage | RequestUsage | ModelResponse[ContextItem]
+ResponseEvent = TextDelta | PlanDelta | ThinkingDelta | StepCacheUsage | RequestUsage | ModelResponse[ContextItem]
 
 
 class LLMError(RuntimeError):
@@ -546,7 +579,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         bound = not classifier and bool(config.mcp_servers) and self._signed_prefix
         try:
             content: list[ContentBlock] = []
-            arguments: dict[int, list[str]] = {}
+            arguments: dict[int, _ToolArguments] = {}
             input_tokens: int | None = None
             cache_read: int | None = None
             cache_creation: int | None = None
@@ -590,7 +623,8 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             block.citations = [*(block.citations or []), event.delta.citation]
                         elif event.delta.type == "input_json_delta":
                             assert block.type == "tool_use"
-                            arguments[event.index].append(event.delta.partial_json)
+                            if delta := arguments[event.index].append(event.delta.partial_json):
+                                yield delta
                     elif event.type == "message_start" or event.type == "message_delta":
                         if event.type == "message_start":
                             started = True
@@ -618,7 +652,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                         if event.content_block.type == "server_tool_use":
                             raise IncompleteReplyError("Reply incomplete: server tool requests are not supported.")
                         if event.content_block.type == "tool_use":
-                            arguments[event.index] = []
+                            arguments[event.index] = _ToolArguments(event.content_block.id, event.content_block.name)
                         content.append(event.content_block)
                     elif event.type == "message_stop":
                         stopped = True
@@ -633,10 +667,10 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             if (stop_reason == "tool_use") != bool(arguments):
                 raise IncompleteReplyError("Reply incomplete: the tool request is incomplete.")
             calls: list[ToolCall] = []
-            for index, pieces in arguments.items():
+            for index, inputs in arguments.items():
                 block = content[index]
                 assert block.type == "tool_use"
-                raw = "".join(pieces) or json.dumps(block.input)
+                raw = "".join(inputs.pieces) or json.dumps(block.input)
                 try:
                     block.input = json.loads(raw)
                 except json.JSONDecodeError:
@@ -735,7 +769,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
             effort = "none"
         try:
-            arguments: dict[int, list[str]] = {}
+            arguments: dict[int, _ToolArguments] = {}
             final: Response | None = None
             definitions = self._definitions(tools)
             async with await self._sdk.responses.create(
@@ -766,7 +800,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                     if event.type in {"response.output_text.delta", "response.refusal.delta"}:
                         yield TextDelta(event.delta)
                     elif event.type == "response.function_call_arguments.delta":
-                        arguments.setdefault(event.output_index, []).append(event.delta)
+                        inputs = arguments.setdefault(event.output_index, _ToolArguments())
+                        if delta := inputs.append(event.delta):
+                            yield delta
                     elif event.type == "response.completed":
                         final = event.response
                         break
@@ -782,7 +818,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         )
                     elif event.type in {"response.output_item.added", "response.output_item.done"}:
                         if event.item.type == "function_call":
-                            arguments.setdefault(event.output_index, [])
+                            arguments.setdefault(event.output_index, _ToolArguments(event.item.call_id, event.item.name))
                         elif event.item.type not in {"message", "reasoning"}:
                             raise IncompleteReplyError("Reply incomplete: tool requests are not supported.")
             _raise_if_cancelled()
@@ -795,7 +831,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                 if item.type == "function_call":
                     if item.status not in {None, "completed"}:
                         raise IncompleteReplyError("Reply incomplete: the tool request is unfinished.")
-                    pieces = arguments.get(index, [])
+                    pieces = arguments[index].pieces if index in arguments else []
                     # Pieces belong to this output item. call_id pairs the result; the item id does not.
                     raw = "".join(pieces) if pieces else item.arguments
                     item.arguments = raw

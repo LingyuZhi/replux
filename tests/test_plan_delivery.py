@@ -11,7 +11,7 @@ import pytest
 
 from replux.agent import create_agent
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, ReplyCompleted, TextDelta,
+    AgentEvent, AgentFailed, AgentNotification, PlanCompleted, PlanDelta, ReplyCompleted, TextDelta,
     ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, UserMessageAccepted,
 )
 from replux.permissions import PermissionMode
@@ -137,7 +137,7 @@ async def test_clarification_then_one_formal_plan_preserves_native_context(
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("batch", ["work", "mixed", "duplicate"])
 async def test_only_a_single_plan_mode_submission_can_execute(protocol: str, batch: str) -> None:
-    first = (call("first", "request_plan_approval", plan=PLAN) if batch == "duplicate"
+    first = (("first", "request_plan_approval", ('{"plan":"First ', 'draft."}')) if batch == "duplicate"
              else write_call("first", "unapproved", "should not run"))
     proposal = call("proposal", "request_plan_approval", plan=PLAN)
     transport = RecordingTransport([
@@ -153,11 +153,22 @@ async def test_only_a_single_plan_mode_submission_can_execute(protocol: str, bat
         rejected = result_pairs(protocol, transport.requests[1])
         assert [key for key, _ in rejected] == ["first", "proposal"]
         assert all(item["error_code"] == "exclusive_tool_batch" and "alone" in item["output"] for _, item in rejected)
+        deltas = [event for event in events if isinstance(event, PlanDelta)]
         if batch == "work":
+            assert not deltas
             assert len(transport.requests) == 3 and agent.pending_plan is None
             assert "request_plan_approval" not in {t["name"] for t in json.loads(transport.requests[0].content)["tools"]}
             assert result_pairs(protocol, transport.requests[2])[-1][1]["error_code"] == "work_mode_denied"
         else:
+            drafts: dict[tuple[int, str], str] = {}
+            for delta in deltas:
+                assert delta.turn_id == 1 and delta.step is not None
+                key = delta.step, delta.call_id
+                drafts[key] = drafts.get(key, "") + delta.text
+            expected = {(1, "proposal"): PLAN, (2, "proposal"): PLAN}
+            if batch == "duplicate":
+                expected[1, "first"] = "First draft."
+            assert drafts == expected
             assert len(transport.requests) == 2 and agent.pending_plan is not None
             assert agent.pending_plan.step == 2 and agent.pending_plan.text == PLAN
 
@@ -359,7 +370,7 @@ async def test_complete_native_plan_is_delivered_even_without_text_deltas(protoc
         agent.switch_mode("plan")
         received = [event async for event in agent.stream_reply("make a plan")]
     assert [event.text for event in received if isinstance(event, PlanCompleted)] == [PLAN]
-    assert not any(isinstance(event, TextDelta) for event in received)
+    assert not any(isinstance(event, (TextDelta, PlanDelta)) for event in received)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

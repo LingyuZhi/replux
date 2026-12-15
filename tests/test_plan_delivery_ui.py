@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import httpx2 as httpx
 import pytest
@@ -18,10 +19,19 @@ from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_plan_delivery import (
     PLAN, final_only_plan, fragmented_reply, plan_events, plan_response, tool_with_text,
 )
-from tests.test_mcp_tool_calls import call, native_calls
+from tests.test_mcp_tool_calls import native_calls
 from tests.test_tool_batch import read_call, result_pairs
+from tests.test_sessions import records
 from tests.test_sessions_ui import submit
 from tests.tui_support import screen_lines, screen_text, text_position
+
+
+def argument_gate(events: list[dict[str, Any]], piece: str) -> int:
+    """Pause immediately after a specific fragment in either native stream."""
+    return next(
+        i for i, event in enumerate(events)
+        if event.get("delta") == piece or event.get("delta") == {"type": "input_json_delta", "partial_json": piece}
+    )
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -69,7 +79,7 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
     ])
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test")
-    async with app.run_test(size=(100, 94)) as pilot:
+    async with app.run_test(size=(100, 118)) as pilot:
         await submit(app, pilot, "/plan Update the notes")
         await submit(app, pilot, "Where are they?")
         screen = screen_text(app)
@@ -83,7 +93,8 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
         assert "Context compacted" in screen and "Failed after" in screen
         assert screen.count("Pending review") == 1 and screen.count("Copy plan") == 3
         assert screen.index("guide.txt") < screen.index("Pending review") < screen.index("manual.txt")
-        assert screen.count("Interrupted revision.") == 1
+        assert screen.count("Interrupted revision.") == screen.count("Plan draft") == 1
+        assert screen.count("Edit notes.txt.") == 2
         buttons = [(line.index("Copy plan"), y) for y, line in enumerate(screen_lines(app)) if "Copy plan" in line]
         await pilot.click(offset=buttons[1])
         assert app.clipboard == revised
@@ -101,6 +112,7 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
         screen = screen_text(app)
         assert "Work Mode" in screen and "Pending review" not in screen and "Implement" not in screen
         assert "Failed after" in screen and screen.count("Interrupted revision.") == 1
+        assert screen.count("Plan draft") == 1 and screen.count("Edit notes.txt.") == 2
         assert agent.pending_plan is None
         buttons = [(line.index("Copy plan"), y) for y, line in enumerate(screen_lines(app)) if "Copy plan" in line]
         for button, body in zip(buttons, [PLAN, revised, latest], strict=True):
@@ -113,9 +125,14 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_tui_waits_for_a_complete_submission_before_showing_the_plan(protocol: str) -> None:
-    events = plan_events(protocol)
-    pending = ControlledSSE(events, gate_after=len(events) - 2)
+async def test_streamed_plan_is_readable_before_delivery_and_copyable_only_afterwards(protocol: str) -> None:
+    pieces = (
+        '{"pl', 'an": "## Goal  ', '\\', 'nUpdate \\u65', '87\\u4ef6.  \\nKeep the format.\\n\\n',
+        '```python\\n    print(\\', '"a\\\\', '\\\\b\\")\\n```\\n\\nVerify \\ud83d', '\\ude80."}',
+    )
+    body = '## Goal  \nUpdate 文件.  \nKeep the format.\n\n```python\n    print("a\\\\b")\n```\n\nVerify 🚀.'
+    events = tool_with_text(protocol, ("proposal", "request_plan_approval", pieces), "Review this proposal.")
+    pending = ControlledSSE(events, gate_after=argument_gate(events, pieces[-2]))
     transport = RecordingTransport([text_response(protocol, "Which file?"), pending])
     agent = create_agent(provider_config(protocol), transport=transport, permission_mode="strict")
     app = RepluxApp(agent, model="test-model")
@@ -129,34 +146,48 @@ async def test_tui_waits_for_a_complete_submission_before_showing_the_plan(proto
             await pilot.pause()
             screen = screen_text(app)
             assert screen.count("Review this proposal.") == 1 and "Which file?" in screen
-            assert "Copy plan" not in screen and "Pending review" not in screen
+            assert screen.count("Plan draft") == screen.count("Update 文件.") == screen.count("Verify") == 1
+            assert screen.index("Review this proposal.") < screen.index("Plan draft") < screen.index("Update 文件.")
+            assert text_position(app, "Keep the format.")[1] == text_position(app, "Update 文件.")[1] + 1
+            assert '    print("a\\\\b")' in screen
+            for hidden in ('"plan"', "##", "```", "\\n", "\\u", "🚀", "Copy plan", "Pending review", "Implement"):
+                assert hidden not in screen
             assert agent.pending_plan is None and not agent.is_idle
         finally:
             pending.release.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         await pilot.pause()
         screen = screen_text(app)
-        for text in ("Review this proposal.", "Edit notes.txt.", "Read the updated file.", "Pending review", "Copy plan"):
+        for text in ("Review this proposal.", "Update 文件.", '    print("a\\\\b")', "Verify 🚀.", "Pending review", "Copy plan"):
             assert screen.count(text) == 1
-        assert "request_plan_approval" not in screen and "Plan Mode" in screen
+        assert "Plan draft" not in screen and "request_plan_approval" not in screen and "Plan Mode" in screen
         assert agent.is_idle and len(transport.requests) == 2 and screen.count("Finished in") == 2
+        await pilot.click(offset=text_position(app, "Copy plan"))
+        assert app.clipboard == body
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pending(protocol: str) -> None:
     transport = RecordingTransport([
         plan_response(protocol),
-        tool_response(protocol, call("empty", "request_plan_approval", plan=" \n")),
-        tool_response(protocol, read_call("read", "notes.txt"), call("mixed", "request_plan_approval", plan="Draft")),
+        tool_response(protocol, ("revision", "request_plan_approval", ('{"plan":"Invalid **revision**."', ',"extra":1}'))),
+        tool_response(
+            protocol, ("revision", "request_plan_approval", ('{"plan":"Mixed ', 'proposal."}')),
+            ("read", "read_file", ('{"plan":"Unrelated ', 'argument."}')),
+        ),
         text_response(protocol, "<plan>Just a reply.</plan>"),
     ])
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test-model")
-    async with app.run_test(size=(110, 60)) as pilot:
+    async with app.run_test(size=(110, 74)) as pilot:
         await submit(app, pilot, "/plan Prepare a plan.")
         await submit(app, pilot, "Reconsider.")
         screen = screen_text(app)
         assert screen.count("Pending review") == screen.count("Copy plan") == 1
+        assert screen.count("Plan draft") == 2 and screen.count("Plan not delivered") == 2
+        assert screen.count("Invalid revision.") == screen.count("Mixed proposal.") == 1
+        assert "Unrelated" not in screen and '"plan"' not in screen
+        assert "Invalid arguments" in screen and "Exclusive tool batch" in screen
         assert screen.count("Just a reply.") == 1 and screen.count("Finished in") == 2
         assert agent.pending_plan is not None and agent.pending_plan.text == PLAN
         assert len(transport.requests) == 4
@@ -168,7 +199,32 @@ async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pend
         await pilot.pause()
         screen = screen_text(app)
         assert screen.count("Copy plan") == screen.count("Just a reply.") == 1
+        assert screen.count("Plan draft") == 2 and screen.count("Plan not delivered") == 2
+        assert screen.count("Invalid revision.") == screen.count("Mixed proposal.") == 1
+        assert "Unrelated" not in screen and '"plan"' not in screen
         assert "Pending review" not in screen and "History gap" not in screen
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_reopening_a_plan_without_the_turn_end_keeps_the_draft(protocol: str) -> None:
+    transport = RecordingTransport(plan_response(protocol))
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(100, 44)) as pilot:
+        await submit(app, pilot, "/plan Prepare a plan.")
+        directory = agent.session.path
+        *archive, end = records(directory)
+        assert end["type"] == "turn_end"
+        (directory / "messages.jsonl").write_text("".join(json.dumps(row) + "\n" for row in archive))
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Interrupted before the Turn ended." in screen
+        assert screen.count("Plan draft") == screen.count("Edit notes.txt.") == 1
+        assert "Pending review" not in screen and "Copy plan" not in screen
+        assert "Plan not delivered" not in screen and agent.pending_plan is None
+        assert len(transport.requests) == 1
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -194,8 +250,9 @@ async def test_tui_displays_native_plan_when_there_were_no_text_deltas(protocol:
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["request_error", "truncated", "cancelled"])
 async def test_tui_interrupted_plan_keeps_process_text_and_the_real_end_reason(protocol: str, ending: str) -> None:
-    events = plan_events(protocol, text="Keep these process notes.")
-    last_delta = len(events) - 3
+    pieces = ('{"plan":"## Partial proposal\\n', 'Keep **this line**.\\', 'nNot received."}')
+    events = tool_with_text(protocol, ("revision", "request_plan_approval", pieces), "Keep these process notes.")
+    last_delta = argument_gate(events, pieces[1])
     pending = ControlledSSE(
         events[:last_delta + 1], gate_after=last_delta if ending == "cancelled" else None,
         read_error=httpx.ReadTimeout("offline failure") if ending == "request_error" else None,
@@ -224,6 +281,8 @@ async def test_tui_interrupted_plan_keeps_process_text_and_the_real_end_reason(p
             await pilot.pause()
             screen = screen_text(app)
             assert screen.count("Keep these process notes.") == 1
+            assert screen.count("Plan draft") == screen.count("Partial proposal") == screen.count("Keep this line.") == 1
+            assert "Not received." not in screen and "Copy plan" not in screen and "Pending review" not in screen
             assert "<plan>" not in screen and "No formal Plan" not in screen
             assert not app.query(".plan-message")
             assert len(app.query(ReplyMessage)) == 1
@@ -237,6 +296,14 @@ async def test_tui_interrupted_plan_keeps_process_text_and_the_real_end_reason(p
             assert app.query_one("#mode", Static).content == "Plan Mode"
             assert app.query_one("#status", Static).content == "Ready"
             assert agent.mode == "plan" and agent.is_idle and len(transport.requests) == 1
+            await submit(app, pilot, "/session")
+            await pilot.press("down", "enter")
+            await pilot.pause()
+            history = screen_text(app)
+            assert outcome in history and history.count("Keep these process notes.") == 1
+            assert history.count("Plan draft") == history.count("Partial proposal") == history.count("Keep this line.") == 1
+            assert "Copy plan" not in history and "Pending review" not in history and "History gap" not in history
+            assert agent.pending_plan is None and len(transport.requests) == 1
         finally:
             pending.release.set()
             pending.release_close.set()

@@ -271,11 +271,13 @@ class Session:
 
     def reply(
         self, turn_id: int, step: int, text: str, thinking: str, native: tuple[Any, ...] = (), feedback: str = "",
-        calls: tuple[ToolCall, ...] = (), groups: tuple[ExecutionGroup, ...] = (),
+        calls: tuple[ToolCall, ...] = (), groups: tuple[ExecutionGroup, ...] = (), *,
+        plan_drafts: dict[str, str] | None = None,
     ) -> int:
         self._append(
             turn_id, step, type="message", role="assistant", content=text, thinking=thinking, native=native,
             feedback=feedback, calls=[asdict(call) for call in calls], groups=[asdict(group) for group in groups],
+            **({"plan_drafts": plan_drafts} if plan_drafts else {}),
         )
         return self._seq
 

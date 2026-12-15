@@ -23,8 +23,8 @@ from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
-    MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
-    RequestUsage, ThinkingDelta, TurnFinished, TurnReason, UserInputRequested, UserMessageAccepted,
+    MCPWaitChanged, PermissionRequested, PlanCompleted, PlanDelta, ReplyCompleted, RequestUsage, StepCacheUsage,
+    TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason, UserInputRequested, UserMessageAccepted,
 )
 from replux.instructions import load_instructions
 from replux.llm import (
@@ -42,7 +42,7 @@ from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool, error_result
-from replux.tools.request_plan_approval import PlanSubmission
+from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
@@ -603,6 +603,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         started = time.monotonic()
         thinking: list[str] = []
         text: list[str] = []
+        drafts: dict[str, str] = {}
         failure = ""
         plan: str | None = None
         committed = False
@@ -690,10 +691,15 @@ class Agent(LLMClient, Generic[ContextItem]):
                             elif isinstance(event, StepCacheUsage):
                                 pending_usage = replace(event, turn_id=turn_id, step=step)
                             else:
-                                assert isinstance(event, (TextDelta, ThinkingDelta))
+                                assert isinstance(event, (TextDelta, PlanDelta, ThinkingDelta))
                                 if isinstance(event, TextDelta):
                                     text.append(event.text)
                                     replied = replied or bool(event.text)
+                                elif isinstance(event, PlanDelta):
+                                    if RequestPlanApprovalTool.name not in offered:
+                                        continue
+                                    drafts[event.call_id] = drafts.get(event.call_id, "") + event.text
+                                    replied = True
                                 elif isinstance(event, ThinkingDelta):
                                     thinking.append(event.text)
                                 yield replace(event, turn_id=turn_id, step=step)
@@ -732,8 +738,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 groups = self._execution_groups(response.tool_calls)
                 seq = self.session.reply(
                     turn_id, step, response.text, "".join(thinking), response.context_items,
-                    self._active_budget.feedback, response.tool_calls, groups,
+                    self._active_budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
                 )
+                drafts.clear()
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:
                     commit_steps()
@@ -826,8 +833,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 final_events.append(CompactionFinished("cancelled", turn_id=turn_id, step=step))
             else:
                 turn.follow_up = self._start_compaction()
-        if reason in {"cancelled", "failed"} and (text or thinking):
-            self.session.reply(turn_id, step, "".join(text), "".join(thinking))
+        if reason in {"cancelled", "failed"} and (text or thinking or drafts):
+            self.session.reply(turn_id, step, "".join(text), "".join(thinking), plan_drafts=drafts)
         duration = time.monotonic() - started
         self.session.finish(turn_id, step, reason, duration, failure, committed=committed, plan=plan)
         final_events.append(TurnFinished(reason, duration, turn_id=turn_id, step=step))

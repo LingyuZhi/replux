@@ -38,6 +38,14 @@ class TextDelta(EventLocation):
 
 
 @dataclass(frozen=True)
+class PlanDelta(EventLocation):
+    """New Markdown from one pending Tool Call, before validation and delivery."""
+
+    call_id: str
+    text: str
+
+
+@dataclass(frozen=True)
 class ThinkingDelta(EventLocation):
     text: str
 
@@ -166,7 +174,7 @@ class TurnFinished(EventLocation):
 
 
 AgentEvent = (
-    UserMessageAccepted | MCPWaitChanged | TextDelta | ThinkingDelta | StepCacheUsage | PermissionRequested
+    UserMessageAccepted | MCPWaitChanged | TextDelta | PlanDelta | ThinkingDelta | StepCacheUsage | PermissionRequested
     | ToolStarted | ToolFinished | CompactionStarted | CompactionUsage | CompactionFinished
     | ReplyCompleted | PlanCompleted | AgentNotification | AgentFailed | TurnFinished
 )
