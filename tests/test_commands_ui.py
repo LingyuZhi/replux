@@ -67,6 +67,7 @@ async def test_mode_commands_send_only_the_optional_task_in_the_selected_mode(pr
         assert "Plan Mode" in screen and "Update the notes." in screen
         [request] = transport.requests
         assert request_messages(protocol, request)[-3:] == turn_input(plan, "plan")
+        await pilot.press("escape")
 
         for command, indicator in (("/WORK\n  ", "Work Mode"), ("/plan", "Plan Mode")):
             await submit(app, pilot, command)
@@ -92,6 +93,7 @@ async def test_stale_session_keeps_the_entire_mode_command_without_submitting_it
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(110, 32), notifications=True) as pilot:
         await submit(app, pilot, "/plan Review the notes.")
+        await pilot.press("escape")
         async with create_agent(config, transport=RecordingTransport(ControlledSSE())) as other:
             other.switch_session(agent.session.meta.id)
             await complete_turn(other, "Updated elsewhere")

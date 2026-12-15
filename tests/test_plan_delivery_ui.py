@@ -49,7 +49,7 @@ async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(prot
         assert screen.index("Before the plan.") < screen.index("keep_indent()")
         await pilot.press("shift+tab", "enter")
         assert app.clipboard == body
-        await pilot.press("tab")
+        await pilot.press("escape")
         await submit(app, pilot, "/work")
         assert "Pending review" not in screen_text(app) and "Copy plan" in screen_text(app)
         await submit(app, pilot, "/session")
@@ -81,11 +81,14 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(100, 118)) as pilot:
         await submit(app, pilot, "/plan Update the notes")
+        await pilot.press("escape")
         await submit(app, pilot, "Where are they?")
         screen = screen_text(app)
         assert screen.count("Pending review") == 1 and screen.count("Copy plan") == 1
         await submit(app, pilot, "Change the file.")
+        await pilot.press("escape")
         await submit(app, pilot, "Revise the file again.")
+        await pilot.press("escape")
         await submit(app, pilot, "How can I verify it?")
         await submit(app, pilot, "Try another revision.")
         await submit(app, pilot, "/compact")
@@ -187,6 +190,7 @@ async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pend
     app = RepluxApp(agent, model="test-model")
     async with app.run_test(size=(110, 74)) as pilot:
         await submit(app, pilot, "/plan Prepare a plan.")
+        await pilot.press("escape")
         await submit(app, pilot, "Reconsider.")
         screen = screen_text(app)
         assert screen.count("Pending review") == screen.count("Copy plan") == 1
@@ -213,6 +217,7 @@ async def test_reopening_a_plan_without_the_turn_end_keeps_the_draft(protocol: s
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(100, 44)) as pilot:
         await submit(app, pilot, "/plan Prepare a plan.")
+        await pilot.press("escape")
         directory = agent.session.path
         *archive, end = records(directory)
         assert end["type"] == "turn_end"

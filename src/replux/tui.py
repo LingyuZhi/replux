@@ -3,6 +3,7 @@
 import asyncio
 from collections.abc import Awaitable
 from contextlib import aclosing
+from dataclasses import dataclass
 from importlib.metadata import version
 import json
 from math import cos, tau
@@ -21,6 +22,7 @@ from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
+from textual.widgets.option_list import Option
 
 from replux.command_menu import CommandMenu, PermissionModeMenu
 from replux.commands import CommandDispatcher, CommandParser, CommandRegistry, CommandResult, create_command_registry
@@ -185,6 +187,38 @@ class CommandPanel(ModalScreen[None]):
 
     def action_close_panel(self) -> None:
         self.dismiss()
+
+
+@dataclass(frozen=True)
+class PlanApproval:
+    plan: PlanCompleted
+    new_session: bool
+
+
+class PlanReview(Vertical):
+    """Keep the decision beside the Transcript and tied to this delivery."""
+
+    DEFAULT_CSS = """
+    PlanReview { height: auto; border-top: solid #c6b8eb; padding: 0 2; }
+    PlanReview .heading { text-style: bold; color: #c6b8eb; }
+    PlanReview OptionList { height: auto; }
+    PlanReview .hint { color: $text-muted; }
+    """
+
+    def __init__(self, plan: PlanCompleted) -> None:
+        super().__init__()
+        self.plan = plan
+        self.choices = OptionList(
+            Option("Implement in this session", id="current"),
+            Option("Clear context and implement in a new session", id="new"),
+            Option("Continue planning", id="continue"),
+            compact=True,
+        )
+
+    def compose(self) -> ComposeResult:
+        yield Static("Implement this plan?", classes="heading")
+        yield self.choices
+        yield Static("↑/↓ select · Enter confirm · Tab prompt · PgUp/PgDn history · Esc close", classes="hint")
 
 
 class ReadOnlyHistory(ModalScreen[None]):
@@ -669,9 +703,10 @@ class RepluxApp(App[None]):
         self._composer = Composer(self._commands, model)
         self._generating = False
         self._cancelling = False
-        self._manual_compaction: Literal["queued", "running", "finished"] | None = None
+        self._manual_compaction: Literal["queued", "running", "standalone", "finished"] | None = None
+        self._after_compaction: PlanApproval | None = None
         self._activity_task: asyncio.Task[None] | None = None
-        self._panel: PermissionPanel | QuestionPanel | None = None
+        self._panel: PermissionPanel | QuestionPanel | PlanReview | None = None
 
     def compose(self) -> ComposeResult:
         yield self._composer
@@ -718,17 +753,20 @@ class RepluxApp(App[None]):
         panel = self._panel
         if self.screen is not self.default_screen or panel is None:
             return
-        if isinstance(panel, QuestionPanel):
-            if event.key == "tab" and self.focused is self._composer.prompt:
-                self._focus_questions(panel)
-            elif event.key == "escape":
-                panel.request.skip()
-            else:
+        if event.key == "tab" and self.focused is self._composer.prompt and isinstance(panel, (QuestionPanel, PlanReview)):
+            self._focus_panel(panel)
+        elif isinstance(panel, QuestionPanel):
+            if event.key != "escape":
                 return
+            panel.request.skip()
         elif self.focused is panel.choices and event.key == "pageup":
             self.query_one(TranscriptScroll).scroll_page_up()
         elif self.focused is panel.choices and event.key == "pagedown":
             self.query_one(TranscriptScroll).scroll_page_down()
+        elif isinstance(panel, PlanReview):
+            if event.key != "escape":
+                return
+            self._dismiss_panel()
         elif event.key == "escape" or event.key.isdecimal():
             index = panel.request.allowed_decisions.index("deny") if event.key == "escape" else int(event.key) - 1
             if 0 <= index < panel.choices.option_count:
@@ -739,20 +777,62 @@ class RepluxApp(App[None]):
         event.stop()
         event.prevent_default()
 
-    def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+    async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         panel = self._panel
         if isinstance(panel, PermissionPanel) and event.option_list is panel.choices:
             request = panel.request
             self._agent.resolve_permission(request.request_id, request.allowed_decisions[event.option_index])
             self._dismiss_panel()
             self._show_activity()
+        elif isinstance(panel, PlanReview) and event.option_list is panel.choices:
+            self._dismiss_panel()
+            if event.option_id == "continue":
+                return
+            approval = PlanApproval(panel.plan, new_session=event.option_id == "new")
+            if self.is_busy:
+                self._after_compaction = approval
+                self._update_plan_headings()
+                self._show_activity()
+            else:
+                await self._implement_plan(approval)
 
-    def _focus_questions(self, panel: QuestionPanel) -> None:
+    async def _implement_plan(self, approval: PlanApproval) -> None:
+        if approval.plan is not self._agent.pending_plan:
+            return
+        if approval.new_session:
+            permission = self._agent.permission_mode
+            turns = self._agent.switch_session()
+            self._agent.switch_permission_mode(permission)
+            self._generating = True
+            await self._show_session(turns)
+            task = f"Implement the following reviewed plan and verify the result.\n\n{approval.plan.text}"
+        else:
+            self._agent.switch_mode("work")
+            self._composer.update_modes()
+            self._update_plan_headings()
+            task = "Implement the latest plan delivered for review in this conversation. Follow its validation steps."
+        self._start_request(task, self._composer.prompt.text)
+
+    async def _offer_panel(self, panel: QuestionPanel | PlanReview, *, focus: bool = False) -> None:
+        self._panel = panel
+        panel.display = False
+        await self._composer.mount(panel, before="#command-candidates")
+        if self._panel is panel:
+            if self._composer.prompt.text and not focus:
+                self._show_activity()
+            else:
+                self._focus_panel(panel)
+
+    def _focus_panel(self, panel: QuestionPanel | PlanReview) -> None:
         self._composer.prompt.menu.display = False
-        self.query_one("#prompt-entry").display = False
         panel.display = True
-        panel.show_question(0)
-        self._show_activity()
+        if isinstance(panel, QuestionPanel):
+            self.query_one("#prompt-entry").display = False
+            panel.show_question(0)
+            self._show_activity()
+        else:
+            panel.choices.focus()
+            self._show_activity("Ready")
 
     def _dismiss_panel(self) -> None:
         if self._panel is not None:
@@ -760,6 +840,8 @@ class RepluxApp(App[None]):
             self._panel = None
             self.query_one("#prompt-entry").display = True
             self._composer.prompt.focus()
+            if not self.is_busy or self._manual_compaction == "standalone":
+                self._show_activity("Ready")
 
     @property
     def is_busy(self) -> bool:
@@ -792,10 +874,21 @@ class RepluxApp(App[None]):
             self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
 
     def _update_plan_headings(self) -> None:
-        pending = self._agent.pending_plan
+        pending = self._agent.pending_plan if self._after_compaction is None else None
         for heading in self.query(PlanHeading):
             current = pending is not None and pending.turn_id == heading.turn_id
-            heading.status.update("Pending review" if current else "")
+            heading.set_pending(current)
+
+    async def on_plan_heading_implement(self, event: PlanHeading.Implement) -> None:
+        pending = self._agent.pending_plan
+        if pending is None or event.heading.turn_id != pending.turn_id:
+            return
+        if isinstance(self._panel, PlanReview):
+            self._focus_panel(self._panel)
+        elif not self.is_busy or (self._manual_compaction == "standalone" and not self._cancelling):
+            await self._offer_panel(PlanReview(pending), focus=True)
+        else:
+            self.command_warning("Wait for the current Turn to finish before reviewing the plan.")
 
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None:
         try:
@@ -804,6 +897,8 @@ class RepluxApp(App[None]):
             self.command_warning(str(error))
             return
         self._composer.update_modes()
+        if mode == "work":
+            self._dismiss_panel()
         self._update_plan_headings()
         if task.strip():
             self.submit_task(task)
@@ -837,17 +932,21 @@ class RepluxApp(App[None]):
             self.notify("Compaction already queued.")
         elif self._manual_compaction == "finished":
             self.notify("Compaction already requested for this Turn.")
-        elif self._manual_compaction == "running" or not self._agent.queue_compaction(focus):
+        elif self._manual_compaction in {"running", "standalone"} or not self._agent.queue_compaction(focus):
             self.notify("Compaction already in progress.")
         else:
             self._manual_compaction = "queued"
             self._show_activity()
 
     def submit_task(self, text: str, *, compact: bool = False) -> None:
+        self._dismiss_panel()
         prompt = self.query_one("#prompt", TextArea)
-        self._generating = True
         draft = prompt.text
         prompt.clear()
+        self._start_request(text, draft, compact=compact)
+
+    def _start_request(self, text: str, draft: str, *, compact: bool = False) -> None:
+        self._generating = True
         self._composer.start()
         self._run_request(text, draft, compact=compact)
 
@@ -859,10 +958,14 @@ class RepluxApp(App[None]):
         prompt.focus()
         if selected is None:
             return
+        self._dismiss_panel()
         turns = self._agent.switch_session(None if selected == "new" else selected.meta.id)
         prompt.load_text("")
+        await self._show_session(turns)
+
+    async def _show_session(self, turns: list[SavedTurn]) -> None:
         self._composer.update_modes()
-        self._composer.update_budget()
+        self._composer.update_budget(self._composer.prompt.text)
         content = self.query_one("#transcript-content", Vertical)
         await content.remove_children([child for child in content.children if child.id != "startup"])
         for warning in self._agent.startup_warnings:
@@ -879,6 +982,9 @@ class RepluxApp(App[None]):
             self._cancelling = True
             self._composer.show_cancellation()
             self._agent.cancel()
+            if self._after_compaction is not None:
+                self._after_compaction = None
+                self._update_plan_headings()
             self._dismiss_panel()
 
     def _follow_transcript(self) -> None:
@@ -894,6 +1000,14 @@ class RepluxApp(App[None]):
             action = "Waiting for answers…" if self._panel.display else "Tab to answer questions"
             if self._manual_compaction == "queued":
                 action += " · Compaction queued…"
+        elif self._after_compaction is not None:
+            action = "Implementation queued · Compacting context…"
+        elif isinstance(self._panel, PlanReview) and not self._panel.display:
+            action = "Tab to review plan"
+            if self._manual_compaction == "standalone":
+                action += " · Compacting context…"
+        elif self._manual_compaction == "standalone":
+            action = "Compacting context…"
         elif self._manual_compaction == "queued":
             action = "Compaction queued…"
         self._composer.show_action(action)
@@ -923,9 +1037,17 @@ class RepluxApp(App[None]):
             self._cancelling = False
             self._manual_compaction = None
             if self.is_running:
-                self._dismiss_panel()
                 self._composer.stop()
+                if isinstance(self._panel, PlanReview):
+                    self._show_activity("Ready")
+                else:
+                    self._dismiss_panel()
                 self._composer.update_budget(self.query_one("#prompt", TextArea).text)
+        # The stream includes any independent compaction after TurnFinished.
+        if self.is_running and self._after_compaction is not None:
+            approval = self._after_compaction
+            self._after_compaction = None
+            await self._implement_plan(approval)
 
     async def _show_compaction(self, focus: str) -> None:
         try:
@@ -942,7 +1064,9 @@ class RepluxApp(App[None]):
 
     async def _show_compaction_event(self, event: CompactionStarted | CompactionFinished) -> None:
         if isinstance(event, CompactionStarted):
-            if self._manual_compaction == "queued":
+            if event.turn_id is None:
+                self._manual_compaction = "standalone"
+            elif self._manual_compaction == "queued":
                 self._manual_compaction = "running"
             self._show_activity("Compacting context…")
             return
@@ -1057,14 +1181,7 @@ class RepluxApp(App[None]):
                         panel.choices.focus()
             elif isinstance(event, UserInputRequested):
                 if not self._cancelling:
-                    questions = self._panel = QuestionPanel(event.request)
-                    questions.display = False
-                    await self._composer.mount(questions, before="#statusline")
-                    if self._panel is questions:
-                        if self._composer.prompt.text:
-                            self._show_activity()
-                        else:
-                            self._focus_questions(questions)
+                    await self._offer_panel(QuestionPanel(event.request))
             elif isinstance(event, ToolStarted):
                 if event.name == RequestPlanApprovalTool.name:
                     return
@@ -1101,6 +1218,9 @@ class RepluxApp(App[None]):
                 terminal_reason = event.reason
                 outcome = event.reason
                 await show_outcome(event.duration_seconds)
+                pending = self._agent.pending_plan
+                if pending is not None and pending.turn_id == event.turn_id and not self._cancelling:
+                    await self._offer_panel(PlanReview(pending))
 
         try:
             self._follow_transcript()

@@ -212,6 +212,7 @@ async def test_tui_plan_explores_refuses_writes_and_continues_clarification_befo
         await pilot.pause()
         assert agent.mode == "plan" and len(transport.requests) == 4
         assert "Copy plan" in screen_text(app) and plan in screen_text(app)
+        await pilot.press("escape")
         assert len(app.query(".user-message")) == 2
         assert not (tmp_path / "saved.txt").exists()
         prompt.text = "/work "

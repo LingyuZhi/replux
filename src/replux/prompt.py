@@ -26,8 +26,8 @@ SYSTEM_PROMPT = assemble_sections([
     Section(
         "Behavior", 20,
         "Use the application context that Replux supplies to address the user's goal directly. "
-        "Use each tool result to decide the next step. Ask for clarification when a missing detail "
-        "would change how you approach the task. Report the outcome to the user.",
+        "Use each tool result to decide the next step. Investigate facts you can verify yourself. "
+        "Ask only about unresolved choices that would change the approach. Report the outcome to the user.",
     ),
     Section(
         "ToolUsage", 30,
@@ -72,16 +72,18 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
     ),
     "plan": (
         "Plan Mode is active. Explore the project with read tools, available Plan MCP tools and checked read-only "
-        "run_command calls before asking about decisions that affect the plan. "
+        "run_command calls. Establish the facts first, then explain the trade-offs for choices that affect the plan. "
         "Read-only Bash supports quoted arguments, && chains, | pipelines, read-only redirections, and simple "
         "$NAME or ${NAME} environment references. Quote variable references to preserve argument boundaries. "
         "Bash-managed variables, glob expansion, command substitution, and complex parameter expressions are refused. "
         "For a necessary extra check or test, submit one supported command with a purpose for one-time approval. "
         "Tests and scripts may write caches or other files. Source changes, dependency installation and implementation "
         "require Work Mode. If refused, use another read operation or explain what remains unverified. "
-        "When ready, call request_plan_approval alone with the complete Markdown plan, including the goal, "
-        "implementation steps and validation. Include all current decisions in each revision. "
-        "Delivery ends this Turn. Only the user can decide to start implementation."
+        "Once you have enough information, call request_plan_approval alone with the complete Markdown plan, "
+        "including the goal, implementation steps and validation. Answer an ordinary follow-up with a Reply. "
+        "For substantive changes, deliver a self-contained revision with all decisions that still apply before "
+        "implementation. If the user asks to proceed, call request_plan_approval again with the complete current plan. "
+        "Delivery ends this Turn. Only the user can approve implementation. You cannot switch to Work Mode."
     ),
 }
 

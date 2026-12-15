@@ -12,6 +12,7 @@ from textual.content import Content
 from textual.highlight import HighlightTheme, highlight
 from textual.layout import Layout
 from textual.layouts.grid import GridLayout
+from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Button, Markdown, Static
 from textual.widgets._markdown import MarkdownBullet, MarkdownTable, MarkdownTableContent
@@ -231,20 +232,35 @@ class ReplyMarkdown(Markdown):
 
 
 class PlanHeading(Horizontal):
+    class Implement(Message):
+        def __init__(self, heading: "PlanHeading") -> None:
+            super().__init__()
+            self.heading = heading
+
     def __init__(self, turn_id: int | None, markdown: str) -> None:
         super().__init__()
         self.turn_id = turn_id
         self.markdown = markdown
         self.status = Static("", markup=False)
+        self.implement = Button("Implement plan", compact=True)
+        self.implement.display = False
+
+    def set_pending(self, pending: bool) -> None:
+        self.status.update("Pending review" if pending else "")
+        self.implement.display = pending
 
     def compose(self) -> ComposeResult:
         yield Static("Plan", classes="message-marker", markup=False)
         yield self.status
+        yield self.implement
         yield Button("Copy plan", compact=True)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
-        self.app.copy_to_clipboard(self.markdown)
+        if event.button is self.implement:
+            self.post_message(self.Implement(self))
+        else:
+            self.app.copy_to_clipboard(self.markdown)
 
 
 class ReplyMessage(Horizontal):
