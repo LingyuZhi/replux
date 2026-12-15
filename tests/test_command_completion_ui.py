@@ -9,7 +9,7 @@ from textual.widgets import TextArea
 from textual.worker import WorkerCancelled
 
 from replux.agent import create_agent
-from replux.commands import Command, CommandContext, CommandRegistry, CommandResult, create_command_registry
+from replux.commands import CommandContext, CommandRegistry, CommandResult, create_command_registry
 from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config
@@ -24,10 +24,8 @@ def recording_app() -> tuple[RepluxApp, list[str]]:
         dispatched.append(context.input.raw)
         return CommandResult("Done.")
 
-    commands = create_command_registry().complete()
-    commands.insert(4, Command("review", "Review changes.", "/review [focus]", "prompt", record))
     registry = CommandRegistry()
-    for command in commands:
+    for command in create_command_registry().complete():
         registry.register(replace(command, type="local", handler=record))
     agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
     return RepluxApp(agent, model="test", registry=registry), dispatched
@@ -227,7 +225,8 @@ async def test_busy_rows_explain_why_and_remain_inert_until_the_turn_finishes() 
             await pilot.press("/")
             rows = screen_lines(app)
             assert "Ctrl+C to cancel" in rows[-11] and "Busy" in rows[-8]
-            assert "Busy" not in rows[-9] and "Busy" not in rows[-6]
+            assert "/review" in rows[-6] and "Busy" in rows[-6]
+            assert "Busy" not in rows[-9] and "Busy" not in rows[-5]
             assert sum(text_color(app, "/plan", row=-8)) < sum(text_color(app, "/status", row=-9))
             await pilot.click(offset=text_position(app, "/plan [task]"))
             assert prompt.text == "/" and prompt.has_focus

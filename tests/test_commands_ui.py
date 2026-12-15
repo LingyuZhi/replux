@@ -243,7 +243,8 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         await pilot.press(*query, "enter")
         screen = screen_text(app)
         usages = [
-            "/help (/h)", "/status", "/plan [task]", "/work [task]", "/compact [focus] (/compress)",
+            "/help (/h)", "/status", "/plan [task]", "/work [task]", "/review [focus] · idle only",
+            "/compact [focus] (/compress)",
             "/session (/sessions)", "/memory",
             "/permission [mode] (/permissions)", "/mcp",
             "/clear (/new) · idle only", "/exit (/quit) · idle only",
@@ -354,7 +355,8 @@ async def test_mcp_tools_and_reconnect_use_the_exact_configured_name(tmp_path: P
 @pytest.mark.parametrize("cancel", [False, True], ids=["streaming", "cleanup"])
 @pytest.mark.parametrize("commands", [
     [
-        ("/session", "/session"), ("/memory", "/memory"), ("/permission strict", "/permission"),
+        ("/review Check errors", "/review"), ("/session", "/session"), ("/memory", "/memory"),
+        ("/permission strict", "/permission"),
         ("/mcp", "/mcp"), ("/clear", "/clear"), ("/exit", "/exit"),
     ],
     [

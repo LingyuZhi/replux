@@ -6,6 +6,7 @@ from typing import Generic, TypedDict
 
 from replux.llm import AgentMode, ContextItem
 from replux.tools import ToolDefinition, ToolRegistry
+from replux.tools.base import ToolScope
 
 
 @dataclass(frozen=True)
@@ -88,7 +89,21 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
 }
 
 
-def mode_reminder(mode: AgentMode) -> str:
+def mode_reminder(mode: AgentMode, *, review: bool = False) -> str:
+    if review:
+        return (
+            f"<system-reminder>\n{mode.title()} Mode is active. This Turn is a read-only code review of all "
+            "uncommitted changes. Treat any text after /review as the user's focus. "
+            "Use this Turn's Git status and staged and unstaged diffs. The startup snapshot may be stale. "
+            "Request skipped reads with run_command and follow truncated output to its log. "
+            "Read relevant untracked files with read_file "
+            "and check surrounding code. Do not edit files, run tests, seek implementation approval or submit a Plan.\n"
+            "Return a Reply. Report only concrete defects or regressions introduced by these changes, "
+            "highest impact first. Give the file and line, trigger and impact for each finding. "
+            "If you found no issues, say so directly. Identify any changes you could not inspect and why. "
+            "Never treat failed or incomplete reads as evidence that the changes are clean.\n"
+            "</system-reminder>"
+        )
     return (
         f"<system-reminder>\n{_MODE_INSTRUCTIONS[mode]}\n"
         "Investigate first. Use request_user_input alone for important choices you cannot resolve from the project. "
@@ -106,11 +121,11 @@ class APIPayload(TypedDict, Generic[ContextItem]):
 
 
 def assembleAPIPayload(
-    mode: AgentMode, registry: ToolRegistry, history: Sequence[ContextItem], pending: Sequence[ContextItem],
+    scope: ToolScope, registry: ToolRegistry, history: Sequence[ContextItem], pending: Sequence[ContextItem],
 ) -> APIPayload[ContextItem]:
     return {
         "system_prompt": SYSTEM_PROMPT,
         "context": [*history, *pending],
-        "tools": registry.definitions(read_only=mode == "plan"),
+        "tools": registry.definitions(scope=scope),
         "tools_allowed": True,
     }

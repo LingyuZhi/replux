@@ -11,6 +11,9 @@ from replux.llm import AgentMode, LLMClient
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
 
 
+TaskKind = Literal["reply", "review", "compact"]
+
+
 @dataclass(frozen=True)
 class ParsedCommand:
     raw: str
@@ -120,7 +123,7 @@ class UIController(Protocol):
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None: ...
     def show_permission_mode(self) -> None: ...
     def switch_permission_mode(self, mode: PermissionMode) -> None: ...
-    def submit_task(self, text: str, *, compact: bool = False) -> None: ...
+    def submit_task(self, text: str, *, kind: TaskKind = "reply") -> None: ...
     def queue_compaction(self, focus: str) -> None: ...
 
 
@@ -247,7 +250,7 @@ def _compact(context: CommandContext) -> None:
     if context.ui.is_busy:
         context.ui.queue_compaction(focus)
     else:
-        context.ui.submit_task(focus, compact=True)
+        context.ui.submit_task(focus, kind="compact")
 
 
 def _permission(context: CommandContext) -> None:
@@ -345,6 +348,11 @@ def create_command_registry() -> CommandRegistry:
         name="work", description="Switch to Work Mode.", usage="/work [task]",
         argument_hint="Add a task to start work immediately.",
         type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("work", ctx.input.arguments),
+    ))
+    registry.register(Command(
+        name="review", description="Review uncommitted changes without editing files.", usage="/review [focus]",
+        argument_hint="Add a focus for the review.",
+        type="prompt", handler=lambda ctx: ctx.ui.submit_task(ctx.input.raw, kind="review"),
     ))
     registry.register(Command(
         name="compact", aliases=("compress",), description="Summarize older context and keep the Transcript.",

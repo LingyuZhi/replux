@@ -25,7 +25,9 @@ from textual.widgets import Collapsible, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
 from replux.command_menu import CommandMenu, PermissionModeMenu
-from replux.commands import CommandDispatcher, CommandParser, CommandRegistry, CommandResult, create_command_registry
+from replux.commands import (
+    CommandDispatcher, CommandParser, CommandRegistry, CommandResult, TaskKind, create_command_registry,
+)
 from replux.context_budget import ContextBudget
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
@@ -938,17 +940,17 @@ class RepluxApp(App[None]):
             self._manual_compaction = "queued"
             self._show_activity()
 
-    def submit_task(self, text: str, *, compact: bool = False) -> None:
+    def submit_task(self, text: str, *, kind: TaskKind = "reply") -> None:
         self._dismiss_panel()
         prompt = self.query_one("#prompt", TextArea)
         draft = prompt.text
         prompt.clear()
-        self._start_request(text, draft, compact=compact)
+        self._start_request(text, draft, kind=kind)
 
-    def _start_request(self, text: str, draft: str, *, compact: bool = False) -> None:
+    def _start_request(self, text: str, draft: str, *, kind: TaskKind = "reply") -> None:
         self._generating = True
         self._composer.start()
-        self._run_request(text, draft, compact=compact)
+        self._run_request(text, draft, kind=kind)
 
     async def new_session(self) -> None:
         await self._select_session("new")
@@ -1013,8 +1015,10 @@ class RepluxApp(App[None]):
         self._composer.show_action(action)
 
     @work(name="request", description="Show Agent activity")
-    async def _run_request(self, text: str, draft: str, *, compact: bool = False) -> None:
-        operation = self._show_compaction(text) if compact else self._show_reply(text, draft)
+    async def _run_request(self, text: str, draft: str, *, kind: TaskKind) -> None:
+        operation = self._show_compaction(text) if kind == "compact" else self._show_reply(
+            text, draft, review=kind == "review",
+        )
         task = self._activity_task = asyncio.create_task(operation)
         try:
             await asyncio.shield(task)
@@ -1080,7 +1084,7 @@ class RepluxApp(App[None]):
                 Static(message, classes="turn-outcome", markup=False),
             )
 
-    async def _show_reply(self, user_input: str, draft: str) -> None:
+    async def _show_reply(self, user_input: str, draft: str, *, review: bool) -> None:
         transcript = self.query_one("#transcript-content", Vertical)
         user = UserMessage(user_input)
         reply: ReplyMessage | None = None
@@ -1228,7 +1232,7 @@ class RepluxApp(App[None]):
             if self._cancelling:
                 raise asyncio.CancelledError
             try:
-                events = self._agent.stream_reply(user_input)
+                events = self._agent.stream_reply(user_input, review=review)
             except SessionChanged as error:
                 await user.remove()
                 self.query_one("#prompt", TextArea).load_text(draft)

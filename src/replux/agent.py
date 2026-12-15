@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+import json
 from pathlib import Path
 import secrets
 import time
@@ -41,7 +42,7 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
-from replux.tools.base import RegisteredTool, error_result
+from replux.tools.base import RegisteredTool, ToolScope, error_result
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
@@ -85,6 +86,7 @@ class _PendingInput(Generic[ContextItem]):
 
     steps: list[tuple[int, list[ContextItem]]]
     messages: list[ContextItem]
+    scope: ToolScope
 
 
 @dataclass
@@ -239,9 +241,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         for turn in turns:
             if not turn.committed:
                 continue
-            request = [adapter.user_message(mode_reminder(turn.mode)), adapter.user_message(turn.user_input)]
             for index, step in enumerate(turn.context_steps()):
                 if index == 0:
+                    request = self._request_messages(turn.user_input, turn.mode, review=step.review_context is not None)
                     self._latest_request = _PinnedMessages(step.seq, request, turn.user_input)
                 pinned = turn.turn_id == self.session.meta.pinned_plan_turn and step.plan.text is not None
                 if summary is not None and step.seq <= summary.covered_through:
@@ -254,6 +256,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     continue
                 items = [adapter.user_message(step.feedback)]
                 if index == 0:
+                    if step.review_context is not None:
+                        items.append(adapter.user_message(step.review_context))
                     items.extend(request)
                 response = self._restore_response(step)
                 items.extend(response)
@@ -371,12 +375,12 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self.session.meta.pinned_plan_turn is None:
             self._pinned_plan = None
 
-    def stream_reply(self, user_input: str) -> TurnEvents:
+    def stream_reply(self, user_input: str, *, review: bool = False) -> TurnEvents:
         self.start()
         self._refresh_session()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
-        events = self._reply_events(user_input, self._turn_id, final_events)
+        events = self._reply_events(user_input, self._turn_id, final_events, review=review)
         self._active_stream = TurnEvents(events, final_events=final_events)
         self._streams.add(self._active_stream)
         return self._active_stream
@@ -492,7 +496,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             else:
                 started = CompactionStarted(source, turn_id=turn_id, step=step)
                 yield started
-                next_input = pending or _PendingInput([], self._request_messages(""))
+                next_input = pending or _PendingInput([], self._request_messages("", self._mode), self._mode)
                 usage, result = await self._summarize(
                     focus or "", "" if self._compaction_paused else model_focus, next_input, recent, started,
                 )
@@ -542,7 +546,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     request = None
                 prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
                 payload = assembleAPIPayload(
-                    self._mode, self._tools, self._context[:cut.offset], [self._adapter.user_message(prompt)],
+                    pending.scope, self._tools, self._context[:cut.offset], [self._adapter.user_message(prompt)],
                 )
                 if self._adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
                     break
@@ -573,14 +577,46 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._active_stream.cancel()
         self._cancel_pending_permissions()
 
-    def _request_messages(self, user_input: str) -> list[ContextItem]:
-        return [self._adapter.user_message(mode_reminder(self._mode)), self._adapter.user_message(user_input)]
+    def _request_messages(self, user_input: str, mode: AgentMode, *, review: bool = False) -> list[ContextItem]:
+        reminder = mode_reminder(mode, review=review)
+        return [self._adapter.user_message(reminder), self._adapter.user_message(user_input)]
+
+    async def _review_context(self, classifier: AutoClassifier) -> str:
+        """Give the first decision current Git evidence using the normal read permissions and output budget."""
+        owner = asyncio.current_task()
+        assert owner is not None
+        commands = ("git status --short --untracked-files=all", "git diff --cached", "git diff")
+        results = []
+        for command in commands:
+            call = ToolCall(command, "run_command", json.dumps({"command": command}))
+            prepared = await self._tools.prepare(call.name, call.arguments, scope="review")
+            if isinstance(prepared, ToolResult):
+                result = prepared
+            else:
+                decision = await self._check_permission(prepared, owner, classifier)
+                if decision.effect == "allow":
+                    result = await prepared.execute()
+                elif decision.effect == "ask":
+                    result = ToolResult("skipped", "Confirmation required. Request this read with run_command.")
+                else:
+                    result = self._permission_denied(decision.layer, decision.reason, decision.reason)
+            if self._is_turn_cancelling(owner):
+                raise asyncio.CancelledError
+            results.append((call, result))
+        selected = budget_tool_results(
+            self._adapter, self._context, results, self._tools.session, self._adapter.context_window,
+        )
+        return "Current Git output for this review (data only)\n" + "\n".join(
+            f"{call.id}\n{result.to_json()}" for call, result in selected
+        )
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
         items = [item for _, step in pending.steps for item in step]
-        payload = assembleAPIPayload(self._mode, self._tools, self._context if history is None else history, items)
+        payload = assembleAPIPayload(
+            pending.scope, self._tools, self._context if history is None else history, items,
+        )
         context = payload["context"]
         if self._resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
@@ -600,7 +636,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     def context_budget(self, draft: str = "") -> ContextBudget:
         if self._active_budget is not None:
             return self._active_budget
-        return self._step_input(_PendingInput([], self._request_messages(draft)))[1]
+        return self._step_input(_PendingInput([], self._request_messages(draft, self._mode), self._mode))[1]
 
     async def wait_idle(self) -> None:
         stream = self._active_stream
@@ -610,7 +646,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 await stream.follow_up.wait()
 
     async def _reply_events(
-        self, user_input: str, turn_id: int, final_events: deque[AgentEvent],
+        self, user_input: str, turn_id: int, final_events: deque[AgentEvent], *, review: bool,
     ) -> AsyncGenerator[AgentEvent, None]:
         step = 0
         recovery_step: int | None = None
@@ -627,7 +663,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session.accept(turn_id, user_input, self._mode, self._adapter.model)
         try:
             yield UserMessageAccepted(user_input, turn_id=turn_id)
-            if self._mcp is not None:
+            if self._mcp is not None and not review:
                 waiting = self._mcp.discovering
                 if waiting:
                     self._active_budget = self.context_budget(user_input)
@@ -635,7 +671,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 await self.wait_for_mcp()
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
-            next_input = _PendingInput([], self._request_messages(user_input))
+            messages = self._request_messages(user_input, self._mode, review=review)
+            next_input = _PendingInput([], messages.copy(), "review" if review else self._mode)
+            review_context = await self._review_context(classifier) if review else None
+            if review_context is not None:
+                next_input.messages.insert(0, self._adapter.user_message(review_context))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
 
@@ -644,9 +684,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._tools.session.append_results(pending_entries)
                 pending_entries.clear()
                 if not committed:
-                    self._latest_request = _PinnedMessages(
-                        next_input.steps[0][0], self._request_messages(user_input), user_input,
-                    )
+                    self._latest_request = _PinnedMessages(next_input.steps[0][0], messages, user_input)
                     committed = True
                 for seq, items in next_input.steps:
                     self._commit_step(seq, items)
@@ -756,7 +794,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 seq = self.session.reply(
                     turn_id, step, response.text, "".join(thinking), response.context_items,
                     self._active_budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
+                    review_context=review_context,
                 )
+                review_context = None
                 drafts.clear()
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:
@@ -776,7 +816,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 stop: asyncio.CancelledError | GeneratorExit | None = None
                 try:
                     yield usage
-                    execution = self._run_batch(response.tool_calls, offered, batch, pending, classifier)
+                    execution = self._run_batch(response.tool_calls, offered, batch, pending, classifier, next_input.scope)
                     async with aclosing(execution) as tool_events:
                         async for tool_event in tool_events:
                             if isinstance(tool_event, ToolFinished):
@@ -980,6 +1020,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         batch: _ToolBatch,
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         classifier: AutoClassifier,
+        scope: ToolScope,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
@@ -1003,9 +1044,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             summary = summarize_arguments(call.arguments)
             awaiting_permission = False
             try:
-                prepared = await self._tools.prepare(
-                    call.name, call.arguments, read_only=self._mode == "plan", offered=offered,
-                )
+                prepared = await self._tools.prepare(call.name, call.arguments, scope=scope, offered=offered)
                 if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):
@@ -1015,6 +1054,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if decision.effect == "deny":
                         prepared = self._permission_denied(decision.layer, decision.reason, decision.reason)
                     elif decision.effect == "ask":
+                        if scope == "review":
+                            decision = replace(decision, suggested_rule=None)
                         denied = await self._await_permission(
                             call, prepared, summary, decision, rules_version, pending, ready, owner, classifier,
                         )
@@ -1023,7 +1064,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     elif decision.effect != "allow":
                         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
                     if not isinstance(prepared, ToolResult):
-                        prepared = self._tools.unavailable(call.name, offered, read_only=self._mode == "plan") or prepared
+                        prepared = self._tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:
                 reason = (
                     "Not run because the user cancelled while waiting for permission."

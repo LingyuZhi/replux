@@ -294,9 +294,10 @@ class LLMClient(ABC):
         """Whether another Turn may start; cleanup counts as active work."""
 
     @abstractmethod
-    def stream_reply(self, user_input: str) -> ReplyStream:
+    def stream_reply(self, user_input: str, *, review: bool = False) -> ReplyStream:
         """Yield located Turn events, reporting known failures before a failed terminal event.
 
+        A workspace review restricts just this Turn to read-only tools.
         The caller must close an abandoned stream and let tool cleanup finish.
         """
 

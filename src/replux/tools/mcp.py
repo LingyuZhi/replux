@@ -20,7 +20,7 @@ from referencing.exceptions import Unresolvable
 from replux.mcp_schema import input_validator_class
 from replux.tools.base import (
     FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES, PreparedToolCall, RegisteredTool, Tool, ToolCategory,
-    ToolDefinition, ToolParams, ToolResult, error_result, run_file_operation,
+    ToolDefinition, ToolParams, ToolResult, ToolScope, error_result, run_file_operation,
 )
 from replux.tools.image import ToolImage
 from replux.tools.session import SessionDirectory
@@ -132,8 +132,8 @@ class MCPToolWrapper(RegisteredTool):
     def plan_allowed(self) -> bool:
         return self._plan_allowed
 
-    async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
-        if read_only and not self.plan_allowed:
+    async def prepare(self, arguments: str, *, scope: ToolScope) -> PreparedToolCall | ToolResult:
+        if scope == "plan" and not self.plan_allowed:
             return self.plan_denied()
         try:
             params = json.loads(arguments)
@@ -282,7 +282,9 @@ class LoadMCPTools(Tool[LoadMCPToolsParams]):
     def plan_allowed(self) -> bool:
         return bool(self._plan_tools)
 
-    async def prepare_plan(self, params: LoadMCPToolsParams, call: PreparedToolCall) -> PreparedToolCall:
+    async def prepare_restricted(
+        self, params: LoadMCPToolsParams, call: PreparedToolCall, *, scope: ToolScope,
+    ) -> PreparedToolCall:
         return replace(call, execute=partial(self.execute, params, read_only=True))
 
     async def execute(self, params: LoadMCPToolsParams, *, read_only: bool = False) -> ToolResult:

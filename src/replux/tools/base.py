@@ -18,6 +18,7 @@ from replux.tools.session import SessionDirectory
 
 
 ToolCategory = Literal["read", "write", "execute", "interactive"]
+ToolScope = Literal["work", "plan", "review"]
 ToolStatus = Literal["success", "error", "cancelled", "skipped", "unknown"]
 
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
@@ -25,6 +26,7 @@ OUTPUT_LIMIT_BYTES = 50 * 1024
 IMAGE_INPUT_DISABLED = "Images not sent. Image input is disabled."
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
+_REVIEW_TOOLS = frozenset({"read_file", "find_files", "search_content", "run_command"})
 
 
 @dataclass(frozen=True)
@@ -150,13 +152,14 @@ class RegisteredTool(ABC):
     loaded: bool = True
     load_hint: str = ""
     plan_description: str | None = None
+    review_description: str | None = None
 
     @abstractmethod
     def definition(self) -> ToolDefinition:
         """Describe this tool to the model."""
 
     @abstractmethod
-    async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
+    async def prepare(self, arguments: str, *, scope: ToolScope) -> PreparedToolCall | ToolResult:
         """Validate a call without starting work or requesting permission."""
 
     @property
@@ -191,7 +194,7 @@ class BuiltinTool(RegisteredTool, Generic[Params]):
             raise ValueError(f"Tool {self.name} parameters must be a JSON object.")
         return ToolDefinition(self.name, self.description, schema)
 
-    async def prepare(self, arguments: str, *, read_only: bool) -> PreparedToolCall | ToolResult:
+    async def prepare(self, arguments: str, *, scope: ToolScope) -> PreparedToolCall | ToolResult:
         try:
             params = self.params_model.model_validate_json(arguments)
         except ValidationError as error:
@@ -200,17 +203,19 @@ class BuiltinTool(RegisteredTool, Generic[Params]):
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {self.name}: {problems}.")
-        if read_only and not self.plan_allowed:
+        if scope == "plan" and not self.plan_allowed:
             return self.plan_denied()
         call = PreparedToolCall(self.name, params.model_dump(), self.category, self.bind(params))
-        return await self.prepare_plan(params, call) if read_only else call
+        return call if scope == "work" else await self.prepare_restricted(params, call, scope=scope)
 
     @abstractmethod
     def bind(self, params: Params) -> Callable[[], Awaitable[ToolResult]]:
         """Create the operation for this call without starting it."""
 
-    async def prepare_plan(self, params: Params, call: PreparedToolCall) -> PreparedToolCall | ToolResult:
-        """Apply Plan Mode constraints before checking permissions."""
+    async def prepare_restricted(
+        self, params: Params, call: PreparedToolCall, *, scope: ToolScope,
+    ) -> PreparedToolCall | ToolResult:
+        """Apply Plan Mode or workspace review constraints before checking permissions."""
         return call
 
 
@@ -262,14 +267,22 @@ class ToolRegistry:
     def offered_tools(self, definitions: Iterable[ToolDefinition]) -> dict[str, RegisteredTool]:
         return {item.name: self._tools[item.name] for item in definitions}
 
-    def definitions(self, *, read_only: bool = False) -> list[ToolDefinition]:
+    def definitions(self, *, scope: ToolScope = "work") -> list[ToolDefinition]:
         visible = []
         for item in self._definitions.values():
             tool = self._tools[item.name]
-            if not tool.loaded or (read_only and not tool.plan_allowed) or (tool.plan_only and not read_only):
+            if not tool.loaded or (tool.plan_only and scope != "plan"):
                 continue
-            if read_only and tool.plan_description is not None:
-                item = replace(item, description=tool.plan_description)
+            if scope == "review":
+                if item.name not in _REVIEW_TOOLS:
+                    continue
+                if tool.review_description is not None:
+                    item = replace(item, description=tool.review_description)
+            elif scope == "plan":
+                if not tool.plan_allowed:
+                    continue
+                if tool.plan_description is not None:
+                    item = replace(item, description=tool.plan_description)
             visible.append(item)
         return visible
 
@@ -284,30 +297,35 @@ class ToolRegistry:
         return tool is not None and tool.category == "read" and tool.parallel_safe
 
     def unavailable(
-        self, name: str, offered: dict[str, RegisteredTool], *, read_only: bool,
+        self, name: str, offered: dict[str, RegisteredTool], *, scope: ToolScope,
     ) -> ToolResult | None:
+        if scope == "review" and name not in _REVIEW_TOOLS:
+            return error_result("review_denied", f"{name} is unavailable during a read-only review.")
         tool = self._tools.get(name)
         if tool is None:
             available = ", ".join(offered) or "none"
             return error_result("unknown_tool", f"Unknown tool: {name}. Available tools: {available}.")
-        if tool.plan_only and not read_only:
+        if tool.plan_only and scope != "plan":
             return error_result("work_mode_denied", f"{name} is only available in Plan Mode.")
         if offered.get(name) is not tool:
-            if read_only and not tool.plan_allowed:
+            if scope == "plan" and not tool.plan_allowed:
                 # Unoffered built-ins validate arguments before refusing a call.
                 return tool.plan_denied() if name in offered else None
             return error_result("unknown_tool", f"{name} is unavailable in this Step. {tool.load_hint}")
         return None
 
     async def prepare(
-        self, name: str, arguments: str, *, read_only: bool = False, offered: dict[str, RegisteredTool] | None = None,
+        self, name: str, arguments: str, *, scope: ToolScope = "work", offered: dict[str, RegisteredTool] | None = None,
     ) -> PreparedToolCall | ToolResult:
         """Validate without starting work; return a prepared call or a rejection."""
         if offered is None:
-            offered = self.offered_tools(self.definitions(read_only=read_only))
-        if rejection := self.unavailable(name, offered, read_only=read_only):
+            offered = self.offered_tools(self.definitions(scope=scope))
+        if rejection := self.unavailable(name, offered, scope=scope):
             return rejection
-        return await self.get(name).prepare(arguments, read_only=read_only)
+        prepared = await self.get(name).prepare(arguments, scope=scope)
+        if scope == "review" and isinstance(prepared, PreparedToolCall) and prepared.category != "read":
+            return error_result("review_denied", "Only read-only tools can run during a review.")
+        return prepared
 
     async def execute(self, name: str, arguments: str) -> ToolResult:
         """Validate raw model arguments, then run the tool."""

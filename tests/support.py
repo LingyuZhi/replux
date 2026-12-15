@@ -107,7 +107,7 @@ class ScriptedAgent(LLMClient):
     def is_idle(self) -> bool:
         return not self._busy
 
-    async def stream_reply(self, user_input: str) -> AsyncGenerator[AgentEvent, None]:
+    async def stream_reply(self, user_input: str, *, review: bool = False) -> AsyncGenerator[AgentEvent, None]:
         if not self.is_idle:
             raise RuntimeError("A reply is already in progress.")
         self._busy = True

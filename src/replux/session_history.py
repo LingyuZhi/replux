@@ -52,6 +52,7 @@ class SavedStep:
     results: dict[str, SavedResult] = field(default_factory=dict)
     plan: PlanDelivery = field(default_factory=PlanDelivery)
     plan_drafts: dict[str, str] = field(default_factory=dict)
+    review_context: str | None = None
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -211,6 +212,8 @@ def _assistant(row: dict[str, Any], protocol: str) -> SavedStep:
     drafts = row.get("plan_drafts", {})
     _require(isinstance(drafts, dict) and all(isinstance(value, str) for value in drafts.values()))
     step.plan_drafts = drafts
+    if "review_context" in row:
+        step.review_context = _text(row, "review_context")
     if not step.native:
         _require(not calls and not step.feedback)
         return step

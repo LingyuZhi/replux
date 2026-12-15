@@ -10,7 +10,7 @@ from typing import BinaryIO
 from pydantic import Field
 
 from replux.tools.base import (
-    CommandLog, OUTPUT_LIMIT_BYTES, PreparedToolCall, Tool, ToolParams, ToolResult, ToolStatus, error_result,
+    CommandLog, OUTPUT_LIMIT_BYTES, PreparedToolCall, Tool, ToolParams, ToolResult, ToolScope, ToolStatus, error_result,
 )
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
 from replux.tools.plan_command import PlanCommandError, checked_plan_command
@@ -50,6 +50,10 @@ class RunCommandParams(ToolParams):
 
 class RunCommandTool(Tool[RunCommandParams]):
     name = "run_command"
+    review_description = (
+        "Run a checked read-only Bash command for this review. Use git status and git diff to inspect changes. "
+        "Tests, scripts and writes are unavailable. Use read_file on log_path for omitted output."
+    )
     description = (
         "Run a short Bash command. In Work Mode, if the user asks to run a specific command, pass it unchanged. "
         "When the user gives only a goal, prefer a dedicated tool if one fits. "
@@ -94,7 +98,9 @@ class RunCommandTool(Tool[RunCommandParams]):
         self.byte_limit = byte_limit
         self.log_limit = log_limit
 
-    async def prepare_plan(self, params: RunCommandParams, call: PreparedToolCall) -> PreparedToolCall | ToolResult:
+    async def prepare_restricted(
+        self, params: RunCommandParams, call: PreparedToolCall, *, scope: ToolScope,
+    ) -> PreparedToolCall | ToolResult:
         environment = dict(os.environ)
         try:
             command, verification = await checked_plan_command(
@@ -102,6 +108,8 @@ class RunCommandTool(Tool[RunCommandParams]):
                 timeout_seconds=float(params.timeout_seconds),
             )
         except PlanCommandError as error:
+            if scope == "review":
+                return error_result("review_denied", f"Read-only review refused this command. {error}")
             return error_result(
                 "plan_mode_denied", f"Plan Mode refused this command: {error} "
                 "Use another read tool, or switch with /work and submit a new task in Work Mode.",
