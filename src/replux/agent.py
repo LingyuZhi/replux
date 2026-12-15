@@ -581,28 +581,48 @@ class Agent(LLMClient, Generic[ContextItem]):
         reminder = mode_reminder(mode, review=review)
         return [self._adapter.user_message(reminder), self._adapter.user_message(user_input)]
 
-    async def _review_context(self, classifier: AutoClassifier) -> str:
-        """Give the first decision current Git evidence using the normal read permissions and output budget."""
+    async def _review_read(self, call: ToolCall, classifier: AutoClassifier) -> ToolResult:
         owner = asyncio.current_task()
         assert owner is not None
+        prepared = await self._tools.prepare(call.name, call.arguments, scope="review")
+        if isinstance(prepared, ToolResult):
+            return prepared
+        permission = await self._check_permission(prepared, owner, classifier)
+        if isinstance(permission, ToolResult):
+            return permission
+        if permission is not None:
+            return ToolResult("skipped", "Confirmation required. Request this read with run_command.")
+        result = await prepared.execute()
+        if self._is_turn_cancelling(owner):
+            raise asyncio.CancelledError
+        return result
+
+    async def _review_context(self, classifier: AutoClassifier) -> str:
+        """Give the first decision current Git evidence using the normal read permissions and output budget."""
+        def git(cwd: Path, command: str) -> ToolCall:
+            return ToolCall(f"{cwd}: {command}", "run_command", json.dumps({"command": command, "cwd": str(cwd)}))
+
         commands = ("git status --short --untracked-files=all", "git diff --cached", "git diff")
         results = []
-        for command in commands:
-            call = ToolCall(command, "run_command", json.dumps({"command": command}))
-            prepared = await self._tools.prepare(call.name, call.arguments, scope="review")
-            if isinstance(prepared, ToolResult):
-                result = prepared
-            else:
-                decision = await self._check_permission(prepared, owner, classifier)
-                if decision.effect == "allow":
-                    result = await prepared.execute()
-                elif decision.effect == "ask":
-                    result = ToolResult("skipped", "Confirmation required. Request this read with run_command.")
-                else:
-                    result = self._permission_denied(decision.layer, decision.reason, decision.reason)
-            if self._is_turn_cancelling(owner):
-                raise asyncio.CancelledError
-            results.append((call, result))
+        worktrees = deque([Path(".")])
+        while worktrees:
+            cwd = worktrees.popleft()
+            for command in commands:
+                call = git(cwd, command)
+                results.append((call, await self._review_read(call, classifier)))
+            if not (self._root / cwd / ".gitmodules").is_file():
+                continue
+            # Each populated submodule needs its own checked Git commands and filter configuration.
+            listing = git(cwd, "git ls-files --stage -z | rg --null-data '^160000 '")
+            gitlinks = await self._review_read(listing, classifier)
+            if gitlinks.status != "success" or "truncated_by" in gitlinks.details:
+                results.append((listing, gitlinks))
+                continue
+            assert gitlinks.log is not None
+            for entry in gitlinks.output[gitlinks.log.preview_start:].split("\0")[:-1]:
+                path = cwd / entry.split("\t", 1)[1]
+                if (self._root / path / ".git").exists():
+                    worktrees.append(path)
         selected = budget_tool_results(
             self._adapter, self._context, results, self._tools.session, self._adapter.context_window,
         )
@@ -673,6 +693,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     yield MCPWaitChanged(False, turn_id=turn_id)
             messages = self._request_messages(user_input, self._mode, review=review)
             next_input = _PendingInput([], messages.copy(), "review" if review else self._mode)
+            # Git output is application context for the first decision. Only model calls start a Tool Batch.
             review_context = await self._review_context(classifier) if review else None
             if review_context is not None:
                 next_input.messages.insert(0, self._adapter.user_message(review_context))
@@ -915,7 +936,8 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _check_permission(
         self, prepared: PreparedToolCall, owner: asyncio.Task[object], classifier: AutoClassifier,
-    ) -> PermissionDecision:
+    ) -> PermissionDecision | ToolResult | None:
+        """Return a pending question, an immediate rejection or None to proceed."""
         decision = await self._permissions.check(
             prepared.name,
             prepared.params,
@@ -926,7 +948,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         if self._is_turn_cancelling(owner):
             raise asyncio.CancelledError
-        return decision
+        if decision.effect == "allow":
+            return None
+        if decision.effect == "deny":
+            return self._permission_denied(decision.layer, decision.reason, decision.reason)
+        if decision.effect == "ask":
+            return decision
+        raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
 
     async def _await_permission(
         self,
@@ -944,11 +972,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             if self._is_turn_cancelling(owner):
                 raise asyncio.CancelledError
             if self._rules_version != rules_version:
-                decision = await self._check_permission(prepared, owner, classifier)
-                if decision.effect == "allow":
-                    return None
-                if decision.effect == "deny":
-                    return self._permission_denied(decision.layer, decision.reason, decision.reason)
+                updated = await self._check_permission(prepared, owner, classifier)
+                if not isinstance(updated, PermissionDecision):
+                    return updated
+                decision = updated
             allowed_decisions = (
                 STRICT_PERMISSION_RESOLUTIONS
                 if self._permission_mode == "strict" or decision.suggested_rule is None
@@ -1050,21 +1077,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if not isinstance(prepared, ToolResult):
                     awaiting_permission = True
                     rules_version = self._rules_version
-                    decision = await self._check_permission(prepared, owner, classifier)
-                    if decision.effect == "deny":
-                        prepared = self._permission_denied(decision.layer, decision.reason, decision.reason)
-                    elif decision.effect == "ask":
+                    permission = await self._check_permission(prepared, owner, classifier)
+                    if isinstance(permission, PermissionDecision):
                         if scope == "review":
-                            decision = replace(decision, suggested_rule=None)
-                        denied = await self._await_permission(
-                            call, prepared, summary, decision, rules_version, pending, ready, owner, classifier,
+                            permission = replace(permission, suggested_rule=None)
+                        permission = await self._await_permission(
+                            call, prepared, summary, permission, rules_version, pending, ready, owner, classifier,
                         )
-                        if denied is not None:
-                            prepared = denied
-                    elif decision.effect != "allow":
-                        raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
-                    if not isinstance(prepared, ToolResult):
-                        prepared = self._tools.unavailable(call.name, offered, scope=scope) or prepared
+                    prepared = permission or self._tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:
                 reason = (
                     "Not run because the user cancelled while waiting for permission."

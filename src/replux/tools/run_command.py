@@ -105,7 +105,7 @@ class RunCommandTool(Tool[RunCommandParams]):
         try:
             command, verification = await checked_plan_command(
                 params.command, cwd=_resolve_cwd(self._root, params.cwd), env=environment,
-                timeout_seconds=float(params.timeout_seconds),
+                timeout_seconds=float(params.timeout_seconds), review=scope == "review",
             )
         except PlanCommandError as error:
             if scope == "review":

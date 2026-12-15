@@ -31,7 +31,7 @@ class _Command:
 
 async def checked_plan_command(
     command: str, *, cwd: Path, env: Mapping[str, str],
-    timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
+    timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS, review: bool = False,
 ) -> tuple[str, PlanVerification | None]:
     """Return literal Bash and the approval required for a single verification."""
     commands = _literal_commands(command, env)
@@ -40,7 +40,8 @@ async def checked_plan_command(
         if verification := _plan_verification(words, cwd):
             return shlex.join(["command", *words]), verification
     checked = [
-        (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.connector == "|"))
+        (_check_command(item.words, review=review),
+         _check_redirections(item.redirections, piped_input=item.connector == "|"))
         for item in commands
     ]
     for item in commands:
@@ -454,13 +455,13 @@ def _plan_verification(words: list[str], cwd: Path) -> PlanVerification | None:
     return PlanVerification(cwd, purpose, tuple(cwd / target for target in operands))
 
 
-def _check_command(words: list[str]) -> list[str]:
+def _check_command(words: list[str], *, review: bool) -> list[str]:
     name, *arguments = words
     if name == "find":
         _check_find(arguments)
         return words
     if name == "git":
-        return _check_git(arguments)
+        return _check_git(arguments, review=review)
     rules = _RULES.get(name)
     if rules is None:
         raise PlanCommandError(
@@ -515,7 +516,7 @@ def _git_parts(arguments: list[str]) -> tuple[list[str], str, list[str]]:
     return prefix, arguments[index], arguments[index + 1:]
 
 
-def _check_git(arguments: list[str]) -> list[str]:
+def _check_git(arguments: list[str], *, review: bool) -> list[str]:
     prefix, subcommand, remaining = _git_parts(arguments)
     _check_options(remaining, _GIT_RULES[subcommand])
     options: list[str] = []
@@ -523,7 +524,10 @@ def _check_git(arguments: list[str]) -> list[str]:
         options.extend(["--no-ext-diff", "--no-textconv"])
     if subcommand in {"log", "show"}:
         options.append("--no-show-signature")
-    if subcommand != "ls-files":
+    if review and subcommand in {"status", "diff"}:
+        # Show gitlink changes. A review inspects each nested worktree separately.
+        options.append("--ignore-submodules=dirty")
+    elif subcommand != "ls-files":
         options.append("--ignore-submodules=all")
     return [*_GIT_GUARDS, *prefix, subcommand, *options, *remaining]
 

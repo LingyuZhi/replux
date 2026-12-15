@@ -275,3 +275,83 @@ async def test_initial_review_distinguishes_a_denied_diff_from_a_truncated_diff(
     assert "AM large.txt" in changes and "+Last line" in changes
     assert "Beginning of the file" not in changes and "log_path" in changes and "omitted" in changes
     assert "Unstaged content" not in changes and "permission_denied" in changes
+
+
+async def test_strict_review_waits_for_permission_before_sending_the_staged_diff(
+    main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(main_checkout)
+    transport = RecordingTransport([
+        tool_response("anthropic", command_call("staged", "git diff --cached")),
+        text_response("anthropic", "No defects found in the staged diff."),
+    ])
+    agent = create_agent(provider_config(), transport=transport, permission_mode="strict")
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(100, 40)) as pilot, asyncio.timeout(6):
+        Path("note.txt").write_text("Requires confirmation\n")
+        subprocess.run(["git", "add", "note.txt"], check=True)
+        app.query_one("#prompt", TextArea).text = "/review"
+        await pilot.press("enter")
+        while "Allow once" not in screen_text(app):
+            await pilot.pause()
+        [first] = transport.requests
+        changes = request_messages("anthropic", first)[-3]["content"]
+        assert "skipped" in changes and "Requires confirmation" not in changes
+        assert "Command: git diff --cached" in screen_text(app)
+        await pilot.press("1")
+        await app.workers.wait_for_complete()
+        results = dict(result_pairs("anthropic", transport.requests[-1]))
+        assert "+Requires confirmation" in results["staged"]["output"] and agent.permission_mode == "strict"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_failed_first_decision_keeps_the_review_in_the_transcript_only(
+    protocol: str, main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(main_checkout)
+    transport = RecordingTransport([
+        ControlledSSE(reply_events(protocol, text="Incomplete review")[:-1]), text_response(protocol, "Ready."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        Path("late.txt").write_text("New data")
+        await submit(app, pilot, "/review")
+        assert "Incomplete review" in screen_text(app) and agent.session.read_turns()[-1].reason == "failed"
+        await submit(app, pilot, "Next.")
+    first, following = transport.requests
+    assert b"late.txt" in first.content
+    assert b"late.txt" not in following.content and b"Incomplete review" not in following.content
+    assert request_messages(protocol, following)[1:] == turn_input("Next.")
+
+
+async def test_review_includes_staged_submodule_commits_and_changes_inside_the_checkout(
+    main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    project = main_checkout.parent / "project"
+    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    monkeypatch.chdir(project)
+    transport = RecordingTransport([
+        text_response("anthropic", "New library."), text_response("anthropic", "No issues found in lib."),
+    ])
+    app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
+    async with app.run_test() as pilot:
+        subprocess.run([
+            "git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(main_checkout), "lib",
+        ], check=True)
+        await submit(app, pilot, "/review")
+        added = request_messages("anthropic", transport.requests[0])[-3]["content"]
+        assert "A  lib" in added and "+Subproject commit" in added
+        subprocess.run([
+            "git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false",
+            "commit", "-qm", "Add library",
+        ], check=True)
+        Path("lib/note.txt").write_text("Staged note\n")
+        subprocess.run(["git", "-C", "lib", "add", "note.txt"], check=True)
+        Path("lib/note.txt").write_text("Updated note\n")
+        Path("lib/extra.txt").write_text("Untracked\n")
+        await submit(app, pilot, "/review")
+    changes = request_messages("anthropic", transport.requests[1])[-3]["content"]
+    assert "+Subproject commit" not in changes
+    assert "lib" in changes and "AM note.txt" in changes and "?? extra.txt" in changes
+    assert "+Staged note" in changes and "-Staged note" in changes and "+Updated note" in changes
