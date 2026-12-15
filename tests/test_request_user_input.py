@@ -76,6 +76,23 @@ async def test_invalid_questions_never_start_an_interaction(questions: list[obje
     assert result["error_code"] == "invalid_arguments" and "questions" in result["output"]
 
 
+@pytest.mark.parametrize("mode", ["strict", "bypassPermissions"])
+async def test_explicit_deny_rejects_questions_before_showing_a_panel(mode: PermissionMode) -> None:
+    rules = Path("permissions.yaml")
+    rules.write_text("deny: [request_user_input]\n")
+    transport = RecordingTransport([
+        tool_response("anthropic", call("ask", "request_user_input", questions=[FORMAT])),
+        text_response("anthropic", "Which format?"),
+    ])
+    async with create_agent(provider_config(), transport=transport, permission_mode=mode, project_path=rules) as agent:
+        agent.switch_mode("plan")
+        async with asyncio.timeout(5), aclosing(agent.stream_reply("Pick a format.")) as stream:
+            async for event in stream:
+                assert not isinstance(event, (PermissionRequested, ToolStarted))
+    [(key, result)] = result_pairs("anthropic", transport.requests[1])
+    assert key == "ask" and result["details"]["denied_by"] == "rule"
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize(("mode", "permission"), [("plan", "strict"), ("work", "bypassPermissions")])
 async def test_answer_continues_the_same_turn_with_a_native_tool_result(

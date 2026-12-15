@@ -943,8 +943,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         classifier: AutoClassifier,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
-        interactive = next((call.name for call in calls
-                            if call.name in offered and offered[call.name].category == "interactive"), None)
+        interactive = next((
+            call.name for call in calls if call.name in offered and offered[call.name].category == "interactive"
+        ), None)
         if interactive and len(calls) > 1:
             for call in calls:
                 yield batch.record(call, error_result(
@@ -970,7 +971,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 )
                 if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
                     raise asyncio.CancelledError
-                if not isinstance(prepared, ToolResult) and prepared.category != "interactive":
+                if not isinstance(prepared, ToolResult):
                     awaiting_permission = True
                     rules_version = self._rules_version
                     decision = await self._check_permission(prepared, owner, classifier)

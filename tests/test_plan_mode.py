@@ -16,7 +16,7 @@ from replux.events import AgentEvent, PlanCompleted, ReplyCompleted, ToolFinishe
 from replux.tools import ToolRegistry, ToolResult
 from replux.tools.run_command import RunCommandParams, RunCommandTool
 from replux.tools.session import SessionDirectory
-from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import EXPECTED_PLAN_TOOLS, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_parallel_reads import ControlledRead
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
@@ -94,9 +94,7 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     assert "<system-reminder>" in prompt and "Work Mode" not in prompt and "Plan Mode" not in prompt
     work_tools = bodies[0]["tools"]
     plan_tools = bodies[1]["tools"]
-    assert {tool["name"] for tool in plan_tools} == {
-        "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
-    }
+    assert {tool["name"] for tool in plan_tools} == EXPECTED_PLAN_TOOLS
     command = next(tool for tool in plan_tools if tool["name"] == "run_command")
     for instructions in (plan_reminder["content"], command["description"]):
         assert "one-time approval" in instructions and "purpose" in instructions

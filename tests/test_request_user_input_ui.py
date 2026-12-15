@@ -5,6 +5,7 @@ from contextlib import suppress
 from pathlib import Path
 
 import pytest
+from textual.events import Paste
 from textual.widgets import TextArea
 from textual.worker import WorkerCancelled
 
@@ -83,10 +84,12 @@ async def test_plan_keeps_the_draft_while_editing_a_group_of_answers(protocol: s
         assert "Question 1/2" in screen_text(app) and "Which format?" in screen_text(app)
         await pilot.press("enter")
         assert "Question 2/2" in screen_text(app) and "Which files?" in screen_text(app)
-        await pilot.press("left", "down", "tab", *"Use v2", "enter")
+        await pilot.press("left", "down", "tab", *"Use v2")
+        assert "Use v2" in screen_text(app)
+        await pilot.press("enter")
         assert "Question 2/2" in screen_text(app)
         await pilot.press("down", "enter", *"src only")
-        assert len(transport.requests) == 1
+        assert "src only" in screen_text(app) and len(transport.requests) == 1
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
@@ -98,6 +101,32 @@ async def test_plan_keeps_the_draft_while_editing_a_group_of_answers(protocol: s
             {"question": "Which format?", "answer": "JSON", "note": "Use v2"},
             {"question": "Which files?", "answer": "src only", "note": ""},
         ]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_pasting_multiline_notes_and_free_text_keeps_every_line(protocol: str) -> None:
+    second = {**FORMAT, "question": "Which output files?"}
+    transport = RecordingTransport([
+        tool_response(protocol, call("ask", "request_user_input", questions=[FORMAT, second])),
+        text_response(protocol, "Recorded."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test-model")
+    async with app.run_test(size=(56, 24)) as pilot:
+        await pilot.press("a", "enter", "tab")
+        app.post_message(Paste("Keep keys\n  in order."))
+        await pilot.pause()
+        assert "in order." in screen_text(app)
+        await pilot.press("enter", "end", "enter")
+        app.post_message(Paste("src/a\nsrc/b\nsrc/c"))
+        await pilot.pause()
+        assert "src/c" in screen_text(app) and len(transport.requests) == 1
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        [(_, result)] = result_pairs(protocol, transport.requests[1])
+        first, last = result["details"]["data"]["answers"]
+        assert first["note"] == "Keep keys\n  in order."
+        assert last["answer"] == "src/a\nsrc/b\nsrc/c"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

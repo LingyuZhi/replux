@@ -15,7 +15,8 @@ from replux.events import (
     ThinkingDelta, ToolFinished, TurnFinished, UserMessageAccepted,
 )
 from tests.support import (
-    EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events,
+    EXPECTED_PLAN_TOOLS, EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events,
+    thinking_events,
 )
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 
@@ -105,9 +106,7 @@ async def test_clarification_then_one_formal_plan_preserves_native_context(proto
     assert question in transport.requests[2].content.decode()
     reminder = context[-2]["content"]
     assert "<plan>" in reminder and "</plan>" in reminder and "Markdown" in reminder
-    assert {tool["name"] for tool in body["tools"]} == {
-        "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
-    }
+    assert {tool["name"] for tool in body["tools"]} == EXPECTED_PLAN_TOOLS
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

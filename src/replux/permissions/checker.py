@@ -79,6 +79,8 @@ class PermissionChecker:
                 reason=f"Matched {rule_match.scope} deny rule {rule_match.rule!r}.",
                 layer="rule",
             )
+        if category == "interactive":
+            return PermissionDecision("allow", "The user responds directly in the panel.", "mode")
         if plan_verification is not None:
             return PermissionDecision(
                 effect="ask",
