@@ -251,6 +251,7 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         assert positions == sorted(positions)
         assert "acceptEdits" in screen and "tools <server>" in screen
         assert "Keyboard shortcuts" in screen and "Ctrl+J" in screen
+        assert "Tab / click" in screen and "Complete a prefix" in screen
         await pilot.press("escape")
         assert not transport.requests and "Keyboard shortcuts" not in screen_text(app)
 

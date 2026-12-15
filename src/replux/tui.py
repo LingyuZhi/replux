@@ -22,7 +22,8 @@ from textual.timer import Timer
 from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 
-from replux.commands import CommandDispatcher, CommandParser, CommandResult, create_command_registry
+from replux.command_menu import CommandMenu, PermissionModeMenu
+from replux.commands import CommandDispatcher, CommandParser, CommandRegistry, CommandResult, create_command_registry
 from replux.context_budget import ContextBudget
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
@@ -32,7 +33,7 @@ from replux.events import (
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
-from replux.permissions import PERMISSION_MODES, PermissionMode
+from replux.permissions import PermissionMode
 from replux.plan import PlanDelivery, parse_plan
 from replux.tools import ToolResult
 from replux.reply import ReplyMessage, plan_display_text
@@ -376,18 +377,27 @@ def _tool_summary(name: str, result: ToolResult) -> str:
 
 
 class Prompt(TextArea):
+    def __init__(self, commands: CommandDispatcher) -> None:
+        super().__init__(placeholder="Enter to send, Ctrl+J for a new line", id="prompt")
+        self.menu = CommandMenu(self, commands)
+
     def on_mount(self) -> None:
         setattr(self.vertical_scrollbar, "renderer", ThinScrollBarRender)
 
+    def on_text_area_changed(self) -> None:
+        self.menu.suggest()
+
     async def on_key(self, event: Key) -> None:
-        if event.key in {"enter", "ctrl+j"}:
+        if not self.menu.handle_prompt_key(event.key):
+            if event.key not in {"enter", "ctrl+j"}:
+                return
             # Keep submission and newlines ordered with typing and paste events.
-            event.stop()
-            event.prevent_default()
             if event.key == "enter":
                 await self.run_action("app.submit_prompt")
             else:
                 self.replace("\n", *self.selection, maintain_selection_offset=False)
+        event.stop()
+        event.prevent_default()
 
 
 def _token_count(tokens: int) -> str:
@@ -399,12 +409,12 @@ def _token_count(tokens: int) -> str:
 class Composer(Vertical):
     """Keep the Turn activity above the prompt and the statusline at the bottom."""
 
-    def __init__(self, agent: LLMClient, model: str) -> None:
+    def __init__(self, commands: CommandDispatcher, model: str) -> None:
         super().__init__(id="composer")
-        self._agent = agent
+        self._agent = commands.agent
         self._model = model
         self._budget: ContextBudget | None = None
-        self.candidates = Static("", id="command-candidates", markup=False)
+        self.prompt = Prompt(commands)
         self._started_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
@@ -415,10 +425,10 @@ class Composer(Vertical):
             yield Static("Ready", id="status", markup=False)
             yield Static("", id="activity-time", markup=False)
             yield Static("Ctrl+C to cancel", id="activity-hint", markup=False)
-        yield self.candidates
+        yield self.prompt.menu
         with Horizontal(id="prompt-entry"):
             yield Static("›", id="prompt-marker", markup=False)
-            yield Prompt(placeholder="Enter to send, Ctrl+J for a new line", id="prompt")
+            yield self.prompt
         with Horizontal(id="statusline"):
             yield Static("", id="mode", markup=False)
             yield Static("", id="permission-mode", markup=False)
@@ -601,12 +611,12 @@ class RepluxApp(App[None]):
     .tool-log { height: auto; }
     """
 
-    def __init__(self, agent: LLMClient, *, model: str) -> None:
+    def __init__(self, agent: LLMClient, *, model: str, registry: CommandRegistry | None = None) -> None:
         super().__init__()
         self._agent = agent
-        self._commands = CommandDispatcher(create_command_registry(), self, agent)
+        self._commands = CommandDispatcher(registry or create_command_registry(), self, agent)
         self.model = model
-        self._composer = Composer(agent, model)
+        self._composer = Composer(self._commands, model)
         self._generating = False
         self._cancelling = False
         self._manual_compaction: Literal["queued", "running", "finished"] | None = None
@@ -651,24 +661,16 @@ class RepluxApp(App[None]):
             self._composer.update_budget(self.query_one("#prompt", TextArea).text)
 
     def on_text_area_changed(self, event: TextArea.Changed) -> None:
-        draft = event.text_area.text
-        matches = self._commands.registry.complete(draft[1:]) if draft.startswith("/") else []
-        candidates = self._composer.candidates
-        candidates.display = bool(matches) and self._permission_panel is None
-        if candidates.display:
-            candidates.update("\n".join(f"{cmd.usage:<20}  {cmd.description}" for cmd in matches[:6]))
         if not self._generating:
-            self._composer.update_budget(draft)
+            self._composer.update_budget(event.text_area.text)
 
     def on_key(self, event: Key) -> None:
         if self.screen is not self.default_screen:
             return
         panel = self._permission_panel
-        if event.key == "escape" and self._composer.candidates.display and isinstance(self.focused, Prompt):
-            self._composer.candidates.display = False
-        elif panel is None:
+        if panel is None:
             return
-        elif self.focused is panel.choices and event.key == "pageup":
+        if self.focused is panel.choices and event.key == "pageup":
             self.query_one(TranscriptScroll).scroll_page_up()
         elif self.focused is panel.choices and event.key == "pagedown":
             self.query_one(TranscriptScroll).scroll_page_down()
@@ -701,8 +703,12 @@ class RepluxApp(App[None]):
     def is_busy(self) -> bool:
         return self._generating or not self._agent.is_idle
 
+    @property
+    def is_cleaning_up(self) -> bool:
+        return self._cancelling or (self._generating and self._agent.is_idle)
+
     def action_submit_prompt(self) -> Awaitable[None] | None:
-        return self._commands.dispatch(self.query_one("#prompt", TextArea).text)
+        return self._commands.dispatch(self._composer.prompt.text)
 
     def command_warning(self, message: str) -> None:
         self.notify(message, severity="warning", markup=False)
@@ -738,12 +744,12 @@ class RepluxApp(App[None]):
             self.notify("Work Mode. Submit a new task to implement changes.")
 
     def show_permission_mode(self) -> None:
-        self.query_one("#prompt", TextArea).clear()
-        self.notify(
-            f"Permission mode: {self._agent.permission_mode}. "
-            f"Available modes: {', '.join(PERMISSION_MODES)}.",
-            markup=False,
-        )
+        def choose(mode: PermissionMode | None) -> None:
+            if mode is not None:
+                self.switch_permission_mode(mode)
+
+        self._composer.prompt.clear()
+        self.push_screen(PermissionModeMenu(self._agent.permission_mode), choose)
 
     def switch_permission_mode(self, mode: PermissionMode) -> None:
         self._agent.switch_permission_mode(mode)
@@ -757,9 +763,6 @@ class RepluxApp(App[None]):
             self.notify(f"Permission mode set to {mode}.", markup=False)
 
     def queue_compaction(self, focus: str) -> None:
-        if self._cancelling or self._agent.is_idle:
-            self.command_warning("Wait for cleanup before requesting compaction.")
-            return
         self.query_one("#prompt", TextArea).clear()
         if self._manual_compaction == "queued":
             self.notify("Compaction already queued.")
@@ -805,6 +808,7 @@ class RepluxApp(App[None]):
             self.exit()
         elif not self._cancelling:
             self._cancelling = True
+            self._composer.prompt.menu.refresh_availability()
             self._composer.show_action("Cancelling…")
             self._agent.cancel()
             self._dismiss_permission()
@@ -848,6 +852,7 @@ class RepluxApp(App[None]):
             if self.is_running:
                 self._dismiss_permission()
                 self._composer.stop()
+                self._composer.prompt.menu.refresh_availability()
                 self._composer.update_budget(self.query_one("#prompt", TextArea).text)
 
     async def _show_compaction(self, focus: str) -> None:
@@ -971,7 +976,7 @@ class RepluxApp(App[None]):
             elif isinstance(event, PermissionRequested):
                 if not self._cancelling:
                     panel = self._permission_panel = PermissionPanel(event)
-                    self._composer.candidates.display = False
+                    self._composer.prompt.menu.display = False
                     self.query_one("#prompt-entry").display = False
                     self._composer.show_action("Waiting for permission…")
                     await self._composer.mount(panel, before="#statusline")

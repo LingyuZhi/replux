@@ -101,6 +101,7 @@ async def test_tui_permission_slash_command_queries_switches_validates_and_keeps
         assert "Permission mode: default" in screen
         for option in PERMISSION_MODES:
             assert option in screen
+        await pilot.press("escape")
 
         # First Turn establishes Conversation Context.
         prompt.text = "remember beta"

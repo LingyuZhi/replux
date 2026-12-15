@@ -42,6 +42,16 @@ class CommandResult:
 
 
 @dataclass(frozen=True)
+class ArgumentCandidates:
+    """Values for the current argument, following any already completed arguments."""
+
+    typed: str
+    values: tuple[str, ...]
+    preceding: str = ""
+    needs_more: bool = False
+
+
+@dataclass(frozen=True)
 class Command:
     name: str
     description: str
@@ -51,8 +61,8 @@ class Command:
     aliases: tuple[str, ...] = ()
     argument_hint: str = ""
     hidden: bool = False
-    candidates: tuple[str, ...] | Callable[["CommandContext"], tuple[str, ...]] = ()
-    allow_while_busy: bool = False
+    candidates: tuple[str, ...] | Callable[["CommandContext"], ArgumentCandidates] = ()
+    allow_while_busy: bool | Literal["queue"] = False
 
 
 class CommandRegistry:
@@ -99,6 +109,9 @@ class UIController(Protocol):
     @property
     def is_busy(self) -> bool: ...
 
+    @property
+    def is_cleaning_up(self) -> bool: ...
+
     def command_warning(self, message: str) -> None: ...
     def show_result(self, result: CommandResult) -> None: ...
     def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
@@ -129,6 +142,24 @@ class CommandDispatcher:
         self.ui = ui
         self.agent = agent
 
+    def _context(self, parsed: ParsedCommand) -> CommandContext:
+        return CommandContext(parsed, self.registry, self.ui, self.agent)
+
+    def argument_candidates(self, command: Command, parsed: ParsedCommand) -> ArgumentCandidates:
+        source = command.candidates
+        if callable(source):
+            return source(self._context(parsed))
+        return ArgumentCandidates(parsed.arguments.lstrip(), source)
+
+    def disabled_reason(self, command: Command) -> str | None:
+        if not self.ui.is_busy:
+            return None
+        if not command.allow_while_busy:
+            return f"Cancel the active Turn and wait for cleanup before using /{command.name}."
+        if command.allow_while_busy == "queue" and self.ui.is_cleaning_up:
+            return "Wait for cleanup before requesting compaction."
+        return None
+
     def dispatch(self, text: str) -> Awaitable[None] | None:
         """Submit tasks immediately and return any pending command work to the caller."""
         parsed = CommandParser.parse(text)
@@ -140,13 +171,13 @@ class CommandDispatcher:
         if command is None:
             self.ui.command_warning(f"Unknown command: /{parsed.name}. Try /help.")
             return None
-        if not command.allow_while_busy and self.ui.is_busy:
-            self.ui.command_warning(f"Cancel the active Turn and wait for cleanup before using /{command.name}.")
+        if reason := self.disabled_reason(command):
+            self.ui.command_warning(reason)
             return None
         try:
             if parsed.arguments.strip() and not command.argument_hint:
                 raise InvalidArguments
-            result = command.handler(CommandContext(parsed, self.registry, self.ui, self.agent))
+            result = command.handler(self._context(parsed))
         except InvalidArguments:
             self.ui.command_warning(f"Usage: {command.usage}")
             return None
@@ -176,12 +207,14 @@ def _help(context: CommandContext) -> CommandResult:
     lines.extend((
         "",
         "Keyboard shortcuts",
-        "  Enter               Submit a message or command",
+        "  ↑ / ↓               Select a suggestion",
+        "  Tab / click         Fill in a suggestion without submitting",
+        "  Enter               Complete a prefix or submit a selection, command or message",
         "  Ctrl+J              Insert a new line",
-        "  Tab / Shift+Tab     Move focus",
+        "  Tab / Shift+Tab     Move focus when suggestions are closed",
         "  PageUp / PageDown   Scroll the focused view",
         "  Home / End          Jump to the top or bottom",
-        "  Esc                 Close this panel",
+        "  Esc                 Close suggestions or this panel",
         "  Ctrl+C              Cancel the Turn or quit when idle",
     ))
     return CommandResult("\n".join(lines), panel_title="Help")
@@ -235,6 +268,20 @@ def _permission(context: CommandContext) -> None:
 _MCP_ACTIONS = ("tools", "reconnect")
 
 
+def _mcp_parts(arguments: str) -> list[str]:
+    # Only the first separator belongs to the action. The server name may start with spaces.
+    return re.split(r"\s", arguments.lstrip(), maxsplit=1)
+
+
+def _mcp_candidates(context: CommandContext) -> ArgumentCandidates:
+    parts = _mcp_parts(context.input.arguments)
+    if len(parts) == 1:
+        return ArgumentCandidates(parts[0], _MCP_ACTIONS, needs_more=True)
+    if parts[0] not in _MCP_ACTIONS:
+        return ArgumentCandidates("", ())
+    return ArgumentCandidates(parts[1], tuple(context.agent.mcp_servers), preceding=f"{parts[0]} ")
+
+
 def _mcp_status(agent: LLMClient) -> str:
     lines = []
     for name, status in agent.mcp_servers.items():
@@ -251,14 +298,13 @@ def _mcp_status(agent: LLMClient) -> str:
 
 
 def _mcp(context: CommandContext) -> CommandResult:
-    arguments = context.input.arguments.lstrip()
-    if not arguments:
+    parts = _mcp_parts(context.input.arguments)
+    if not parts[0]:
         return CommandResult(_mcp_status(context.agent))
-    servers = context.agent.mcp_servers
-    parts = re.split(r"\s", arguments, maxsplit=1)
     if len(parts) != 2 or parts[0] not in _MCP_ACTIONS or not parts[1].strip():
         raise InvalidArguments
     action, name = parts
+    servers = context.agent.mcp_servers
     # A configured name can itself start or end with spaces.
     if name not in servers:
         name = name.strip()
@@ -303,7 +349,7 @@ def create_command_registry() -> CommandRegistry:
     registry.register(Command(
         name="compact", aliases=("compress",), description="Summarize older context and keep the Transcript.",
         usage="/compact [focus]", argument_hint="Describe what to keep. Can be queued once per Turn.",
-        type="prompt", allow_while_busy=True, handler=_compact,
+        type="prompt", allow_while_busy="queue", handler=_compact,
     ))
     registry.register(Command(
         name="session", aliases=("sessions",), description="Open the session menu.", usage="/session",
@@ -321,7 +367,7 @@ def create_command_registry() -> CommandRegistry:
     registry.register(Command(
         name="mcp", description="Show MCP server status, list tools or reconnect.",
         usage="/mcp [tools <server> | reconnect <server>]", argument_hint="Use the server name shown by /mcp.",
-        candidates=_MCP_ACTIONS,
+        candidates=_mcp_candidates,
         type="local", handler=_mcp,
     ))
     registry.register(Command(
