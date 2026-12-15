@@ -45,6 +45,7 @@ class PermissionPanel(Vertical):
     DEFAULT_CSS = """
     PermissionPanel { height: auto; border-top: solid $warning; padding: 0 2; }
     PermissionPanel > VerticalScroll { height: 20vh; min-height: 1; max-height: 8; scrollbar-size: 1 1; }
+    PermissionPanel > .verification-details { height: auto; max-height: 36vh; }
     PermissionPanel > .mcp-details { min-height: 4; max-height: 5; }
     PermissionPanel > .mcp-details.expanded { height: 36vh; max-height: 16; }
     PermissionPanel > .permission-hint { color: $text-muted; }
@@ -63,7 +64,17 @@ class PermissionPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         request = self.request
-        if request.mcp_selection is not None:
+        if verification := request.plan_verification:
+            with VerticalScroll(classes="verification-details"):
+                yield Static(
+                    "Plan Mode verification\n"
+                    f"Purpose: {verification.purpose}\n"
+                    "Impact: Tests and scripts may write caches or other files.\n"
+                    f"Directory: {verification.cwd.resolve()}\n"
+                    f"Command: {self._arguments['command']}",
+                    markup=False,
+                )
+        elif request.mcp_selection is not None:
             server, _, original = request.mcp_selection.partition("/")
             preview, hidden = _argument_preview(self._arguments)
             if hidden:
@@ -84,6 +95,8 @@ class PermissionPanel(Vertical):
 
     def _hint(self) -> str:
         actions = "↑/↓ select · Enter confirm · Esc deny"
+        if self.request.plan_verification is not None:
+            return f"{actions} · Shift+Tab scroll"
         if self._preview is None:
             return f"{actions} · PgUp/PgDn history"
         toggle = "collapse" if self._expanded else "expand"

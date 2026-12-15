@@ -5,6 +5,7 @@ from typing import Literal, TYPE_CHECKING
 
 from replux.permissions.types import PermissionResolution
 from replux.tools import ToolResult
+from replux.tools.base import PlanVerification
 
 if TYPE_CHECKING:
     from replux.llm import LLMError
@@ -93,6 +94,7 @@ class PermissionRequested(EventLocation):
     suggested_rule: str | None
     allowed_decisions: tuple[PermissionResolution, ...]
     mcp_selection: str | None = None
+    plan_verification: PlanVerification | None = None
 
 
 @dataclass(frozen=True)

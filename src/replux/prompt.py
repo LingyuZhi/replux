@@ -71,11 +71,15 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
         "When asked to implement a reviewed plan, follow the plan in the conversation."
     ),
     "plan": (
-        "Plan Mode is active. Explore read-only and do not implement changes. Use read tools and checked run_command "
-        "calls. Bash supports quoted arguments, && chains, | pipelines, read-only redirections, and simple "
+        "Plan Mode is active. Explore the project with read tools, available Plan MCP tools and checked read-only "
+        "run_command calls before asking about decisions that affect the plan. "
+        "Read-only Bash supports quoted arguments, && chains, | pipelines, read-only redirections, and simple "
         "$NAME or ${NAME} environment references. Quote variable references to preserve argument boundaries. "
         "Bash-managed variables, glob expansion, command substitution, and complex parameter expressions are refused. "
-        "If a call is refused, choose another supported read operation. Ask clarification questions in ordinary replies. "
+        "For a necessary extra check or test, submit one supported command with a purpose for one-time approval. "
+        "Tests and scripts may write caches or other files. Source changes, dependency installation and implementation "
+        "require Work Mode. If refused, use another read operation or explain what remains unverified. "
+        "Ask clarification questions in ordinary replies. "
         "Deliver a formal plan as Markdown inside one non-empty <plan>...</plan> block with the goal, implementation "
         "steps, and validation. Wait for the user to switch with /work and submit an implementation task."
     ),

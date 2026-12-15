@@ -1,6 +1,6 @@
 """Run one short Bash command and keep its output bounded."""
 
-from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from functools import partial
 import os
 from pathlib import Path
@@ -9,7 +9,9 @@ from typing import BinaryIO
 
 from pydantic import Field
 
-from replux.tools.base import CommandLog, OUTPUT_LIMIT_BYTES, Tool, ToolCategory, ToolParams, ToolResult, ToolStatus, error_result
+from replux.tools.base import (
+    CommandLog, OUTPUT_LIMIT_BYTES, PreparedToolCall, Tool, ToolParams, ToolResult, ToolStatus, error_result,
+)
 from replux.tools.process import PROCESS_TERMINATION_GRACE_SECONDS, ProcessOutcome, run_process_group
 from replux.tools.plan_command import PlanCommandError, checked_plan_command
 from replux.tools.session import SessionDirectory
@@ -32,6 +34,10 @@ class RunCommandParams(ToolParams):
         default=None, min_length=1,
         description="Working directory for this command only. Relative paths start at the Replux startup directory.",
     )
+    purpose: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None,
+        description="For Plan Mode verification, explain what this check will establish for the plan.",
+    )
     timeout_seconds: int = Field(
         default=COMMAND_TIMEOUT_SECONDS, ge=1, le=COMMAND_TIMEOUT_LIMIT_SECONDS,
         description="Positive time limit in seconds, at most 600. The default is 120.",
@@ -47,7 +53,12 @@ class RunCommandTool(Tool[RunCommandParams]):
     description = (
         "Run a short Bash command. In Work Mode, if the user asks to run a specific command, pass it unchanged. "
         "When the user gives only a goal, prefer a dedicated tool if one fits. "
-        "In Plan Mode, use only commands that pass the read-only checks. "
+        "In Plan Mode, prefer checked read-only commands. For one-time approval of a necessary check, "
+        "give its purpose and submit one literal command without redirection, pipes or chaining. "
+        "Examples include python3 --version, pytest -q, python -m unittest, mypy, "
+        "ruff check --no-fix --no-fix-only, npm test, "
+        "make check and ./scripts/verify.sh. For Python checks with uv, use uv run --no-sync. "
+        "Tests and scripts may write caches or other files. Use Work Mode for edits, installs and builds. "
         "Each call starts a new non-login, non-interactive Bash process "
         "with stdin closed, inherits the current environment, and combines stdout and stderr. "
         "cd and export in the command affect only that process. "
@@ -63,9 +74,6 @@ class RunCommandTool(Tool[RunCommandParams]):
     @property
     def plan_allowed(self) -> bool:
         return True
-
-    def effective_category(self, *, read_only: bool) -> ToolCategory:
-        return "read" if read_only else self.category
 
     def __init__(
         self,
@@ -86,10 +94,10 @@ class RunCommandTool(Tool[RunCommandParams]):
         self.byte_limit = byte_limit
         self.log_limit = log_limit
 
-    async def prepare_plan(self, params: RunCommandParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
+    async def prepare_plan(self, params: RunCommandParams, call: PreparedToolCall) -> PreparedToolCall | ToolResult:
         environment = dict(os.environ)
         try:
-            command = await checked_plan_command(
+            command, verification = await checked_plan_command(
                 params.command, cwd=_resolve_cwd(self._root, params.cwd), env=environment,
                 timeout_seconds=float(params.timeout_seconds),
             )
@@ -98,10 +106,15 @@ class RunCommandTool(Tool[RunCommandParams]):
                 "plan_mode_denied", f"Plan Mode refused this command: {error} "
                 "Use another read tool, or switch with /work and submit a new task in Work Mode.",
             )
-        return partial(self.execute, params.model_copy(update={"command": command}), read_only=True, env=environment)
+        if verification is not None and params.purpose and params.purpose.strip():
+            verification = replace(verification, purpose=params.purpose.strip())
+        return replace(
+            call, category="read" if verification is None else "execute", plan_verification=verification,
+            execute=partial(self.execute, params.model_copy(update={"command": command}), plan_mode=True, env=environment),
+        )
 
     async def execute(
-        self, params: RunCommandParams, *, read_only: bool = False, env: dict[str, str] | None = None,
+        self, params: RunCommandParams, *, plan_mode: bool = False, env: dict[str, str] | None = None,
     ) -> ToolResult:
         if not self._bash:
             return error_result(
@@ -122,7 +135,7 @@ class RunCommandTool(Tool[RunCommandParams]):
             try:
                 outcome = await run_process_group(
                     # Privileged Bash ignores BASH_ENV and imported shell functions/options.
-                    [self._bash, *(["-p"] if read_only else []), "-c", params.command],
+                    [self._bash, *(["-p"] if plan_mode else []), "-c", params.command],
                     cwd=cwd,
                     env=env,
                     on_output=capture.add,

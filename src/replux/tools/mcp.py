@@ -1,7 +1,8 @@
 """Conversation-scoped MCP tools and the local tool that exposes them to the model."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
+from dataclasses import replace
 from functools import partial
 import json
 from typing import Any
@@ -281,10 +282,8 @@ class LoadMCPTools(Tool[LoadMCPToolsParams]):
     def plan_allowed(self) -> bool:
         return bool(self._plan_tools)
 
-    async def prepare_plan(self, params: LoadMCPToolsParams) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
-        if not self.plan_allowed:
-            return self.plan_denied()
-        return partial(self.execute, params, read_only=True)
+    async def prepare_plan(self, params: LoadMCPToolsParams, call: PreparedToolCall) -> PreparedToolCall:
+        return replace(call, execute=partial(self.execute, params, read_only=True))
 
     async def execute(self, params: LoadMCPToolsParams, *, read_only: bool = False) -> ToolResult:
         tools = self._plan_tools if read_only else self.tools

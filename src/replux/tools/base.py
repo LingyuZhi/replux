@@ -113,6 +113,15 @@ class ToolParams(BaseModel):
 
 
 @dataclass(frozen=True)
+class PlanVerification:
+    """A command that needs one-time approval before it can run in Plan Mode."""
+
+    cwd: Path
+    purpose: str
+    targets: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
 class PreparedToolCall:
     """One validated Tool Call ready for permission checks and execution."""
 
@@ -121,6 +130,7 @@ class PreparedToolCall:
     category: ToolCategory
     execute: Callable[[], Awaitable[ToolResult]]
     mcp_selection: str | None = None
+    plan_verification: PlanVerification | None = None
 
 
 @dataclass(frozen=True)
@@ -189,25 +199,14 @@ class Tool(RegisteredTool, Generic[Params]):
                 for issue in error.errors(include_url=False)
             )
             return error_result("invalid_arguments", f"Invalid arguments for {self.name}: {problems}.")
-        operation = await self.prepare_plan(params) if read_only else partial(self.execute, params)
-        if isinstance(operation, ToolResult):
-            return operation
-        return PreparedToolCall(
-            name=self.name,
-            params=params.model_dump(),
-            category=self.effective_category(read_only=read_only),
-            execute=operation,
-        )
-
-    def effective_category(self, *, read_only: bool) -> ToolCategory:
-        """Category used for permission checks after Plan Mode validation."""
-        return self.category
-
-    async def prepare_plan(self, params: Params) -> Callable[[], Awaitable[ToolResult]] | ToolResult:
-        """Check validated arguments before any execution or start event."""
-        if not self.plan_allowed:
+        if read_only and not self.plan_allowed:
             return self.plan_denied()
-        return partial(self.execute, params)
+        call = PreparedToolCall(self.name, params.model_dump(), self.category, partial(self.execute, params))
+        return await self.prepare_plan(params, call) if read_only else call
+
+    async def prepare_plan(self, params: Params, call: PreparedToolCall) -> PreparedToolCall | ToolResult:
+        """Apply Plan Mode constraints before checking permissions."""
+        return call
 
     @abstractmethod
     async def execute(self, params: Params) -> ToolResult:

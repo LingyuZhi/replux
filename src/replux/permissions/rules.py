@@ -332,11 +332,11 @@ class RuleEngine:
             return None
         return f"{tool_name}({escape_glob_literal(target)})"
 
-    def evaluate(self, tool_name: str, params: Mapping[str, Any]) -> RuleMatch | None:
-        """Return the winning RuleMatch across all four layers, or None if unmatched."""
+    def evaluate(self, tool_name: str, params: Mapping[str, Any], *, deny_only: bool = False) -> RuleMatch | None:
+        """Find the highest-priority applicable rule across all four layers."""
         target = self._target_for(tool_name, params)
         for layer in self._layers:
             match = layer.evaluate(tool_name, target)
-            if match is not None:
+            if match is not None and (not deny_only or match.effect == "deny"):
                 return match
         return None

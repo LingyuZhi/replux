@@ -61,7 +61,7 @@ uv run replux
 打开笔记，选择 `Clear memory` 并确认后，该笔记只从此后的交流中积累。用户笔记跨项目共享。
 清空会保留会话记录。新建或恢复会话时才会重新加载笔记。
 
-在 `auto` 权限模式中，Replux 会评估未命中权限规则的 `run_command`。
+在 `Work Mode` 的 `auto` 权限模式中，Replux 会评估未命中权限规则的 `run_command`。
 可在供应商配置中设置 `classifier_model` 选择同一服务商的轻量模型，省略时使用 `model`。
 分类请求最多输出 128 个 token。Anthropic 请求省略 `thinking`，需要无推理分类时请选择默认关闭推理的模型。
 OpenAI 的 GPT-4.1 和 GPT-4o 系列使用无推理请求，其他模型使用 `reasoning.effort: none`。
@@ -107,7 +107,9 @@ uv run python -m replux --config /path/to/config.yaml
 在底部输入问题，按 `Enter` 发送，按 `Ctrl+J` 换行。可粘贴中文多行内容，保留换行与缩进；纯空白不会发送。
 输入 `/` 预览命令，提交 `/help` 查看用法和快捷键，提交 `/status` 查看模型、模式、权限、上下文、会话和工作区状态。
 运行中也可以打开这两个面板。按 `Esc` 返回。查询不请求模型，也不写入会话。
-默认使用 `Work Mode`。空闲时输入 `/plan` 进入只读探索与需求澄清，输入 `/work` 切回执行模式。
+默认使用 `Work Mode`。空闲时输入 `/plan` 探索项目、澄清需求和验证方案，输入 `/work` 切回执行模式。
+规划时，额外检查和测试需逐次确认，即使使用 `auto` 或 `bypassPermissions`。核对命令、目录和目的后，选择 `Allow once` 或 `Deny`。
+测试和脚本可能写入缓存或其他文件。修改源码、安装依赖和实施计划仍需 `Work Mode`。
 单独切换保留对话上下文和权限，不请求模型，也不批准计划。
 用 `/plan 规划接口改动` 或 `/work 实施已审阅的计划` 可在切换后立即提交任务。
 运行或清理期间，模式命令保留在输入框中，空闲后可重新提交。

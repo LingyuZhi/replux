@@ -8,7 +8,7 @@ from replux.permissions.dangerous import DangerousCommandDetector
 from replux.permissions.rules import RuleEngine
 from replux.permissions.sandbox import PathSandbox
 from replux.permissions.types import PermissionDecision, PermissionMode, validate_permission_mode
-from replux.tools.base import ToolCategory
+from replux.tools.base import PlanVerification, ToolCategory
 
 if TYPE_CHECKING:
     from replux.permissions.classifier import AutoClassifier
@@ -45,6 +45,7 @@ class PermissionChecker:
         category: ToolCategory,
         mode: PermissionMode,
         classifier: "AutoClassifier | None" = None,
+        plan_verification: PlanVerification | None = None,
     ) -> PermissionDecision:
         validated_mode = validate_permission_mode(mode)
         if tool_name == "run_command":
@@ -59,18 +60,30 @@ class PermissionChecker:
                     layer="dangerous_command",
                 )
         sandbox_reason = self._sandbox.check(tool_name, params)
+        if sandbox_reason is None and plan_verification is not None:
+            for target in plan_verification.targets:
+                sandbox_reason = self._sandbox.check_path(target)
+                if sandbox_reason is not None:
+                    break
         if sandbox_reason is not None:
             return PermissionDecision(
                 effect="deny",
                 reason=sandbox_reason,
                 layer="path_sandbox",
             )
-        rule_match = self._rules.evaluate(tool_name, params)
+        # Ordinary approvals cannot mask a denial for one-time verification.
+        rule_match = self._rules.evaluate(tool_name, params, deny_only=plan_verification is not None)
         if rule_match is not None and rule_match.effect == "deny":
             return PermissionDecision(
                 effect="deny",
                 reason=f"Matched {rule_match.scope} deny rule {rule_match.rule!r}.",
                 layer="rule",
+            )
+        if plan_verification is not None:
+            return PermissionDecision(
+                effect="ask",
+                reason="Verification in Plan Mode requires one-time approval.",
+                layer="mode",
             )
         if validated_mode == "strict":
             if rule_match is not None and rule_match.effect == "ask":

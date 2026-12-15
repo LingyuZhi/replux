@@ -1,6 +1,7 @@
 """Mode commands and continued clarification in the real application."""
 
 import asyncio
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,102 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.tui import RepluxApp, ToolCallView
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_tool_batch import batch_events, result_pairs
+from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_tool_ui import statuses, visible_text
 from tests.test_run_command import command_call
 from tests.tui_support import screen_text
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_allow_once_runs_only_the_selected_plan_verification(protocol: str) -> None:
+    package = Path.cwd() / "package"
+    package.mkdir()
+    script = package / "verify.sh"
+    script.write_text("#!/bin/sh\npwd >> runs\n")
+    script.chmod(0o755)
+    runs = package / "runs"
+    transport = RecordingTransport([
+        tool_response(protocol, *(command_call(key, "./verify.sh", cwd="package") for key in ("first", "repeat"))),
+        text_response(protocol, "Verified once."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport, permission_mode="bypassPermissions")
+    app = RepluxApp(agent, model="test-model")
+    async with app.run_test(size=(80, 24)) as pilot:
+        app.query_one("#prompt", TextArea).text = "/plan Check the package."
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Command: ./verify.sh" in screen_text(app) and not runs.exists()
+        await pilot.press("1")
+        async with asyncio.timeout(5):
+            while statuses(app) != ["Success"] or "2. Deny" not in screen_text(app):
+                await pilot.pause()
+        assert statuses(app) == ["Success"] and runs.read_text() == f"{package}\n"
+        assert "1. Allow once" in screen_text(app) and "2. Deny" in screen_text(app)
+        await pilot.press("2")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        assert agent.mode == "plan" and agent.permission_mode == "bypassPermissions"
+    assert runs.read_text() == f"{package}\n"
+    results = dict(result_pairs(protocol, transport.requests[-1]))
+    assert results["first"]["details"]["cwd"] == str(package)
+    assert results["repeat"]["details"]["denied_by"] == "user"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_plan_verification_panel_shows_the_operation_and_cancels_before_bash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "package"
+    project.mkdir()
+    bash = tmp_path / "record-bash"
+    bash.write_text("#!/bin/sh\ntouch bash-started\n")
+    bash.chmod(0o755)
+    command = (
+        "python -m pytest -q tests/test_parser.py "
+        "-k 'empty_input or blank_input or missing_value or unexpected_eof'"
+    )
+    purpose = "Check whether the parser handles empty input."
+    transport = RecordingTransport([
+        tool_response(
+            protocol, read_call("read", "record-bash"), command_call("verify", command, cwd="package", purpose=purpose),
+        ),
+        tool_response(protocol, command_call("retry", command)),
+        text_response(protocol, "Skipped the tests."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport, bash=str(bash), permission_mode="auto")
+    app = RepluxApp(agent, model="test-model")
+    async with app.run_test(size=(160, 28)) as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "/plan Check the parser."
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert f"Command: {command}" in screen and f"Directory: {project}" in screen
+        assert f"Purpose: {purpose}" in screen and "may write caches or other files" in screen
+        assert "1. Allow once" in screen and "2. Deny" in screen
+        assert all(label not in screen for label in ("Allow for session", "Always allow", "Suggested rule"))
+        assert len(transport.requests) == 1 and statuses(app) == ["Success"]
+
+        await pilot.press("ctrl+c")
+        with suppress(WorkerCancelled):
+            await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await pilot.pause()
+        assert statuses(app) == ["Success", "Skipped"] and "Cancelled after" in screen_text(app)
+        assert not (project / "bash-started").exists()
+        prompt.text = "Try again."
+        await pilot.press("enter")
+        await pilot.pause()
+        assert f"Directory: {tmp_path}" in screen_text(app) and "Purpose: Run" in screen_text(app)
+        await pilot.press("escape")
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        assert agent.mode == "plan" and agent.permission_mode == "auto"
+        assert statuses(app) == ["Success", "Skipped", "Failed"] and not (tmp_path / "bash-started").exists()
+    assert len(transport.requests) == 3
+    assert [(key, result["status"]) for key, result in result_pairs(protocol, transport.requests[1])] == [
+        ("read", "success"), ("verify", "skipped"),
+    ]
+    assert dict(result_pairs(protocol, transport.requests[-1]))["retry"]["details"]["denied_by"] == "user"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

@@ -31,11 +31,11 @@ class HeldCommand(RunCommandTool):
         self.release = asyncio.Event()
 
     async def execute(
-        self, params: RunCommandParams, *, read_only: bool = False, env: dict[str, str] | None = None,
+        self, params: RunCommandParams, *, plan_mode: bool = False, env: dict[str, str] | None = None,
     ) -> ToolResult:
         self.entered.set()
         await self.release.wait()
-        return await super().execute(params, read_only=read_only, env=env)
+        return await super().execute(params, plan_mode=plan_mode, env=env)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

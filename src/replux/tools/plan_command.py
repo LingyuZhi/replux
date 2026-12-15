@@ -14,12 +14,12 @@ import re
 import shlex
 from typing import Literal
 
-from replux.tools.base import FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES
+from replux.tools.base import FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES, PlanVerification
 from replux.tools.process import run_process_group
 
 
 class PlanCommandError(ValueError):
-    """The command cannot be confirmed as a supported read-only operation."""
+    """The command is outside the supported Plan Mode operations."""
 
 
 @dataclass
@@ -32,9 +32,13 @@ class _Command:
 async def checked_plan_command(
     command: str, *, cwd: Path, env: Mapping[str, str],
     timeout_seconds: float = FILE_OPERATION_TIMEOUT_SECONDS,
-) -> str:
-    """Check every pipeline and AND list before returning literal Bash commands."""
+) -> tuple[str, PlanVerification | None]:
+    """Return literal Bash and the approval required for a single verification."""
     commands = _literal_commands(command, env)
+    if len(commands) == 1 and not commands[0].redirections and "$" not in command:
+        words = commands[0].words
+        if verification := _plan_verification(words, cwd):
+            return shlex.join(["command", *words]), verification
     checked = [
         (_check_command(item.words), _check_redirections(item.redirections, piped_input=item.connector == "|"))
         for item in commands
@@ -49,7 +53,7 @@ async def checked_plan_command(
         (f" {item.connector} " if item.connector else "") + ("GREP_OPTIONS='' " if words[0] == "grep" else "")
         + shlex.join(["command", *words]) + redirections
         for item, (words, redirections) in zip(commands, checked, strict=True)
-    )
+    ), None
 
 
 def _literal_commands(source: str, env: Mapping[str, str]) -> list[_Command]:
@@ -412,6 +416,44 @@ def _check_value(name: str, value: str, pattern: str) -> None:
         raise PlanCommandError(f"Unsupported value {value!r} for {name!r} in Plan Mode.")
 
 
+def _plan_verification(words: list[str], cwd: Path) -> PlanVerification | None:
+    """Recognize explicit checks independently of the model's stated purpose."""
+    match words:
+        case [("python" | "python3" | "node" | "npm" | "uv" | "git") as tool, "--version"]:
+            return PlanVerification(cwd, f"Check the installed {tool} version.")
+        case ["npm", "test"]:
+            return PlanVerification(cwd, "Run the project's tests.")
+        case ["npm", "run", task] | ["make", task] if task in {"test", "check", "verify", "lint", "typecheck"}:
+            return PlanVerification(cwd, f"Run the project's {task} task.")
+        case [script] if re.fullmatch(r"\./(?:scripts/)?(?:test|check|verify)\.sh", script):
+            return PlanVerification(cwd, "Run the project's verification script.", (cwd / script,))
+
+    if words[:3] == ["uv", "run", "--no-sync"]:
+        words = words[3:]
+    match words:
+        case ["pytest", *args] | ["python" | "python3", "-m", "pytest", *args]:
+            operands = _check_options(args, {
+                **_flags("qsxv", "quiet verbose exitfirst collect-only disable-warnings"),
+                "-k": _TEXT, "-m": _TEXT, "--maxfail": _COUNT,
+            })
+            operands = [target.partition("::")[0] for target in operands]
+            purpose = "Run the selected Python tests."
+        case ["python" | "python3", "-m", "unittest", *args]:
+            operands = _check_options(args, _flags("qvfb", "quiet verbose failfast buffer"))
+            purpose = "Run the selected Python tests."
+        case ["mypy", *args] | ["python" | "python3", "-m", "mypy", *args]:
+            operands = _check_options(args, _flags("", "strict no-incremental"))
+            purpose = "Check Python types."
+        case ["ruff", "check", "--no-fix", "--no-fix-only", *args]:
+            operands = _check_options(args, _flags("q", "quiet"))
+            purpose = "Check Python code for lint errors."
+        case _:
+            return None
+    if any(arg.startswith("@") for arg in args):
+        raise PlanCommandError("Verification arguments must be provided directly, not loaded from a file.")
+    return PlanVerification(cwd, purpose, tuple(cwd / target for target in operands))
+
+
 def _check_command(words: list[str]) -> list[str]:
     name, *arguments = words
     if name == "find":
@@ -422,8 +464,8 @@ def _check_command(words: list[str]) -> list[str]:
     rules = _RULES.get(name)
     if rules is None:
         raise PlanCommandError(
-            f"Command {name!r} is not a supported read-only command. Tests, builds, installations, "
-            "and project scripts require Work Mode."
+            f"Command {name!r} is not a supported read-only command or standalone verification. "
+            "Builds, dependency installation and source changes require Work Mode."
         )
     operands = _check_options(arguments, rules)
     if name == "pwd" and operands:

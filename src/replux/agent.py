@@ -842,6 +842,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             category=prepared.category,
             mode=self._permission_mode,
             classifier=classifier,
+            plan_verification=prepared.plan_verification,
         )
         if self._is_turn_cancelling(owner):
             raise asyncio.CancelledError
@@ -887,6 +888,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     suggested_rule=decision.suggested_rule,
                     allowed_decisions=allowed_decisions,
                     mcp_selection=prepared.mcp_selection,
+                    plan_verification=prepared.plan_verification,
                 )
             )
             ready.set()

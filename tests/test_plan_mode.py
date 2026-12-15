@@ -97,6 +97,10 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
     assert {tool["name"] for tool in plan_tools} == {
         "read_file", "find_files", "search_content", "run_command", "compact_context",
     }
+    command = next(tool for tool in plan_tools if tool["name"] == "run_command")
+    for instructions in (plan_reminder["content"], command["description"]):
+        assert "one-time approval" in instructions and "purpose" in instructions
+        assert "Work Mode" in instructions and "install" in instructions
     assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
     assert plan_tools == [tool for tool in work_tools if tool["name"] not in {"write_file", "edit_file"}]
     for index, body in enumerate(bodies):
@@ -154,7 +158,7 @@ async def test_plan_runs_literal_read_commands_with_exact_argument_boundaries(
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("command", [
-    "touch written.txt", "python -m pytest", "npm run build", "pip install example", "./project-script",
+    "touch written.txt", "python -m pip install example", "npm run build", "pip install example", "./project-script",
     "/bin/cat notes.txt", "catastrophe notes.txt", "cat --output=written.txt notes.txt", "pwd extra",
     "ls --unknown", "head -n", "head -n wrong notes.txt", "tail -f notes.txt", "wc --files0-from=notes.txt",
     "grep -Z TODO notes.txt", "rg --pre 'touch written.txt' TODO notes.txt",
@@ -729,11 +733,11 @@ async def test_checked_plan_bash_keeps_exclusive_barriers_between_reads(
         parallel_safe = True
 
         async def execute(
-            self, params: RunCommandParams, *, read_only: bool = False, env: dict[str, str] | None = None,
+            self, params: RunCommandParams, *, plan_mode: bool = False, env: dict[str, str] | None = None,
         ) -> ToolResult:
             entered.set()
             await release.wait()
-            return await super().execute(params, read_only=read_only, env=env)
+            return await super().execute(params, plan_mode=plan_mode, env=env)
 
     entered, release = asyncio.Event(), asyncio.Event()
     for name in ("before.txt", "after.txt"):

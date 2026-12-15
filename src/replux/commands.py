@@ -337,7 +337,7 @@ def create_command_registry() -> CommandRegistry:
         type="local", handler=_status, busy_policy="allow",
     ))
     registry.register(Command(
-        name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan [task]",
+        name="plan", description="Explore and plan with one-time approval for extra checks.", usage="/plan [task]",
         argument_hint="Add a task to start planning immediately.",
         type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("plan", ctx.input.arguments),
     ))
