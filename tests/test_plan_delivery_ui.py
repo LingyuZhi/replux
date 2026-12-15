@@ -168,6 +168,12 @@ async def test_streamed_plan_is_readable_before_delivery_and_copyable_only_after
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pending(protocol: str) -> None:
+    def assert_rejected_drafts(screen: str) -> None:
+        assert screen.count("Plan draft") == 2 and screen.count("Plan not delivered") == 2
+        assert screen.count("Invalid revision.") == screen.count("Mixed proposal.") == 1
+        assert "Unrelated" not in screen and '"plan"' not in screen
+        assert "Invalid arguments" in screen and "Exclusive tool batch" in screen
+
     transport = RecordingTransport([
         plan_response(protocol),
         tool_response(protocol, ("revision", "request_plan_approval", ('{"plan":"Invalid **revision**."', ',"extra":1}'))),
@@ -184,10 +190,7 @@ async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pend
         await submit(app, pilot, "Reconsider.")
         screen = screen_text(app)
         assert screen.count("Pending review") == screen.count("Copy plan") == 1
-        assert screen.count("Plan draft") == 2 and screen.count("Plan not delivered") == 2
-        assert screen.count("Invalid revision.") == screen.count("Mixed proposal.") == 1
-        assert "Unrelated" not in screen and '"plan"' not in screen
-        assert "Invalid arguments" in screen and "Exclusive tool batch" in screen
+        assert_rejected_drafts(screen)
         assert screen.count("Just a reply.") == 1 and screen.count("Finished in") == 2
         assert agent.pending_plan is not None and agent.pending_plan.text == PLAN
         assert len(transport.requests) == 4
@@ -199,9 +202,7 @@ async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pend
         await pilot.pause()
         screen = screen_text(app)
         assert screen.count("Copy plan") == screen.count("Just a reply.") == 1
-        assert screen.count("Plan draft") == 2 and screen.count("Plan not delivered") == 2
-        assert screen.count("Invalid revision.") == screen.count("Mixed proposal.") == 1
-        assert "Unrelated" not in screen and '"plan"' not in screen
+        assert_rejected_drafts(screen)
         assert "Pending review" not in screen and "History gap" not in screen
 
 

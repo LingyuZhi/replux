@@ -637,7 +637,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
             while step < MAX_STEPS:
                 response: ModelResponse[ContextItem] | None = None
-                replied = False
+                reply_or_plan_started = False
                 try:
                     payload, self._active_budget = self._step_input(next_input)
                     source: CompactionSource | None = None
@@ -694,12 +694,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 assert isinstance(event, (TextDelta, PlanDelta, ThinkingDelta))
                                 if isinstance(event, TextDelta):
                                     text.append(event.text)
-                                    replied = replied or bool(event.text)
+                                    reply_or_plan_started = reply_or_plan_started or bool(event.text)
                                 elif isinstance(event, PlanDelta):
                                     if RequestPlanApprovalTool.name not in offered:
                                         continue
                                     drafts[event.call_id] = drafts.get(event.call_id, "") + event.text
-                                    replied = True
+                                    reply_or_plan_started = True
                                 elif isinstance(event, ThinkingDelta):
                                     thinking.append(event.text)
                                 yield replace(event, turn_id=turn_id, step=step)
@@ -711,7 +711,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 "The input still exceeds the context window after compaction. Send a shorter request.",
                                 status_code=error.status_code,
                             )
-                        elif not replied and not self._compaction_paused and step < MAX_STEPS:
+                        elif not reply_or_plan_started and not self._compaction_paused and step < MAX_STEPS:
                             assert pending_usage is not None
                             recovery_step = step
                             usage, pending_usage = pending_usage, None
