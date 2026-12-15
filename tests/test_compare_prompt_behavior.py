@@ -12,8 +12,9 @@ from replux.config import ProviderConfig
 from replux.llm import AuthenticationError, LLMClient
 from scripts.compare_prompt_behavior import record_run, record_turn
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_mcp_tool_calls import call
+from tests.test_mcp_tool_calls import call, native_calls
 from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_plan_delivery import plan_events
 from tests.test_request_user_input import FORMAT
 from tests.test_tool_batch import ToolRequest, batch_events, read_call, result_pairs
 
@@ -129,8 +130,7 @@ async def test_records_search_hits_tool_order_file_diffs_and_cache_reads(
     edit = call(edit_request)
     edit_and_add_note = call(edit_request, ("note", "write_file", ('{"path":"notes.txt","content":"Fixed typo."}',)))
     plan_text = "读取 README，更正拼写后检查差异。"
-    plan_response = f"<plan>\n{plan_text}\n</plan>"
-    plan = reply_events(protocol, text=plan_response)
+    plan = plan_events(protocol, plan_text, text="请审阅。")
     if protocol == "openai":
         del plan[-1]["response"]["usage"]["input_tokens_details"]["cached_tokens"]
     done = reply_events(protocol, text="完成。")
@@ -166,15 +166,16 @@ async def test_records_search_hits_tool_order_file_diffs_and_cache_reads(
     assert [(e["step"], e["cache_read_input_tokens"]) for e in events(goal, "StepCacheUsage")] == [(1, 0), (2, 12)]
 
     planned = report(output, "04-plan-to-work.1")
-    [denied] = events(planned, "ToolFinished")
-    assert not events(planned, "ToolStarted")
+    denied, submitted = events(planned, "ToolFinished")
+    assert [e["name"] for e in events(planned, "ToolStarted")] == ["request_plan_approval"]
+    assert submitted["result"]["status"] == "success"
     assert denied["name"] == "edit_file" and denied["result"]["error_code"] == "plan_mode_denied"
     [delivered] = events(planned, "PlanCompleted")
-    assert (delivered["step"], delivered["text"], delivered["response_text"]) == (2, plan_text, plan_response)
+    assert (delivered["step"], delivered["text"], delivered["response_text"]) == (2, plan_text, "请审阅。")
     assert plan_text in capsys.readouterr().out
     assert events(planned, "StepCacheUsage")[-1]["cache_read_input_tokens"] is None
     assert planned["file_diff"] == []
-    assert plan_text in json.dumps(json.loads(transports[3].requests[2].content), ensure_ascii=False)
+    assert native_calls(json.loads(transports[3].requests[2].content))[-1][2] == {"plan": plan_text}
     for name, extra_calls in [("03-edit-readme.1", [(2, "write_file")]), ("04-plan-to-work.2", [])]:
         implementation = report(output, name)
         assert [(e["step"], e["name"]) for e in events(implementation, "ToolStarted")] == [

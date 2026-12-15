@@ -11,7 +11,7 @@ from typing import Any, get_args
 from replux.compaction import extract_summary
 from replux.events import CompactionFinished, CompactionSource, TurnReason
 from replux.llm import AgentMode, ToolCall
-from replux.plan import parse_plan
+from replux.plan import PlanDelivery, parse_legacy_plan
 from replux.tools import ToolResult
 from replux.tools.base import CommandLog
 
@@ -50,6 +50,7 @@ class SavedStep:
     calls: list[ToolCall]
     groups: list[ExecutionGroup]
     results: dict[str, SavedResult] = field(default_factory=dict)
+    plan: PlanDelivery = field(default_factory=PlanDelivery)
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -118,6 +119,10 @@ class SavedTurn:
         return self.steps[-1].text if self.steps and not self.steps[-1].calls else ""
 
     @property
+    def plan(self) -> PlanDelivery:
+        return self.steps[-1].plan if self.steps else PlanDelivery()
+
+    @property
     def thinking(self) -> str:
         return self.steps[-1].thinking if self.steps else ""
 
@@ -153,9 +158,8 @@ class SavedCompaction:
             return False
         if self.plan_seq is None:
             return True
-        plan = steps.get(self.plan_seq)
-        return (plan is not None and plan.mode == "plan" and plan.steps[-1].seq == self.plan_seq
-                and parse_plan(plan.reply).text is not None)
+        turn = steps.get(self.plan_seq)
+        return turn is not None and turn.steps[-1].seq == self.plan_seq and turn.plan.text is not None
 
 
 def _require(valid: bool) -> None:
@@ -242,8 +246,20 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
     reason, step = row["reason"], row["step"]
     _require(reason in get_args(TurnReason))
     last = turn.steps[-1] if turn.steps else None
+    plan = PlanDelivery()
     if reason == "completed":
-        _require(last is not None and not last.calls and bool(last.native) and last.step == step)
+        if last is None or not last.native or last.step != step:
+            raise ValueError("Missing final response")
+        if last.calls:
+            [call] = last.calls
+            body = _text(row, "plan")
+            _require(turn.mode == "plan" and call.name == "request_plan_approval"
+                     and last.results[call.id].result.status == "success"
+                     and bool(body.strip()) and json.loads(call.arguments)["plan"] == body)
+            plan = PlanDelivery(body, surrounding=(last.text, ""))
+        elif turn.mode == "plan" and "plan" not in row:
+            # Only archives written before tool delivery used inline tags.
+            plan = parse_legacy_plan(last.text)
     elif reason == "step_limit":
         _require(last is not None and bool(last.calls) and last.step == step)
     elif last is not None and not last.calls:
@@ -256,6 +272,9 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
     error = _text(row, "error")
     turn.duration_seconds = _duration(row["duration_seconds"])
     turn.reason, turn.error, turn.committed = reason, error, committed and not turn.damaged
+    # Older archives could display a Plan without retaining its tool history for replay.
+    if last is not None and not turn.damaged:
+        last.plan = plan
 
 
 @dataclass

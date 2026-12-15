@@ -11,8 +11,8 @@ import pytest
 from replux.agent import create_agent
 from replux.config import load_config
 from replux.events import (
-    CompactionFinished, CompactionStarted, CompactionUsage, PermissionRequested, ReplyCompleted, StepCacheUsage,
-    ToolFinished, TurnFinished,
+    CompactionFinished, CompactionStarted, CompactionUsage, PermissionRequested, PlanCompleted, ReplyCompleted,
+    StepCacheUsage, ToolFinished, TurnFinished,
 )
 from replux.prompt import mode_reminder
 from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
@@ -22,7 +22,7 @@ from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
 from tests.test_mcp_discovery import config_file, server
 from tests.test_mcp_tool_calls import load, native_calls
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import PLAN, plan_events, plan_response
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_write_file import write_call
@@ -96,7 +96,7 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
     quoted = RESPONSE.replace("Translate <summary>Details</summary>.", task)
     transport = RecordingTransport([
         tool_response(protocol, load("load", "docs/lookup")), text_response(protocol, OLD_REPLY),
-        text_response(protocol, PLAN_RESPONSE), tool_response(protocol, read_call("inspect", "notes.txt")),
+        plan_response(protocol), tool_response(protocol, read_call("inspect", "notes.txt")),
         write, text_response(protocol, quoted.replace("api.py", "first-summary")),
         tool_response(protocol, read_call("guide", "guide")), check,
         text_response(protocol, quoted.replace("api.py", "second-summary")),
@@ -125,10 +125,10 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
         assert name not in [t["name"] for t in json.loads(plan.content)["tools"]]
         for request in (work, first, resumed, second, verified):
             assert name in [t["name"] for t in json.loads(request.content)["tools"]]
-    assert [k for k, _ in result_pairs(protocol, first)] == ["load", "inspect"]
+    assert [k for k, _ in result_pairs(protocol, first)] == ["load", "proposal", "inspect"]
     assert b"Initial notes." in first.content and b"Updated notes." not in first.content
     assert b"Do not quote it again." in first.content
-    assert [k for k, _ in result_pairs(protocol, second)] == ["edit", "guide"]
+    assert [k for k, _ in result_pairs(protocol, second)] == ["proposal", "edit", "guide"]
     assert b"Use metric units." in second.content and b"Initial notes." not in second.content
     assert second.content.count(b"first-summary") == 1 and b"second-summary" not in second.content
     for request, key in ((resumed, "edit"), (verified, "verify"), (following, "verify")):
@@ -138,18 +138,20 @@ async def test_two_compactions_merge_the_previous_summary_and_evicted_steps_afte
         assert items.count({"role": "user", "content": task}) == 1
         assert request.content.count(task.encode()) == 1
         assert items.count({"role": "user", "content": mode_reminder("work")}) == (2 if request is following else 1)
-        assert json.dumps(items).count(json.dumps(PLAN_RESPONSE)) == 1
         assert request.content.count(b"first-summary") == (1 if request is resumed else 0)
         assert request.content.count(b"second-summary") == (0 if request is resumed else 1)
-        assert [k for k, _, _ in native_calls(body)] == [key]
-        assert [(k, r["status"]) for k, r in result_pairs(protocol, request)] == [(key, "success")]
+        proposal, recent = native_calls(body)
+        assert proposal == ("proposal", "request_plan_approval", {"plan": PLAN}) and recent[0] == key
+        assert [(k, r["status"]) for k, r in result_pairs(protocol, request)] == [
+            ("proposal", "success"), (key, "success"),
+        ]
         assert b"tool-signature" not in request.content and b"opaque-offline-data" not in request.content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_a_new_planning_session_releases_the_prior_work_plan(protocol: str) -> None:
     transport = RecordingTransport([
-        text_response(protocol, PLAN_RESPONSE), text_response(protocol, OLD_REPLY),
+        plan_response(protocol), text_response(protocol, OLD_REPLY),
         text_response(protocol, "Which endpoint?"), text_response(protocol, RESPONSE),
         text_response(protocol, "New proposal."),
     ])
@@ -215,6 +217,34 @@ async def test_rejected_step_counts_toward_the_budget_but_stays_pending(
     assert (task.encode() in following.content) != cancel
     assert (b"Need clarification." in following.content) != cancel
     assert result_pairs(protocol, following) == ([] if cancel else result_pairs(protocol, resumed))
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_queued_compaction_runs_after_plan_delivery_without_another_decision(protocol: str) -> None:
+    delivery = ControlledSSE(plan_events(protocol), gate_after=0)
+    summary = ControlledSSE(reply_events(protocol, text=RESPONSE), gate_after=2)
+    transport = RecordingTransport([text_response(protocol, OLD_REPLY), delivery, summary])
+    async with create_agent(provider_config(protocol), transport=transport) as agent, asyncio.timeout(5):
+        agent.switch_mode("plan")
+        await complete_turn(agent, "Explore the project.")
+        async with aclosing(agent.stream_reply("Propose the change.")) as stream:
+            await delivery.blocked.wait()
+            assert agent.queue_compaction("Keep the project findings.")
+            delivery.release.set()
+            async for event in stream:
+                if isinstance(event, PlanCompleted):
+                    assert stream.done and event.text == PLAN
+                    break
+            else:
+                pytest.fail("Missing Plan delivery.")
+            assert await anext(stream) == TurnFinished("completed", turn_id=2, step=1)
+            assert await anext(stream) == CompactionStarted()
+            await summary.blocked.wait()
+            assert agent.mode == "plan" and not agent.is_idle
+            assert len(transport.requests) == 3 and b"Keep the project findings." in transport.requests[-1].content
+            summary.release.set()
+            assert [e.reason async for e in stream if isinstance(e, CompactionFinished)] == ["completed"]
+        assert agent.is_idle and agent.pending_plan == event
 
 
 @pytest.mark.parametrize("protocol, limit", [("anthropic", False), ("openai", True)])

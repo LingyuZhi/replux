@@ -20,7 +20,7 @@ from tests.test_context_budget import budgets
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_discovery import config_file, records, server
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import plan_response
 from tests.test_run_command import command_call
 from tests.test_sessions_ui import memory_response, submit
 from tests.test_tool_batch import batch_events, read_call, result_pairs
@@ -57,7 +57,7 @@ async def test_only_a_command_at_the_start_of_the_input_is_local(protocol: str) 
 async def test_mode_commands_send_only_the_optional_task_in_the_selected_mode(protocol: str) -> None:
     plan = "    Review  ApiV2\n        /work"
     work = "Update  Notes.txt\n    Keep ApiV2  "
-    transport = RecordingTransport([text_response(protocol, PLAN_RESPONSE), text_response(protocol, "Updated.")])
+    transport = RecordingTransport([plan_response(protocol), text_response(protocol, "Updated.")])
     agent = create_agent(provider_config(protocol), transport=transport, permission_mode="strict")
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(110, 45)) as pilot:
@@ -87,7 +87,7 @@ async def test_mode_commands_send_only_the_optional_task_in_the_selected_mode(pr
 
 async def test_stale_session_keeps_the_entire_mode_command_without_submitting_its_task() -> None:
     config = provider_config()
-    transport = RecordingTransport(text_response("anthropic", PLAN_RESPONSE))
+    transport = RecordingTransport(plan_response("anthropic"))
     agent = create_agent(config, transport=transport)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(110, 32), notifications=True) as pilot:

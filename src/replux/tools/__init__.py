@@ -11,6 +11,7 @@ from replux.tools.edit_file import EditFileTool
 from replux.tools.find_files import FindFilesTool
 from replux.tools.image import ToolImage
 from replux.tools.read_file import ReadFileTool
+from replux.tools.request_plan_approval import RequestPlanApprovalTool
 from replux.tools.request_user_input import RequestUserInputTool
 from replux.tools.run_command import RunCommandTool
 from replux.tools.search_content import SearchContentTool
@@ -38,4 +39,5 @@ def create_default_registry(
     registry.register(SearchContentTool(root, ripgrep=ripgrep))
     registry.register(CompactContextTool())
     registry.register(RequestUserInputTool())
+    registry.register(RequestPlanApprovalTool())
     return registry

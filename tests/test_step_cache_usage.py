@@ -9,7 +9,7 @@ import pytest
 from replux.agent import create_agent
 from replux.events import PlanCompleted, ReplyCompleted, StepCacheUsage, ToolFinished
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import plan_events
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 
 
@@ -28,7 +28,7 @@ async def test_each_request_reports_cache_reads_for_its_tool_reply_or_plan_step(
     (tmp_path / "notes.txt").write_text("cached example\n", encoding="utf-8")
     tool = batch_events(protocol, (read_call("read", "notes.txt"),))
     reply = reply_events(protocol, text="Read the notes.")
-    plan = reply_events(protocol, text=PLAN_RESPONSE)
+    plan = plan_events(protocol)
     if protocol == "anthropic":
         tool[0]["message"]["usage"]["cache_read_input_tokens"] = 0
         reply[0]["message"]["usage"].update(cache_read_input_tokens=3, cache_creation_input_tokens=4)
@@ -54,13 +54,13 @@ async def test_each_request_reports_cache_reads_for_its_tool_reply_or_plan_step(
         (1, 1, 0), (1, 2, 7), (2, 1, None),
     ]
     assert [(e.turn_id, e.step, type(e)) for e in events if isinstance(e, (ToolFinished, ReplyCompleted, PlanCompleted))] == [
-        (1, 1, ToolFinished), (1, 2, ReplyCompleted), (2, 1, PlanCompleted),
+        (1, 1, ToolFinished), (1, 2, ReplyCompleted), (2, 1, ToolFinished), (2, 1, PlanCompleted),
     ]
     assert [e.cache_creation_input_tokens for e in events if isinstance(e, StepCacheUsage)] == (
         [None, 4, 0] if protocol == "anthropic" else [0, 0, 8]
     )
     assert [(e.input_tokens, e.output_tokens) for e in events if isinstance(e, (ReplyCompleted, PlanCompleted))] == [
-        (11, 5), (11, 5),
+        (11, 5), (11, 20 if protocol == "anthropic" else 5),
     ]
     first, second, third = transport.requests
     assert result_pairs(protocol, second)[0][1]["output"] == "1\tcached example"

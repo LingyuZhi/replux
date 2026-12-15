@@ -20,7 +20,7 @@ from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
 from tests.test_mcp_discovery import config_file, server
 from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN, PLAN_RESPONSE
+from tests.test_plan_delivery import PLAN, TAGGED_REPLY, plan_response
 from tests.test_run_command import command_call
 from tests.test_sessions_ui import submit
 from tests.test_tool_batch import read_call
@@ -342,11 +342,12 @@ async def test_failed_extractions_keep_both_notes_and_retry_the_same_increment(p
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_extraction_reads_original_input_and_complete_replies_even_after_compaction(protocol: str) -> None:
+    full_plan = PLAN.replace("1. Edit notes.txt.", "1. Edit notes.txt.\n" + "   Keep this detail.\n" * 80)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY), text_response(protocol, "Recent reply."),
         text_response(protocol, RESPONSE),
         ControlledSSE(reply_events(protocol, text="Unfinished answer.")[:-1]),
-        text_response(protocol, PLAN_RESPONSE),
+        text_response(protocol, TAGGED_REPLY), plan_response(protocol, full_plan),
         text_response(protocol, extraction(None, None)),
         text_response(protocol, "Next answer."),
     ])
@@ -357,21 +358,23 @@ async def test_extraction_reads_original_input_and_complete_replies_even_after_c
         events = [e async for e in agent.stream_reply("Remember this correction")]
         assert events[-1] == TurnFinished("failed", turn_id=3, step=1)
         agent.switch_mode("plan")
+        await complete_turn(agent, "Discuss these tags")
         await complete_turn(agent, "Plan the work")
         assert await agent.extract_memories() == "unchanged"
         agent.switch_mode("work")
         events = await complete_turn(agent, "Continue.")
-        assert events[-1] == TurnFinished("completed", turn_id=5, step=1)
+        assert events[-1] == TurnFinished("completed", turn_id=6, step=1)
     extraction_request, next_request = transport.requests[-2:]
     field = "messages" if protocol == "anthropic" else "input"
     [message] = json.loads(extraction_request.content)[field]
     exchanges = json.loads(message["content"])["exchanges"]
     assert [e["user"] for e in exchanges if "user" in e] == [
-        "Early request", "Another request", "Remember this correction", "Plan the work",
+        "Early request", "Another request", "Remember this correction", "Discuss these tags", "Plan the work",
     ]
-    assert [e["reply"] for e in exchanges if "reply" in e] == [OLD_REPLY, "Recent reply."]
-    assert [e["plan"] for e in exchanges if "plan" in e] == [PLAN]
-    for excluded in ("Unfinished answer.", "Review this proposal", "private draft", "Keep the API stable."):
+    assert [e["reply"] for e in exchanges if "reply" in e] == [OLD_REPLY, "Recent reply.", TAGGED_REPLY]
+    assert [e["plan"] for e in exchanges if "plan" in e] == [full_plan]
+    assert all(e.get("tool") != "request_plan_approval" for e in exchanges)
+    for excluded in ("Unfinished answer.", "private draft", "Keep the API stable."):
         assert excluded not in message["content"]
     assert b"Review preferences" not in next_request.content and b"Early request" not in next_request.content
 

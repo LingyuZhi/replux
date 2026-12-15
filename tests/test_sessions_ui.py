@@ -18,17 +18,17 @@ from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, thinking_events
 from tests.test_manual_compaction import RESPONSE
-from tests.test_mcp_tool_calls import call
+from tests.test_mcp_tool_calls import call, native_calls
 from tests.test_parallel_reads import ControlledRead
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import PLAN, TAGGED_REPLY, plan_response
 from tests.test_project_instructions import main_checkout as main_checkout
 from tests.test_run_command import command_call
 from tests.test_sessions import records
 from tests.test_tool_batch import open_client, read_call, result_pairs
 from tests.test_tool_ui import statuses
 from tests.test_write_file import write_call
-from tests.tui_support import screen_text
+from tests.tui_support import screen_text, text_position
 
 
 async def submit(app: RepluxApp, pilot: Pilot[None], text: str) -> None:
@@ -81,7 +81,7 @@ async def test_resume_two_mid_turn_compactions_shows_history_and_replays_latest_
     Path("notes").write_text("Old evidence. " * 300)
     Path("AGENTS.md").write_text("Previous instructions.")
     config = provider_config(protocol)
-    transport = RecordingTransport(text_response(protocol, PLAN_RESPONSE))
+    transport = RecordingTransport(plan_response(protocol))
     async with create_agent(config, transport=transport) as previous:
         previous.switch_mode("plan")
         await complete_turn(previous, "Prepare the plan.")
@@ -110,20 +110,26 @@ async def test_resume_two_mid_turn_compactions_shows_history_and_replays_latest_
         screen = screen_text(app)
         assert screen.count("Context compacted (model)") == 2 and "History gap" not in screen
         assert "First conclusion." in screen and "Second conclusion." in screen and "Update the notes." in screen
+        assert screen.count("Copy plan") == 1 and "Pending review" not in screen and "Work Mode" in screen
+        await pilot.click(offset=text_position(app, "Copy plan"))
+        assert app.clipboard == PLAN
+        app.query_one("#prompt", TextArea).focus()
         assert statuses(app) == ["Success"] * 4 and not resumed.requests
         await submit(app, pilot, "Continue.")
         assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
         await submit(app, pilot, "Next.")
     first, summary, following = resumed.requests
-    for once in ("Fresh instructions.", "Second summary", "Second inspection.", "Second conclusion.",
-                 PLAN_RESPONSE.replace("\n", "\\n")):
+    for once in ("Fresh instructions.", "Second summary", "Second inspection.", "Second conclusion."):
         assert first.content.count(once.encode()) == 1
     for hidden in (b"Previous instructions.", b"First inspection.", b"Old evidence.", b"First summary",
                    b"First conclusion.", b"tool-signature", b"opaque-offline-data"):
         assert hidden not in first.content
-    assert [key for key, _ in result_pairs(protocol, first)] == ["compact"]
+    assert [key for key, _ in result_pairs(protocol, first)] == ["proposal", "compact"]
     assert result_pairs(protocol, first) == result_pairs(protocol, summary)
-    assert not result_pairs(protocol, following) and following.content.count(b"New conclusion.") == 1
+    assert [key for key, _ in result_pairs(protocol, following)] == ["proposal"]
+    for request in (first, summary, following):
+        assert native_calls(json.loads(request.content))[0] == ("proposal", "request_plan_approval", {"plan": PLAN})
+    assert following.content.count(b"New conclusion.") == 1
 
 
 async def test_session_menu_starts_fresh_or_resumes_only_this_directory(
@@ -252,19 +258,41 @@ async def test_live_and_resumed_transcripts_show_the_same_agent_duration() -> No
         assert "Finished in 6.5s" in screen_text(app)
 
 
-async def test_replaying_plan_mode_text_keeps_visible_content_and_hides_delivery_markers() -> None:
-    transport = RecordingTransport(ControlledSSE(reply_events(text=PLAN_RESPONSE)))
-    agent = create_agent(provider_config(), transport=transport)
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("has_tools", [True, False])
+async def test_replaying_a_legacy_tagged_plan_keeps_the_body_copyable_without_review(
+    protocol: str, has_tools: bool,
+) -> None:
+    config = provider_config(protocol)
+    transport = RecordingTransport([text_response(protocol, TAGGED_REPLY), memory_response(protocol)])
+    async with create_agent(config, transport=transport) as original:
+        original.switch_mode("plan")
+        await complete_turn(original, "Propose a change")
+        path = original.session.path
+        archive = records(path)
+        # Before tool delivery, turn_end carried no explicit Plan field.
+        archive[-1].pop("plan")
+        if has_tools:
+            archive[-1].pop("committed")
+            archive[-1]["has_tools"] = True
+        (path / "messages.jsonl").write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in archive))
+        await original.extract_memories()
+        evidence = json.loads(transport.requests[-1].content)["messages" if protocol == "anthropic" else "input"]
+        exchanges = json.loads(evidence[0]["content"])["exchanges"]
+        assert [item["plan"] for item in exchanges if "plan" in item] == [PLAN]
+    resumed = RecordingTransport([])
+    agent = create_agent(config, transport=resumed)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(95, 42)) as pilot:
-        await submit(app, pilot, "/plan")
-        await submit(app, pilot, "Propose a change")
         await submit(app, pilot, "/session")
-        await pilot.press("down", "enter")
+        await pilot.press("end", "enter")
         await pilot.pause()
         screen = screen_text(app)
-        assert "Work Mode" in screen and "Update the notes." in screen and "Plan" in screen
-        assert "<plan>" not in screen and "</plan>" not in screen and len(transport.requests) == 1
+        assert "Work Mode" in screen and "Pending review" not in screen and "Implement" not in screen
+        assert screen.index("Review this proposal:") < screen.index("Update the notes.") < screen.index("Ready for review.")
+        await pilot.click(offset=text_position(app, "Copy plan"))
+        assert app.clipboard == PLAN and agent.pending_plan is None
+        assert "<plan>" not in screen and "</plan>" not in screen and not resumed.requests
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -277,7 +305,7 @@ async def test_resumed_tools_show_the_plan_and_interrupted_reply_without_repeati
     partial = ControlledSSE(fragment[:-1], gate_after=None if ending == "failed" else 5)
     transport = RecordingTransport([
         tool_response(protocol, read_call("same", "missing"), write_call("skip", "notes.txt", "skipped")),
-        text_response(protocol, PLAN_RESPONSE),
+        plan_response(protocol),
         tool_response(protocol, command_call("same", "echo once >> runs")), partial,
     ])
     async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as previous:
@@ -313,10 +341,10 @@ async def test_resumed_tools_show_the_plan_and_interrupted_reply_without_repeati
         app.query_one("#prompt", TextArea).focus()
         await submit(app, pilot, "Check progress")
     [request] = resumed.requests
-    assert PLAN_RESPONSE.replace("\n", "\\n") in request.content.decode()
+    assert native_calls(json.loads(request.content))[2] == ("proposal", "request_plan_approval", {"plan": PLAN})
     assert b"Unfinished report" not in request.content and b"Run it once" in request.content
     assert [(key, result["status"]) for key, result in result_pairs(protocol, request)] == [
-        ("same", "error"), ("skip", "skipped"), ("same", "success"),
+        ("same", "error"), ("skip", "skipped"), ("proposal", "success"), ("same", "success"),
     ]
     assert Path("runs").read_text() == "once\n"
 

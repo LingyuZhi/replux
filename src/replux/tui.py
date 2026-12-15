@@ -34,10 +34,9 @@ from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
 from replux.permission_panel import PermissionPanel
 from replux.permissions import PermissionMode
-from replux.plan import PlanDelivery, parse_plan
 from replux.question_panel import QuestionPanel
 from replux.tools import ToolResult
-from replux.reply import PlanHeading, ReplyMessage, plan_display_text
+from replux.reply import PlanHeading, ReplyMessage
 from replux.session_history import Recovery
 from replux.session_menu import Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
@@ -115,28 +114,27 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
     for turn in turns:
         await content.mount(UserMessage(turn.user_input))
         await show_notes(turn.turn_id, 0)
-        plan_mode = turn.mode == "plan"
-        plan = parse_plan(turn.reply) if plan_mode and turn.reason == "completed" else PlanDelivery()
         for step in turn.steps:
             if step.thinking.strip():
                 await content.mount(ThinkingView(
                     Static(step.thinking, classes="thinking-content", markup=False),
                     title="Thoughts", collapsed=True, collapsed_symbol="+", expanded_symbol="-", classes="thinking",
                 ))
-            body = plan.text if not step.calls else None
-            text = body or (plan_display_text(step.text, complete=True) if plan_mode else step.text)
+            body = step.plan.text
+            text = body or step.text
             if text.strip():
                 reply = ReplyMessage()
                 await content.mount(reply)
                 await reply.update(text)
                 if body is not None:
-                    await reply.mark_plan(turn.turn_id, body, plan.surrounding)
-            for call, saved in step.pairs():
-                view = ToolCallView(call.name, call.arguments, running=False)
-                await content.mount(view)
-                view.finish(saved.display, saved.duration_seconds)
+                    await reply.mark_plan(turn.turn_id, body, step.plan.surrounding)
+            if body is None:
+                for call, saved in step.pairs():
+                    view = ToolCallView(call.name, call.arguments, running=False)
+                    await content.mount(view)
+                    view.finish(saved.display, saved.duration_seconds)
             await show_notes(turn.turn_id, step.step)
-        if notice := turn.error or plan.notice:
+        if notice := turn.error or turn.plan.notice:
             await content.mount(Static(notice, classes="turn-status", markup=False))
         if turn.duration_seconds is not None:
             await _show_outcome(content, turn.reason, turn.duration_seconds)
@@ -959,7 +957,6 @@ class RepluxApp(App[None]):
         running_tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
         outcome: TurnReason | None = None
         terminal_reason: TurnReason | None = None
-        plan_mode = self._agent.mode == "plan"
 
         async def show_outcome(elapsed: float | None = None) -> None:
             if outcome is not None and self.is_running:
@@ -968,18 +965,17 @@ class RepluxApp(App[None]):
                 self._follow_transcript()
                 await _show_outcome(transcript, outcome, elapsed)
 
-        async def update_reply(*, complete: bool) -> None:
+        async def update_reply() -> None:
             nonlocal reply, displayed_text
-            display_text = plan_display_text(text, complete=complete) if plan_mode else text
             if reply is None:
-                if not display_text.strip():
+                if not text.strip():
                     return
                 reply = ReplyMessage()
                 await transcript.mount(reply)
-            elif display_text == displayed_text:
+            elif text == displayed_text:
                 return
-            await reply.update(display_text)
-            displayed_text = display_text
+            await reply.update(text)
+            displayed_text = text
 
         async def show(event: AgentEvent) -> None:
             if not self.is_running or isinstance(event, StepCacheUsage):
@@ -1005,7 +1001,6 @@ class RepluxApp(App[None]):
             nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome, terminal_reason
             self._follow_transcript()
             if event.step is not None and event.step != current_step:
-                await update_reply(complete=True)
                 current_step = event.step
                 reply, text = None, ""
                 thinking, thinking_text, thinking_control = None, "", None
@@ -1015,7 +1010,7 @@ class RepluxApp(App[None]):
                 text += event.text
                 if event.text.strip():
                     self._show_activity("Writing reply…")
-                await update_reply(complete=False)
+                await update_reply()
             elif isinstance(event, ThinkingDelta) and event.text:
                 thinking_text += event.text
                 if event.text.strip():
@@ -1041,7 +1036,6 @@ class RepluxApp(App[None]):
                     if self._panel is panel:
                         panel.choices.focus()
             elif isinstance(event, UserInputRequested):
-                await update_reply(complete=True)
                 if not self._cancelling:
                     questions = self._panel = QuestionPanel(event.request)
                     questions.display = False
@@ -1052,7 +1046,8 @@ class RepluxApp(App[None]):
                         else:
                             self._focus_questions(questions)
             elif isinstance(event, ToolStarted):
-                await update_reply(complete=True)
+                if event.name == "request_plan_approval":
+                    return
                 view = ToolCallView(event.name, event.arguments)
                 running_tools[event.turn_id, event.step, event.call_id] = view
                 await transcript.mount(view)
@@ -1060,9 +1055,10 @@ class RepluxApp(App[None]):
                 reply = None
                 text = ""
             elif isinstance(event, ToolFinished):
+                if event.name == "request_plan_approval" and event.result.status == "success":
+                    return
                 if isinstance(self._panel, QuestionPanel):
                     self._dismiss_panel()
-                await update_reply(complete=True)
                 key = (event.turn_id, event.step, event.call_id)
                 finished = running_tools.pop(key, None)
                 if finished is None:
@@ -1075,7 +1071,7 @@ class RepluxApp(App[None]):
             elif isinstance(event, (ReplyCompleted, PlanCompleted)):
                 if event.text:
                     text = event.text
-                await update_reply(complete=True)
+                await update_reply()
                 if isinstance(event, PlanCompleted):
                     assert reply is not None
                     await reply.mark_plan(event.turn_id, event.text, event.surrounding)
@@ -1087,7 +1083,6 @@ class RepluxApp(App[None]):
                 message = str(event.error) if isinstance(event.error, IncompleteReplyError) else f"Request failed: {event.error}"
                 await transcript.mount(Static(message, classes="turn-status", markup=False))
             elif isinstance(event, TurnFinished):
-                await update_reply(complete=True)
                 terminal_reason = event.reason
                 outcome = event.reason
                 await show_outcome(event.duration_seconds)

@@ -1,6 +1,7 @@
-"""Plan text, streaming markers, and completion notices in the real TUI."""
+"""Plan delivery and history in the real TUI."""
 
 import asyncio
+import json
 from pathlib import Path
 
 import httpx2 as httpx
@@ -11,10 +12,14 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.reply import ReplyMessage
 from replux.tui import RepluxApp
-from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config
 from tests.test_manual_compaction import RESPONSE as COMPACTION_RESPONSE
-from tests.test_permission_acceptance import text_response
-from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, final_only_reply, fragmented_reply, plan_tool_events
+from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_plan_delivery import (
+    PLAN, final_only_plan, fragmented_reply, plan_events, plan_response, tool_with_text,
+)
+from tests.test_mcp_tool_calls import call, native_calls
+from tests.test_tool_batch import read_call, result_pairs
 from tests.test_sessions_ui import submit
 from tests.tui_support import screen_lines, screen_text, text_position
 
@@ -22,16 +27,16 @@ from tests.tui_support import screen_lines, screen_text, text_position
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(protocol: str) -> None:
     body = "\n    keep_indent()\n\n**Steps**  \nRun this check.\n\n```python\nif ready:\n\tcheck()\n```\n\nDone.  \n"
-    response = f"Before the plan.<plan>\n{body}\n</plan>After the plan."
-    transport = RecordingTransport(ControlledSSE(reply_events(protocol, text=response)))
+    transport = RecordingTransport(ControlledSSE(plan_events(protocol, body, text="Before the plan.")))
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(80, 40)) as pilot:
         await submit(app, pilot, "/plan Prepare a check")
         screen = screen_text(app)
-        assert screen.count("Copy plan") == 1
+        assert screen.count("Copy plan") == screen.count("Before the plan.") == 1
+        assert "request_plan_approval" not in screen and "plan=" not in screen
         assert screen.count("keep_indent()") == screen.count("check()") == 1
-        assert screen.index("Before the plan.") < screen.index("keep_indent()") < screen.index("After the plan.")
+        assert screen.index("Before the plan.") < screen.index("keep_indent()")
         await pilot.press("shift+tab", "enter")
         assert app.clipboard == body
         await pilot.press("tab")
@@ -42,7 +47,9 @@ async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(prot
         await pilot.pause()
         history = screen_text(app)
         assert "Work Mode" in history and "Implement" not in history
-        assert history.index("Before the plan.") < history.index("keep_indent()") < history.index("After the plan.")
+        assert history.count("Copy plan") == history.count("Before the plan.") == history.count("keep_indent()") == 1
+        assert "request_plan_approval" not in history and "plan=" not in history
+        assert history.index("Before the plan.") < history.index("keep_indent()")
         app.copy_to_clipboard("")
         await pilot.click(offset=text_position(app, "Copy plan"))
         assert app.clipboard == body
@@ -53,10 +60,10 @@ async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(prot
 async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(protocol: str) -> None:
     revised = PLAN.replace("notes.txt", "guide.txt")
     latest = PLAN.replace("notes.txt", "manual.txt")
-    interrupted = reply_events(protocol, text="<plan>Interrupted revision.</plan>")
+    interrupted = plan_events(protocol, text="Interrupted revision.")
     transport = RecordingTransport([
-        text_response(protocol, PLAN_RESPONSE), text_response(protocol, "The file is local."),
-        text_response(protocol, f"<plan>{revised}</plan>"), text_response(protocol, f"<plan>{latest}</plan>"),
+        plan_response(protocol), text_response(protocol, "The file is local."),
+        plan_response(protocol, revised), plan_response(protocol, latest),
         text_response(protocol, "Check the file contents."), ControlledSSE(interrupted[:-1]),
         text_response(protocol, COMPACTION_RESPONSE), text_response(protocol, "No more changes."),
     ])
@@ -77,12 +84,15 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
         assert screen.count("Pending review") == 1 and screen.count("Copy plan") == 3
         assert screen.index("guide.txt") < screen.index("Pending review") < screen.index("manual.txt")
         assert screen.count("Interrupted revision.") == 1
-        await pilot.press("shift+tab", "shift+tab", "enter")
+        buttons = [(line.index("Copy plan"), y) for y, line in enumerate(screen_lines(app)) if "Copy plan" in line]
+        await pilot.click(offset=buttons[1])
         assert app.clipboard == revised
-        await pilot.press("tab", "tab")
+        app.query_one("#prompt", TextArea).focus()
         await submit(app, pilot, "Any other changes?")
         request = transport.requests[-1].content
-        assert request.count(latest.replace("\n", "\\n").encode()) == 1
+        assert native_calls(json.loads(request)) == [("proposal", "request_plan_approval", {"plan": latest})]
+        [(key, result)] = result_pairs(protocol, transport.requests[-1])
+        assert key == "proposal" and result["status"] == "success"
         assert all(text not in request for text in (b"guide.txt", b"notes.txt", b"Interrupted revision."))
 
         await submit(app, pilot, "/session")
@@ -103,100 +113,67 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("boundary", ["open", "close"])
-async def test_tui_hides_split_markers_and_completes_the_existing_plan_body(protocol: str, boundary: str) -> None:
-    question = "Which file should the plan cover?"
-    chunks = ("Review this proposal:\n<pl", "an>\n", PLAN, "\n</p", "lan>\nReady for review.")
-    events = fragmented_reply(protocol, chunks)
-    kind = "content_block_delta" if protocol == "anthropic" else "response.output_text.delta"
-    deltas = [index for index, event in enumerate(events) if event["type"] == kind]
-    pending = ControlledSSE(events, gate_after=deltas[0 if boundary == "open" else 3])
-    transport = RecordingTransport([
-        ControlledSSE(reply_events(protocol, text=question)), pending,
-        ControlledSSE(reply_events(protocol, text="Keep reviewing.")),
-    ])
-    agent = create_agent(provider_config(protocol), transport=transport)
+async def test_tui_waits_for_a_complete_submission_before_showing_the_plan(protocol: str) -> None:
+    events = plan_events(protocol)
+    pending = ControlledSSE(events, gate_after=len(events) - 2)
+    transport = RecordingTransport([text_response(protocol, "Which file?"), pending])
+    agent = create_agent(provider_config(protocol), transport=transport, permission_mode="strict")
     app = RepluxApp(agent, model="test-model")
     async with app.run_test(size=(100, 50)) as pilot:
+        await submit(app, pilot, "/plan Make a plan")
         prompt = app.query_one("#prompt", TextArea)
-        prompt.text = "/plan"
-        await pilot.press("enter")
-        prompt.text = "make a plan"
-        await pilot.press("enter")
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
-        assert screen_text(app).count(question) == 1 and not app.query(".turn-status")
         prompt.text = "only notes.txt"
         try:
             await pilot.press("enter")
             await asyncio.wait_for(pending.blocked.wait(), timeout=2)
             await pilot.pause()
             screen = screen_text(app)
-            assert screen.count("Review this proposal:") == 1
-            assert "<pl" not in screen and "</p" not in screen
-            assert not app.query(".plan-message") and not app.query(".turn-status")
-            replies = list(app.query(ReplyMessage))
-            assert len(replies) == 2
-            streaming = replies[-1]
-            pending.release.set()
-            await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
-            await pilot.pause()
-            assert app.query_one(".plan-message", ReplyMessage) is streaming
-            assert streaming.query_one(".message-marker", Static).content == "Plan"
-            assert len(app.query(ReplyMessage)) == 2 and len(app.query(".user-message")) == 2
-            screen = screen_text(app)
-            for text in ["Update the notes.", "Edit notes.txt.", "Read the updated file.", "Ready for review."]:
-                assert screen.count(text) == 1
-            assert "<plan>" not in screen and "</plan>" not in screen
-            assert app.query_one("#mode", Static).content == "Plan Mode"
-            assert app.query_one("#status", Static).content == "Ready"
-            assert agent.mode == "plan" and len(transport.requests) == 2
-            prompt.text = "keep discussing"
-            await pilot.press("enter")
-            await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
-            assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[2].content.decode()
+            assert screen.count("Review this proposal.") == 1 and "Which file?" in screen
+            assert "Copy plan" not in screen and "Pending review" not in screen
+            assert agent.pending_plan is None and not agent.is_idle
         finally:
             pending.release.set()
-    assert transport.closed
+        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
+        await pilot.pause()
+        screen = screen_text(app)
+        for text in ("Review this proposal.", "Edit notes.txt.", "Read the updated file.", "Pending review", "Copy plan"):
+            assert screen.count(text) == 1
+        assert "request_plan_approval" not in screen and "Plan Mode" in screen
+        assert agent.is_idle and len(transport.requests) == 2 and screen.count("Finished in") == 2
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("text,readable", [
-    ("<plan>Keep this unfinished proposal.", ["Keep this unfinished proposal."]),
-    ("Before an empty plan.<plan> \n\t </plan>After the empty plan.", ["Before an empty plan.", "After the empty plan."]),
-    ("<plan></plan>", []),
-    ("<plan>First proposal.</plan>Between.<plan>Second proposal.</plan>", ["First proposal.", "Between.", "Second proposal."]),
-])
-async def test_tui_preserves_invalid_plan_text_and_shows_one_english_notice(
-    protocol: str, text: str, readable: list[str],
-) -> None:
-    transport = RecordingTransport(ControlledSSE(fragmented_reply(protocol, tuple(text))))
+async def test_tui_invalid_mixed_and_tagged_replies_leave_the_original_plan_pending(protocol: str) -> None:
+    transport = RecordingTransport([
+        plan_response(protocol),
+        tool_response(protocol, call("empty", "request_plan_approval", plan=" \n")),
+        tool_response(protocol, read_call("read", "notes.txt"), call("mixed", "request_plan_approval", plan="Draft")),
+        text_response(protocol, "<plan>Just a reply.</plan>"),
+    ])
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test-model")
-    async with app.run_test(size=(110, 40)) as pilot:
-        prompt = app.query_one("#prompt", TextArea)
-        prompt.text = "/plan"
-        await pilot.press("enter")
-        prompt.text = "propose a plan"
-        await pilot.press("enter")
-        await asyncio.wait_for(app.workers.wait_for_complete(), timeout=8)
+    async with app.run_test(size=(110, 60)) as pilot:
+        await submit(app, pilot, "/plan Prepare a plan.")
+        await submit(app, pilot, "Reconsider.")
+        screen = screen_text(app)
+        assert screen.count("Pending review") == screen.count("Copy plan") == 1
+        assert screen.count("Just a reply.") == 1 and screen.count("Finished in") == 2
+        assert agent.pending_plan is not None and agent.pending_plan.text == PLAN
+        assert len(transport.requests) == 4
+        assert [item["error_code"] for _, item in result_pairs(protocol, transport.requests[-1])[1:]] == [
+            "invalid_arguments", "exclusive_tool_batch", "exclusive_tool_batch",
+        ]
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
         await pilot.pause()
         screen = screen_text(app)
-        for body in readable:
-            assert screen.count(body) == 1
-        assert "<plan>" not in screen and "</plan>" not in screen
-        assert not app.query(".plan-message")
-        assert len(app.query(ReplyMessage)) == (1 if readable else 0) and len(app.query(".user-message")) == 1
-        [notice] = list(app.query(".turn-status").results(Static))
-        assert str(notice.content).startswith("No formal Plan was produced.")
-        assert str(app.query_one(".turn-outcome", Static).content).startswith("Finished in ")
-        assert app.query_one("#mode", Static).content == "Plan Mode"
-        assert app.query_one("#status", Static).content == "Ready"
-        assert agent.mode == "plan" and len(transport.requests) == 1
+        assert screen.count("Copy plan") == screen.count("Just a reply.") == 1
+        assert "Pending review" not in screen and "History gap" not in screen
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_tui_displays_native_plan_when_there_were_no_text_deltas(protocol: str) -> None:
-    transport = RecordingTransport(ControlledSSE(final_only_reply(protocol)))
+    transport = RecordingTransport(ControlledSSE(final_only_plan(protocol)))
     agent = create_agent(provider_config(protocol), transport=transport)
     agent.switch_mode("plan")
     app = RepluxApp(agent, model="test-model")
@@ -208,18 +185,17 @@ async def test_tui_displays_native_plan_when_there_were_no_text_deltas(protocol:
         screen = screen_text(app)
         assert len(app.query(".plan-message")) == 1 and len(app.query(ReplyMessage)) == 1
         assert len(app.query(".user-message")) == 1
-        for body in ["Review this proposal:", "Update the notes.", "Edit notes.txt.", "Read the updated file.", "Ready for review."]:
+        for body in ["Copy plan", "Update the notes.", "Edit notes.txt.", "Read the updated file."]:
             assert screen.count(body) == 1
-        assert "<plan>" not in screen and "</plan>" not in screen
+        assert "request_plan_approval" not in screen and "plan=" not in screen
         assert agent.mode == "plan" and len(transport.requests) == 1
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["request_error", "truncated", "cancelled"])
 async def test_tui_interrupted_plan_keeps_process_text_and_the_real_end_reason(protocol: str, ending: str) -> None:
-    events = reply_events(protocol, text="<plan>Keep these process notes.")
-    kind = "content_block_delta" if protocol == "anthropic" else "response.output_text.delta"
-    last_delta = max(index for index, event in enumerate(events) if event["type"] == kind)
+    events = plan_events(protocol, text="Keep these process notes.")
+    last_delta = len(events) - 3
     pending = ControlledSSE(
         events[:last_delta + 1], gate_after=last_delta if ending == "cancelled" else None,
         read_error=httpx.ReadTimeout("offline failure") if ending == "request_error" else None,
@@ -267,12 +243,15 @@ async def test_tui_interrupted_plan_keeps_process_text_and_the_real_end_reason(p
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_tui_plan_step_limit_preserves_process_text_without_formal_delivery(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str,
+@pytest.mark.parametrize("deliver", [True, False])
+async def test_tui_last_step_only_completes_for_a_successful_submission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protocol: str, deliver: bool,
 ) -> None:
     monkeypatch.chdir(tmp_path)
     (tmp_path / "notes.txt").write_text("Only explore.", encoding="utf-8")
-    transport = RecordingTransport([ControlledSSE(plan_tool_events(protocol)) for _ in range(EXPECTED_STEP_LIMIT)])
+    batch = tool_with_text(protocol, read_call("read", "notes.txt"), "Intermediate proposal.")
+    steps = [ControlledSSE(batch) for _ in range(EXPECTED_STEP_LIMIT - 1)]
+    transport = RecordingTransport([*steps, plan_response(protocol) if deliver else ControlledSSE(batch)])
     agent = create_agent(provider_config(protocol), transport=transport)
     agent.switch_mode("plan")
     app = RepluxApp(agent, model="test-model")
@@ -281,13 +260,12 @@ async def test_tui_plan_step_limit_preserves_process_text_without_formal_deliver
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=15)
         await pilot.pause()
-        assert not app.query(".plan-message")
-        assert len(app.query(ReplyMessage)) == EXPECTED_STEP_LIMIT and len(app.query(".user-message")) == 1
         screen = screen_text(app)
         assert "Intermediate proposal." in screen
-        assert "Step limit reached" in screen and "No formal Plan" not in screen
-        assert "<plan>" not in screen and "</plan>" not in screen
-        assert str(app.query_one(".turn-outcome", Static).content).startswith("Stopped after ")
+        assert ("Step limit reached" in screen) != deliver
+        assert ("Finished in" if deliver else "Stopped after") in screen
+        assert screen.count("Copy plan") == screen.count("Update the notes.") == int(deliver)
+        assert "request_plan_approval" not in screen
         assert app.query_one("#mode", Static).content == "Plan Mode"
         assert app.query_one("#status", Static).content == "Ready"
         assert agent.mode == "plan" and len(transport.requests) == EXPECTED_STEP_LIMIT

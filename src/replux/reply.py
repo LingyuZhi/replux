@@ -17,19 +17,7 @@ from textual.widgets import Button, Markdown, Static
 from textual.widgets._markdown import MarkdownBullet, MarkdownTable, MarkdownTableContent
 from textual.widgets.markdown import MarkdownBlock, MarkdownFence
 
-from replux.plan import PLAN_MARKERS
 from replux.transcript import ThinScrollBarRender
-
-
-def plan_display_text(text: str, *, complete: bool) -> str:
-    """Hide delivery markers and hold a possible marker suffix until it is known."""
-    for marker in PLAN_MARKERS:
-        text = text.replace(marker, "")
-    if not complete:
-        for size in range(min(len(text), max(map(len, PLAN_MARKERS)) - 1), 0, -1):
-            if any(marker.startswith(text[-size:]) for marker in PLAN_MARKERS):
-                return text[:-size]
-    return text
 
 
 class ReplyCodeTheme(HighlightTheme):

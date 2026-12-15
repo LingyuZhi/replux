@@ -300,9 +300,13 @@ class Session:
 
     def finish(
         self, turn_id: int, step: int, reason: TurnReason, duration: float, error: str, *, committed: bool,
+        plan: str | None = None,
     ) -> None:
+        if plan is not None:
+            self.meta.pinned_plan_turn = turn_id
         self._append(
             turn_id, step, type="turn_end", reason=reason, duration_seconds=duration, error=error, committed=committed,
+            plan=plan,
         )
         self.release_turn()
 

@@ -9,13 +9,15 @@ from textual.widgets import Static, TextArea
 
 from replux.reply import ReplyMessage
 from replux.tools import ToolRegistry
+from replux.tools.request_plan_approval import RequestPlanApprovalTool
 from replux.tools.run_command import RunCommandTool
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 from replux.tui import RepluxApp, ToolCallView
 from tests.support import CONTEXT_BUDGET, SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, reply_events, turn_input
 from tests.test_parallel_reads import ControlledRead
-from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, fragmented_reply
+from tests.test_mcp_tool_calls import native_calls
+from tests.test_plan_delivery import PLAN, plan_response
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 from tests.test_tool_ui import statuses
@@ -33,7 +35,7 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
     reader = ControlledRead(tmp_path, ("notes.txt", "reference.txt", "after.txt"))
     session = SessionDirectory()
     registry = ToolRegistry(session)
-    for tool in (reader, RunCommandTool(tmp_path, session), WriteFileTool(tmp_path)):
+    for tool in (reader, RunCommandTool(tmp_path, session), WriteFileTool(tmp_path), RequestPlanApprovalTool()):
         registry.register(tool)
     question = "Which file should the plan cover?"
     plan_input = "<system-reminder>Work Mode</system-reminder>\nPlan a notes change."
@@ -47,7 +49,7 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
         ControlledSSE(reply_events(protocol, text=question)),
         ControlledSSE(batch_events(protocol, calls)),
         ControlledSSE(batch_events(protocol, (read_call("reused", "reference.txt"),))),
-        ControlledSSE(fragmented_reply(protocol, ("Review this proposal:\n<pl", "an>\n", PLAN, "\n</p", "lan>\nReady for review."))),
+        plan_response(protocol),
         ControlledSSE(batch_events(protocol, (write, read_call("verify", "notes.txt")))),
         ControlledSSE(reply_events(protocol, text="Implemented the reviewed plan.")),
     ])
@@ -148,7 +150,8 @@ async def test_one_conversation_explores_clarifies_reviews_and_explicitly_implem
         CONTEXT_BUDGET, CONTEXT_BUDGET, *turn_input("implement the reviewed plan"),
     ]
     assert question in transport.requests[4].content.decode()
-    assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[4].content.decode()
+    proposal = native_calls(json.loads(transport.requests[4].content))[-1]
+    assert proposal == ("proposal", "request_plan_approval", {"plan": PLAN})
     assert [call_id for call_id, _ in result_pairs(protocol, transport.requests[2])] == [
         "reused", "reference", "bash", "after",
     ]

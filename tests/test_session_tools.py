@@ -14,7 +14,7 @@ from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_tool_calls import native_calls
 from tests.test_parallel_reads import ControlledRead
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
-from tests.test_plan_delivery import PLAN_RESPONSE
+from tests.test_plan_delivery import PLAN, plan_response
 from tests.test_sessions import records
 from tests.test_tool_batch import open_client, read_call, result_pairs
 from tests.test_write_file import write_call
@@ -90,7 +90,7 @@ async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protoc
     config = provider_config(protocol)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY), tool_response(protocol, read_call("guide", "notes")),
-        text_response(protocol, PLAN_RESPONSE), text_response(protocol, "Which change?"),
+        plan_response(protocol), text_response(protocol, "Which change?"),
     ])
     async with create_agent(config, transport=transport) as agent:
         await complete_turn(agent, "Review the history.")
@@ -105,7 +105,7 @@ async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protoc
     resumed = RecordingTransport([text_response(protocol, RESPONSE), text_response(protocol, "OK.")])
     async with create_agent(config, transport=resumed) as agent:
         turns = agent.switch_session(session_id)
-        assert turns[1].reply == PLAN_RESPONSE and agent.mode == "work" and not resumed.requests
+        assert turns[1].plan.text == PLAN and agent.mode == "work" and not resumed.requests
         if release == "another_window":
             async with create_agent(config, transport=RecordingTransport([])) as second:
                 second.switch_session(session_id)
@@ -113,8 +113,10 @@ async def test_compacting_after_resume_preserves_only_a_still_pinned_plan(protoc
         assert [e.reason async for e in agent.compact() if isinstance(e, CompactionFinished)] == ["completed"]
         await complete_turn(agent, "Review only.")
     summary, follow_up = resumed.requests
-    plan = PLAN_RESPONSE.replace("\n", "\\n").encode()
-    assert summary.content.count(plan) == 1 and follow_up.content.count(plan) == int(release == "never")
+    proposal = ("proposal", "request_plan_approval", {"plan": PLAN})
+    assert native_calls(json.loads(summary.content))[-1] == proposal
+    assert native_calls(json.loads(follow_up.content)) == ([proposal] if release == "never" else [])
+    assert [key for key, _ in result_pairs(protocol, follow_up)] == (["proposal"] if release == "never" else [])
     assert follow_up.content.count(b"Which change?") == 1
 
 

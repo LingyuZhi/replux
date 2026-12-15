@@ -145,6 +145,7 @@ class ToolDefinition:
 class RegisteredTool(ABC):
     name: str
     category: ToolCategory
+    plan_only: bool = False
     parallel_safe: bool = False
     loaded: bool = True
     load_hint: str = ""
@@ -265,12 +266,17 @@ class ToolRegistry:
         visible = []
         for item in self._definitions.values():
             tool = self._tools[item.name]
-            if not tool.loaded or (read_only and not tool.plan_allowed):
+            if not tool.loaded or (read_only and not tool.plan_allowed) or (tool.plan_only and not read_only):
                 continue
             if read_only and tool.plan_description is not None:
                 item = replace(item, description=tool.plan_description)
             visible.append(item)
         return visible
+
+    def is_interactive(self, name: str) -> bool:
+        """Even an unavailable interaction must be rejected before a sibling can execute."""
+        tool = self._tools.get(name)
+        return tool is not None and tool.category == "interactive"
 
     def can_run_in_parallel(self, name: str) -> bool:
         """Only explicitly safe reads can share an execution group."""
@@ -284,6 +290,8 @@ class ToolRegistry:
         if tool is None:
             available = ", ".join(offered) or "none"
             return error_result("unknown_tool", f"Unknown tool: {name}. Available tools: {available}.")
+        if tool.plan_only and not read_only:
+            return error_result("work_mode_denied", f"{name} is only available in Plan Mode.")
         if offered.get(name) is not tool:
             if read_only and not tool.plan_allowed:
                 # Unoffered built-ins validate arguments before refusing a call.

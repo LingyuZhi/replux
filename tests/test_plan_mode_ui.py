@@ -12,6 +12,7 @@ from replux.agent import create_agent
 from replux.tui import RepluxApp, ToolCallView
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_plan_delivery import plan_response
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_tool_ui import statuses, visible_text
 from tests.test_run_command import command_call
@@ -171,12 +172,12 @@ async def test_tui_plan_explores_refuses_writes_and_continues_clarification_befo
     (tmp_path / "notes.txt").write_text("TODO\n", encoding="utf-8")
     write = ("write", "write_file", ('{"path":"saved.txt","content":"implemented"}',))
     question = "Which file should change?"
-    plan = "<plan>Update notes.txt and verify the result.</plan> /work"
+    plan = "Update notes.txt and verify the result. /work"
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (command_call("read", "pwd && grep -n TODO notes.txt"),))),
         ControlledSSE(batch_events(protocol, (write,))),
         ControlledSSE(reply_events(protocol, text=question)),
-        ControlledSSE(reply_events(protocol, text=plan)),
+        plan_response(protocol, plan),
         ControlledSSE(batch_events(protocol, (write,))),
         ControlledSSE(reply_events(protocol, text="Implemented.")),
     ])
@@ -210,6 +211,7 @@ async def test_tui_plan_explores_refuses_writes_and_continues_clarification_befo
         await asyncio.wait_for(app.workers.wait_for_complete(), timeout=5)
         await pilot.pause()
         assert agent.mode == "plan" and len(transport.requests) == 4
+        assert "Copy plan" in screen_text(app) and plan in screen_text(app)
         assert len(app.query(".user-message")) == 2
         assert not (tmp_path / "saved.txt").exists()
         prompt.text = "/work "

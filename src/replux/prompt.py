@@ -79,8 +79,9 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
         "For a necessary extra check or test, submit one supported command with a purpose for one-time approval. "
         "Tests and scripts may write caches or other files. Source changes, dependency installation and implementation "
         "require Work Mode. If refused, use another read operation or explain what remains unverified. "
-        "Deliver a formal plan as Markdown inside one non-empty <plan>...</plan> block with the goal, implementation "
-        "steps, and validation. Wait for the user to switch with /work and submit an implementation task."
+        "When ready, call request_plan_approval alone with the complete Markdown plan, including the goal, "
+        "implementation steps and validation. Include all current decisions in each revision. "
+        "Delivery ends this Turn. Only the user can decide to start implementation."
     ),
 }
 

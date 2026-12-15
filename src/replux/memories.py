@@ -14,7 +14,6 @@ from pydantic import BaseModel, ConfigDict, StringConstraints, ValidationError
 
 from replux.context_budget import TEXT_BYTES_PER_TOKEN, text_tokens
 from replux.llm import ContextItem, LLMError, ProtocolAdapter
-from replux.plan import parse_plan
 from replux.sessions import ExtractionPosition, SavedTurn, Session, SessionChanged
 from replux.tools.commit import commit_file
 
@@ -103,14 +102,16 @@ def _excerpt(text: str, chars: int) -> str:
 
 def _evidence(turn: SavedTurn) -> Iterator[dict[str, object]]:
     yield {"turn": turn.turn_id, "user": turn.user_input, "turn_status": turn.reason}
-    # A cancelled permission prompt leaves a real skipped result outside Conversation Context.
-    steps = turn.context_steps() if turn.committed else (step for step in turn.steps if step.calls)
+    # Skipped calls and older Plans can be visible outside Conversation Context.
+    steps = turn.context_steps() if turn.committed else (
+        step for step in turn.steps if step.calls or step.plan.text is not None
+    )
     for step in steps:
         location = {"turn": turn.turn_id, "step": step.step}
-        plan = parse_plan(step.text).text if turn.mode == "plan" and not step.calls else None
-        if plan is not None:
-            yield {**location, "plan": plan}
-        elif turn.committed and step.text.strip():
+        if step.plan.text is not None:
+            yield {**location, "plan": step.plan.text}
+            continue
+        if turn.committed and step.text.strip():
             yield {**location, "reply": step.text}
         for call, saved in step.pairs():
             if call.name == "compact_context":

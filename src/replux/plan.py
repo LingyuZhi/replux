@@ -1,4 +1,4 @@
-"""Recognize formal Markdown Plans without changing native model responses."""
+"""Formal Markdown Plans in the Transcript, including older tagged replies."""
 
 from dataclasses import dataclass
 import re
@@ -14,7 +14,7 @@ class PlanDelivery:
     surrounding: tuple[str, str] = ("", "")
 
 
-def parse_plan(text: str) -> PlanDelivery:
+def parse_legacy_plan(text: str) -> PlanDelivery:
     markers = list(re.finditer(r"</?plan>", text))
     if not markers:
         return PlanDelivery()
@@ -27,4 +27,4 @@ def parse_plan(text: str) -> PlanDelivery:
                 text=re.sub(r"\A\r?\n|\r?\n\Z", "", body),
                 surrounding=(text[:opening.start()], text[closing.end():]),
             )
-    return PlanDelivery(notice="No formal Plan was produced. Use one complete, non-empty plan block.")
+    return PlanDelivery(notice="No formal Plan was produced.")

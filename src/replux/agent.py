@@ -22,7 +22,7 @@ from replux.context_budget import ContextBudget, message_tokens
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
+    AgentEvent, AgentFailed, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, ReplyCompleted, StepCacheUsage, TextDelta, ToolFinished, ToolStarted,
     RequestUsage, ThinkingDelta, TurnFinished, TurnReason, UserInputRequested, UserMessageAccepted,
 )
@@ -42,10 +42,10 @@ from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool, error_result
+from replux.tools.request_plan_approval import PlanSubmission
 from replux.tools.request_user_input import UserInput
-from replux.plan import PlanDelivery, parse_plan
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
-from replux.session_history import ExecutionGroup, SavedCompaction
+from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session
 
 if TYPE_CHECKING:
@@ -217,6 +217,13 @@ class Agent(LLMClient, Generic[ContextItem]):
             return await self._memory_updates.extract(self.session)
         return await extract_memories(self.session, self._adapter)
 
+    def _restore_response(self, step: SavedStep) -> list[ContextItem]:
+        """Always replay native calls together with their results, including pinned Plans."""
+        response = self._adapter.after_prefix_change(step.native)
+        if step.calls:
+            response.extend(self._adapter.tool_results(step.model_results()))
+        return response
+
     def _restore_context(self, turns: list[SavedTurn]) -> None:
         adapter = self._adapter
         if self.session.recovery.interrupted:
@@ -236,10 +243,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             for index, step in enumerate(turn.context_steps()):
                 if index == 0:
                     self._latest_request = _PinnedMessages(step.seq, request, turn.user_input)
-                plan = not step.calls and turn.turn_id == self.session.meta.pinned_plan_turn
+                pinned = turn.turn_id == self.session.meta.pinned_plan_turn and step.plan.text is not None
                 if summary is not None and step.seq <= summary.covered_through:
-                    if plan and step.seq == summary.plan_seq:
-                        response = adapter.after_prefix_change(step.native)
+                    if pinned and step.seq == summary.plan_seq:
+                        response = self._restore_response(step)
                         self._pinned_plan = _PinnedMessages(step.seq, response)
                         self._context.extend(response)
                     if step.seq == summary.request_seq:
@@ -248,12 +255,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 items = [adapter.user_message(step.feedback)]
                 if index == 0:
                     items.extend(request)
-                response = adapter.after_prefix_change(step.native)
+                response = self._restore_response(step)
                 items.extend(response)
-                if step.calls:
-                    items.extend(adapter.tool_results(step.model_results()))
                 self._commit_step(step.seq, items)
-                if plan:
+                if pinned:
                     self._pinned_plan = _PinnedMessages(step.seq, response)
 
     def _commit_step(self, seq: int, items: list[ContextItem]) -> None:
@@ -599,6 +604,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         thinking: list[str] = []
         text: list[str] = []
         failure = ""
+        plan: str | None = None
         committed = False
         self.session.accept(turn_id, user_input, self._mode, self._adapter.model)
         try:
@@ -732,24 +738,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if not response.tool_calls:
                     commit_steps()
                     reason = "completed"
-                    plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
-                    if plan.text is not None:
-                        self.session.meta.pinned_plan_turn = turn_id
-                        self._pinned_plan = _PinnedMessages(
-                            seq, self._adapter.after_prefix_change(list(response.context_items)),
-                        )
-                        self._pending_plan = PlanCompleted(
-                            response.stop_reason, response.input_tokens, response.output_tokens,
-                            plan.text, response.text, surrounding=plan.surrounding, turn_id=turn_id, step=step,
-                        )
-                        yield self._pending_plan
-                    else:
-                        yield ReplyCompleted(
-                            response.stop_reason, response.input_tokens, response.output_tokens, response.text,
-                            turn_id=turn_id, step=step,
-                        )
-                    if plan.notice is not None:
-                        yield AgentNotification(plan.notice, turn_id=turn_id, step=step)
+                    yield ReplyCompleted(
+                        response.stop_reason, response.input_tokens, response.output_tokens, response.text,
+                        turn_id=turn_id, step=step,
+                    )
                     break
                 text.clear()
                 thinking.clear()
@@ -779,7 +771,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self.session.tool_previews(turn_id, step, {
                     call.id: result for call, result in selected if result is not batch.finished[call.id].result
                 })
-                current.extend(self._adapter.tool_results(selected))
+                results = self._adapter.tool_results(selected)
+                current.extend(results)
                 pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=step))
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
@@ -788,20 +781,34 @@ class Agent(LLMClient, Generic[ContextItem]):
                     commit_steps()
                     if any(result.has_images for _, result in paired):
                         self._adapter.trim_images(self._context)
+                if isinstance(stop, asyncio.CancelledError):
+                    # Concurrent operations may have entered or finished while
+                    # delivery was blocked. Preserve those events after joining them.
+                    while pending:
+                        tool_event = pending.popleft()
+                        if isinstance(tool_event, (PermissionRequested, UserInputRequested)):
+                            continue
+                        if isinstance(tool_event, ToolFinished):
+                            shown.add(tool_event.call_id)
+                        yield replace(tool_event, turn_id=turn_id, step=step)
+                    for call_id, finished in batch.finished.items():
+                        if call_id not in shown:
+                            yield finished
+                # A saved delivery ends the Turn even if its UI events were still queued.
+                result = paired[0][1]
+                if isinstance(result, PlanSubmission):
+                    reason = "completed"
+                    plan = result.plan
+                    self._pinned_plan = _PinnedMessages(
+                        seq, self._adapter.after_prefix_change([*response.context_items, *results]),
+                    )
+                    self._pending_plan = PlanCompleted(
+                        response.stop_reason, response.input_tokens, response.output_tokens,
+                        plan, response.text, surrounding=(response.text, ""), turn_id=turn_id, step=step,
+                    )
+                    final_events.append(self._pending_plan)
+                    break
                 if stop is not None:
-                    if isinstance(stop, asyncio.CancelledError):
-                        # Concurrent operations may have entered or finished while
-                        # delivery was blocked. Preserve those events after joining them.
-                        while pending:
-                            tool_event = pending.popleft()
-                            if isinstance(tool_event, (PermissionRequested, UserInputRequested)):
-                                continue
-                            if isinstance(tool_event, ToolFinished):
-                                shown.add(tool_event.call_id)
-                            yield replace(tool_event, turn_id=turn_id, step=step)
-                        for call_id, finished in batch.finished.items():
-                            if call_id not in shown:
-                                yield finished
                     raise stop
                 model_focus = "\n".join(result.focus for _, result in paired if isinstance(result, CompactionRequest))
         except asyncio.CancelledError:
@@ -822,7 +829,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if reason in {"cancelled", "failed"} and (text or thinking):
             self.session.reply(turn_id, step, "".join(text), "".join(thinking))
         duration = time.monotonic() - started
-        self.session.finish(turn_id, step, reason, duration, failure, committed=committed)
+        self.session.finish(turn_id, step, reason, duration, failure, committed=committed, plan=plan)
         final_events.append(TurnFinished(reason, duration, turn_id=turn_id, step=step))
 
     @staticmethod
@@ -951,9 +958,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         classifier: AutoClassifier,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
-        interactive = next((
-            call.name for call in calls if call.name in offered and offered[call.name].category == "interactive"
-        ), None)
+        interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
         if interactive and len(calls) > 1:
             for call in calls:
                 yield batch.record(call, error_result(

@@ -18,6 +18,7 @@ from replux.tools.run_command import RunCommandParams, RunCommandTool
 from replux.tools.session import SessionDirectory
 from tests.support import EXPECTED_PLAN_TOOLS, ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_parallel_reads import ControlledRead
+from tests.test_plan_delivery import plan_response
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 
@@ -100,7 +101,10 @@ async def test_mode_switches_keep_context_and_require_new_implementation_input(
         assert "one-time approval" in instructions and "purpose" in instructions
         assert "Work Mode" in instructions and "install" in instructions
     assert {"write_file", "edit_file"} <= {tool["name"] for tool in work_tools}
-    assert plan_tools == [tool for tool in work_tools if tool["name"] not in {"write_file", "edit_file"}]
+    assert "request_plan_approval" not in {tool["name"] for tool in work_tools}
+    assert [t for t in plan_tools if t["name"] != "request_plan_approval"] == [
+        tool for tool in work_tools if tool["name"] not in {"write_file", "edit_file"}
+    ]
     for index, body in enumerate(bodies):
         assert body["tools"] == (plan_tools if 1 <= index <= 4 else work_tools)
         assert contexts[index][0] == environment and contexts[index].count(environment) == 1
@@ -234,14 +238,14 @@ async def test_plan_validates_before_rejection_then_recovers_with_reading_and_cl
     write = ("write", "write_file", ('{"path":"notes.txt","content":"no"}',))
     edit = ("edit", "edit_file", ('{"path":"notes.txt","edits":[{"old_text":"write now","new_text":"no"}]}',))
     question = "Which files should the plan cover?"
-    plan = "<plan>Inspect notes.txt, then verify it. /work</plan>"
+    plan = "Update notes.txt, then verify the change by reading it. /work"
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, (invalid,))),
         ControlledSSE(batch_events(protocol, (write,))),
         ControlledSSE(batch_events(protocol, (edit,))),
         ControlledSSE(batch_events(protocol, (command_call("read", "cat notes.txt"),))),
         ControlledSSE(reply_events(protocol, text=question)),
-        ControlledSSE(reply_events(protocol, text=plan)),
+        plan_response(protocol, plan),
     ])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         agent.switch_mode("plan")
@@ -252,7 +256,7 @@ async def test_plan_validates_before_rejection_then_recovers_with_reading_and_cl
         assert [event.text for event in events if isinstance(event, ReplyCompleted)] == [question]
         assert str(agent.mode) == "plan"
         clarified = [event async for event in agent.stream_reply("only notes.txt")]
-        assert [event.response_text for event in clarified if isinstance(event, PlanCompleted)] == [plan]
+        assert [event.text for event in clarified if isinstance(event, PlanCompleted)] == [plan]
         assert not any(isinstance(event, ReplyCompleted) for event in clarified)
         assert str(agent.mode) == "plan"
     assert question in transport.requests[-1].content.decode()

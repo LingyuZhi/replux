@@ -10,12 +10,14 @@ from replux.agent import create_agent
 from replux.events import AgentEvent, PlanCompleted, ReplyCompleted, ToolFinished, ToolStarted, TurnFinished
 from replux.tools import ToolRegistry, ToolResult
 from replux.tools.commit import CommitHold
+from replux.tools.request_plan_approval import RequestPlanApprovalTool
 from replux.tools.run_command import RunCommandParams, RunCommandTool
 from replux.tools.session import SessionDirectory
 from replux.tools.write_file import WriteFileTool
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_parallel_reads import ControlledRead
-from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, fragmented_reply
+from tests.test_mcp_tool_calls import native_calls
+from tests.test_plan_delivery import PLAN, plan_response
 from tests.test_run_command import command_call
 from tests.test_tool_batch import batch_events, open_client, read_call, result_pairs
 
@@ -51,7 +53,7 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
     session = SessionDirectory()
     command = HeldCommand(tmp_path, session)
     registry = ToolRegistry(session)
-    for tool in (reader, command, WriteFileTool(tmp_path)):
+    for tool in (reader, command, WriteFileTool(tmp_path), RequestPlanApprovalTool()):
         registry.register(tool)
     calls = (
         read_call("reused", paths[0]), read_call("reference", paths[1]),
@@ -61,7 +63,7 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
     transport = RecordingTransport([
         ControlledSSE(batch_events(protocol, calls)),
         ControlledSSE(batch_events(protocol, (read_call("reused", paths[1]),))),
-        ControlledSSE(fragmented_reply(protocol, ("Review this proposal:\n<pl", "an>\n", PLAN, "\n</p", "lan>\nReady for review."))),
+        plan_response(protocol),
         ControlledSSE(reply_events(protocol, text="Continue reviewing.")),
     ])
     received: list[AgentEvent] = []
@@ -94,7 +96,7 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
         assert len(logs) == 1 and "1:TODO" in logs[0].read_text(encoding="utf-8")
     finished = [event for event in received if isinstance(event, ToolFinished)]
     assert [(event.step, event.call_id) for event in finished] == [
-        (1, "reference"), (1, "reused"), (1, "bash"), (1, "after"), (2, "reused"),
+        (1, "reference"), (1, "reused"), (1, "bash"), (1, "after"), (2, "reused"), (3, "proposal"),
     ]
     assert all(event.result.status == "success" for event in finished)
     positions = {
@@ -108,10 +110,11 @@ async def test_plan_keeps_checked_bash_between_parallel_read_groups_and_replays_
     ]
     assert result_pairs(protocol, transport.requests[2])[-1][1]["output"] == "1\tReference"
     [plan] = [event for event in received if isinstance(event, PlanCompleted)]
-    assert plan.text == PLAN and plan.response_text == PLAN_RESPONSE and plan.step == 3
+    assert plan.text == PLAN and plan.response_text == "Review this proposal." and plan.step == 3
     assert isinstance(received[-1], TurnFinished) and received[-1].reason == "completed"
     assert sum(isinstance(event, TurnFinished) for event in received) == 1
-    assert PLAN_RESPONSE.replace("\n", "\\n") in transport.requests[3].content.decode()
+    proposal = native_calls(json.loads(transport.requests[3].content))[-1]
+    assert proposal == ("proposal", "request_plan_approval", {"plan": PLAN})
     assert ("tool-signature+/=" if protocol == "anthropic" else "opaque-offline-data") in transport.requests[3].content.decode()
     assert logs[0].is_file() and transport.closed
     assert (tmp_path / paths[0]).read_text(encoding="utf-8") == "TODO\n"
@@ -130,7 +133,7 @@ async def test_reviewed_plan_retains_real_writes_and_discards_partial_reply_when
     hold = CommitHold("during")
     session = SessionDirectory()
     registry = ToolRegistry(session)
-    for tool in (reader, RunCommandTool(tmp_path, session), WriteFileTool(tmp_path, hold=hold)):
+    for tool in (reader, RunCommandTool(tmp_path, session), WriteFileTool(tmp_path, hold=hold), RequestPlanApprovalTool()):
         registry.register(tool)
     denied = command_call("reused", 'cat <"$PLAN_FIXTURE" > forbidden.txt')
     corrected = command_call("reused", 'cat <"$PLAN_FIXTURE" | grep TODO')
@@ -146,7 +149,7 @@ async def test_reviewed_plan_retains_real_writes_and_discards_partial_reply_when
         ControlledSSE(batch_events(protocol, (denied, read_call("skipped", "notes.txt")))),
         ControlledSSE(batch_events(protocol, (read_call("reused", "missing.txt"),))),
         ControlledSSE(batch_events(protocol, (corrected,))),
-        ControlledSSE(reply_events(protocol, text=PLAN_RESPONSE)),
+        plan_response(protocol),
         ControlledSSE(batch_events(protocol, (write, later) if boundary == "commit" else (write,))),
         *([partial] if boundary == "reply" else []),
         ControlledSSE(reply_events(protocol, text="The completed write is retained.")),
@@ -156,10 +159,10 @@ async def test_reviewed_plan_retains_real_writes_and_discards_partial_reply_when
         agent.switch_mode("plan")
         planned = [event async for event in agent.stream_reply("explore before planning")]
         assert [event.result.error_code for event in planned if isinstance(event, ToolFinished)] == [
-            "plan_mode_denied", None, "file_not_found", None,
+            "plan_mode_denied", None, "file_not_found", None, None,
         ]
         assert [(event.step, event.call_id) for event in planned if isinstance(event, ToolStarted)] == [
-            (2, "reused"), (3, "reused"),
+            (2, "reused"), (3, "reused"), (4, "proposal"),
         ]
         denied_results = [event for event in planned if isinstance(event, ToolFinished) and event.step == 1]
         assert [event.result.status for event in denied_results] == ["error", "skipped"]
@@ -225,7 +228,7 @@ async def test_reviewed_plan_retains_real_writes_and_discards_partial_reply_when
             context = json.loads(request.content)["messages" if protocol == "anthropic" else "input"]
             assert context.count({"role": "user", "content": "implement the reviewed plan"}) == 1
             assert partial_text not in request.content.decode()
-            assert PLAN_RESPONSE.replace("\n", "\\n") in request.content.decode()
+            assert ("proposal", "request_plan_approval", {"plan": PLAN}) in native_calls(json.loads(request.content))
             pairs = result_pairs(protocol, request)
             assert [payload["status"] for _, payload in pairs[-(2 if boundary == "commit" else 1):]] == (
                 ["success", "skipped"] if boundary == "commit" else ["success"]
