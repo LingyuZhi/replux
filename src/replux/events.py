@@ -144,6 +144,7 @@ class PlanCompleted(EventLocation):
     output_tokens: int | None
     text: str
     response_text: str
+    surrounding: tuple[str, str] = ("", "")
 
 
 @dataclass(frozen=True)

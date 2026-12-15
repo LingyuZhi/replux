@@ -274,9 +274,8 @@ class ReplyMessage(Horizontal):
         # Parse the real source, including incomplete syntax and reference links.
         await self.body.update_reply(text)
 
-    async def mark_plan(self, turn_id: int | None, markdown: str, response_text: str) -> None:
-        before, _, block = response_text.partition(PLAN_MARKERS[0])
-        after = block.partition(PLAN_MARKERS[1])[2]
+    async def mark_plan(self, turn_id: int | None, markdown: str, surrounding: tuple[str, str]) -> None:
+        before, after = surrounding
         self.add_class("plan-message")
         await self.query_one(".message-marker", Static).remove()
         heading = PlanHeading(turn_id, markdown)

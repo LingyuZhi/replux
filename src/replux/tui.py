@@ -130,7 +130,7 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
                 await content.mount(reply)
                 await reply.update(text)
                 if body is not None:
-                    await reply.mark_plan(turn.turn_id, body, step.text)
+                    await reply.mark_plan(turn.turn_id, body, plan.surrounding)
             for call, saved in step.pairs():
                 view = ToolCallView(call.name, call.arguments, running=False)
                 await content.mount(view)
@@ -1078,7 +1078,7 @@ class RepluxApp(App[None]):
                 await update_reply(complete=True)
                 if isinstance(event, PlanCompleted):
                     assert reply is not None
-                    await reply.mark_plan(event.turn_id, event.text, event.response_text)
+                    await reply.mark_plan(event.turn_id, event.text, event.surrounding)
                     self._update_plan_headings()
             elif isinstance(event, AgentNotification):
                 await transcript.mount(Static(event.message, classes="turn-status", markup=False))

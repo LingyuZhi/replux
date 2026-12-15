@@ -11,6 +11,7 @@ PLAN_MARKERS = ("<plan>", "</plan>")
 class PlanDelivery:
     text: str | None = None
     notice: str | None = None
+    surrounding: tuple[str, str] = ("", "")
 
 
 def parse_plan(text: str) -> PlanDelivery:
@@ -18,8 +19,12 @@ def parse_plan(text: str) -> PlanDelivery:
     if not markers:
         return PlanDelivery()
     if [marker.group() for marker in markers] == list(PLAN_MARKERS):
-        body = text[markers[0].end():markers[1].start()]
+        opening, closing = markers
+        body = text[opening.end():closing.start()]
         if body.strip():
             # Only the line break next to each tag belongs to the delimiter.
-            return PlanDelivery(text=re.sub(r"\A\r?\n|\r?\n\Z", "", body))
+            return PlanDelivery(
+                text=re.sub(r"\A\r?\n|\r?\n\Z", "", body),
+                surrounding=(text[:opening.start()], text[closing.end():]),
+            )
     return PlanDelivery(notice="No formal Plan was produced. Use one complete, non-empty plan block.")

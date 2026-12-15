@@ -12,7 +12,7 @@ from replux.agent import create_agent
 from replux.reply import ReplyMessage
 from replux.tui import RepluxApp
 from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_manual_compaction import RESPONSE
+from tests.test_manual_compaction import RESPONSE as COMPACTION_RESPONSE
 from tests.test_permission_acceptance import text_response
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, final_only_reply, fragmented_reply, plan_tool_events
 from tests.test_sessions_ui import submit
@@ -40,7 +40,9 @@ async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(prot
         await submit(app, pilot, "/session")
         await pilot.press("down", "enter")
         await pilot.pause()
-        assert "Work Mode" in screen_text(app) and "Implement" not in screen_text(app)
+        history = screen_text(app)
+        assert "Work Mode" in history and "Implement" not in history
+        assert history.index("Before the plan.") < history.index("keep_indent()") < history.index("After the plan.")
         app.copy_to_clipboard("")
         await pilot.click(offset=text_position(app, "Copy plan"))
         assert app.clipboard == body
@@ -56,7 +58,7 @@ async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(
         text_response(protocol, PLAN_RESPONSE), text_response(protocol, "The file is local."),
         text_response(protocol, f"<plan>{revised}</plan>"), text_response(protocol, f"<plan>{latest}</plan>"),
         text_response(protocol, "Check the file contents."), ControlledSSE(interrupted[:-1]),
-        text_response(protocol, RESPONSE), text_response(protocol, "No more changes."),
+        text_response(protocol, COMPACTION_RESPONSE), text_response(protocol, "No more changes."),
     ])
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test")

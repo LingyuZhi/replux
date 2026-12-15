@@ -740,7 +740,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         )
                         self._pending_plan = PlanCompleted(
                             response.stop_reason, response.input_tokens, response.output_tokens,
-                            plan.text, response.text, turn_id=turn_id, step=step,
+                            plan.text, response.text, surrounding=plan.surrounding, turn_id=turn_id, step=step,
                         )
                         yield self._pending_plan
                     else:
