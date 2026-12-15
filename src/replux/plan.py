@@ -20,5 +20,6 @@ def parse_plan(text: str) -> PlanDelivery:
     if [marker.group() for marker in markers] == list(PLAN_MARKERS):
         body = text[markers[0].end():markers[1].start()]
         if body.strip():
-            return PlanDelivery(text=body.strip("\r\n"))
+            # Only the line break next to each tag belongs to the delimiter.
+            return PlanDelivery(text=re.sub(r"\A\r?\n|\r?\n\Z", "", body))
     return PlanDelivery(notice="No formal Plan was produced. Use one complete, non-empty plan block.")

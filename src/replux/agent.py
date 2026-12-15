@@ -195,7 +195,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._context = self._prefix.copy()
         self._step_starts: list[_StepStart] = []
         self._latest_request: _PinnedMessages[ContextItem] | None = None
-        self._latest_plan: _PinnedMessages[ContextItem] | None = None
+        self._pinned_plan: _PinnedMessages[ContextItem] | None = None
+        self._pending_plan: PlanCompleted | None = None
         self._retained_step_count = 0
         self._compact_focus: str | None = None
         self._compacting = False
@@ -239,7 +240,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if summary is not None and step.seq <= summary.covered_through:
                     if plan and step.seq == summary.plan_seq:
                         response = adapter.after_prefix_change(step.native)
-                        self._latest_plan = _PinnedMessages(step.seq, response)
+                        self._pinned_plan = _PinnedMessages(step.seq, response)
                         self._context.extend(response)
                     if step.seq == summary.request_seq:
                         self._context.extend(request)
@@ -253,7 +254,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     items.extend(adapter.tool_results(step.model_results()))
                 self._commit_step(step.seq, items)
                 if plan:
-                    self._latest_plan = _PinnedMessages(step.seq, response)
+                    self._pinned_plan = _PinnedMessages(step.seq, response)
 
     def _commit_step(self, seq: int, items: list[ContextItem]) -> None:
         self._step_starts.append(_StepStart(seq, len(self._context)))
@@ -275,14 +276,20 @@ class Agent(LLMClient, Generic[ContextItem]):
     def mode(self) -> AgentMode:
         return self._mode
 
+    @property
+    def pending_plan(self) -> PlanCompleted | None:
+        """Only the latest delivery in the current Plan Mode session is open for review."""
+        return self._pending_plan
+
     def switch_mode(self, mode: AgentMode) -> None:
         if mode not in {"work", "plan"}:
             raise ValueError(f"Unknown Agent mode: {mode!r}.")
         self._require_idle("Cancel the active Turn and wait for cleanup before switching modes.")
-        if self._mode == "work" and mode == "plan" and self._latest_plan is not None:
-            # The previous Plan stays in history but is no longer pinned for implementation.
+        if mode == "work":
+            self._pending_plan = None
+        elif self._mode == "work" and self._pinned_plan is not None:
             self.session.release_plan()
-            self._latest_plan = None
+            self._pinned_plan = None
         self._mode = mode
 
     @property
@@ -340,7 +347,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session.check_current()
         # Another window can release the Plan without appending a Turn.
         if self.session.meta.pinned_plan_turn is None:
-            self._latest_plan = None
+            self._pinned_plan = None
 
     def stream_reply(self, user_input: str) -> TurnEvents:
         self.start()
@@ -406,8 +413,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
         covered = self._step_starts[-len(recent) - 1].seq
         candidate = self._summary_prefix(summary)
-        if self._latest_plan is not None and self._latest_plan.seq <= covered:
-            candidate.extend(self._latest_plan.items)
+        if self._pinned_plan is not None and self._pinned_plan.seq <= covered:
+            candidate.extend(self._pinned_plan.items)
         if request is not None:
             candidate.extend(request.items)
         starts = []
@@ -421,7 +428,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         assert self._latest_request is not None
         self.session.compact(self._turn_id, started.step or 0, SavedCompaction(
             summary, covered, [start.seq for start in starts], self._latest_request.seq,
-            self._latest_plan.seq if self._latest_plan else None, started.source, before.input_tokens, after.input_tokens,
+            self._pinned_plan.seq if self._pinned_plan else None, started.source, before.input_tokens, after.input_tokens,
         ))
         self._context = candidate
         self._step_starts = starts
@@ -728,13 +735,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                     plan = parse_plan(response.text) if self._mode == "plan" else PlanDelivery()
                     if plan.text is not None:
                         self.session.meta.pinned_plan_turn = turn_id
-                        self._latest_plan = _PinnedMessages(
+                        self._pinned_plan = _PinnedMessages(
                             seq, self._adapter.after_prefix_change(list(response.context_items)),
                         )
-                        yield PlanCompleted(
+                        self._pending_plan = PlanCompleted(
                             response.stop_reason, response.input_tokens, response.output_tokens,
                             plan.text, response.text, turn_id=turn_id, step=step,
                         )
+                        yield self._pending_plan
                     else:
                         yield ReplyCompleted(
                             response.stop_reason, response.input_tokens, response.output_tokens, response.text,

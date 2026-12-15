@@ -13,7 +13,7 @@ from textual.highlight import HighlightTheme, highlight
 from textual.layout import Layout
 from textual.layouts.grid import GridLayout
 from textual.widget import Widget
-from textual.widgets import Markdown, Static
+from textual.widgets import Button, Markdown, Static
 from textual.widgets._markdown import MarkdownBullet, MarkdownTable, MarkdownTableContent
 from textual.widgets.markdown import MarkdownBlock, MarkdownFence
 
@@ -242,6 +242,23 @@ class ReplyMarkdown(Markdown):
             self.app.open_url(event.href)
 
 
+class PlanHeading(Horizontal):
+    def __init__(self, turn_id: int | None, markdown: str) -> None:
+        super().__init__()
+        self.turn_id = turn_id
+        self.markdown = markdown
+        self.status = Static("", markup=False)
+
+    def compose(self) -> ComposeResult:
+        yield Static("Plan", classes="message-marker", markup=False)
+        yield self.status
+        yield Button("Copy plan", compact=True)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        event.stop()
+        self.app.copy_to_clipboard(self.markdown)
+
+
 class ReplyMessage(Horizontal):
     """Keep the Reply or formal Plan label separate from its rendered body."""
 
@@ -257,6 +274,14 @@ class ReplyMessage(Horizontal):
         # Parse the real source, including incomplete syntax and reference links.
         await self.body.update_reply(text)
 
-    def mark_plan(self) -> None:
+    async def mark_plan(self, turn_id: int | None, markdown: str, response_text: str) -> None:
+        before, _, block = response_text.partition(PLAN_MARKERS[0])
+        after = block.partition(PLAN_MARKERS[1])[2]
         self.add_class("plan-message")
-        self.query_one(".message-marker", Static).update("Plan")
+        await self.query_one(".message-marker", Static).remove()
+        heading = PlanHeading(turn_id, markdown)
+        await self.mount(heading, before=self.body)
+        if before.strip():
+            await self.mount(ReplyMarkdown(before, open_links=False), before=heading)
+        if after.strip():
+            await self.mount(ReplyMarkdown(after, open_links=False))

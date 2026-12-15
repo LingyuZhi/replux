@@ -37,7 +37,7 @@ from replux.permissions import PermissionMode
 from replux.plan import PlanDelivery, parse_plan
 from replux.question_panel import QuestionPanel
 from replux.tools import ToolResult
-from replux.reply import ReplyMessage, plan_display_text
+from replux.reply import PlanHeading, ReplyMessage, plan_display_text
 from replux.session_history import Recovery
 from replux.session_menu import Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
@@ -123,13 +123,14 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
                     Static(step.thinking, classes="thinking-content", markup=False),
                     title="Thoughts", collapsed=True, collapsed_symbol="+", expanded_symbol="-", classes="thinking",
                 ))
-            text = plan_display_text(step.text, complete=True) if plan_mode else step.text
+            body = plan.text if not step.calls else None
+            text = body or (plan_display_text(step.text, complete=True) if plan_mode else step.text)
             if text.strip():
                 reply = ReplyMessage()
                 await content.mount(reply)
                 await reply.update(text)
-                if not step.calls and plan.text is not None:
-                    reply.mark_plan()
+                if body is not None:
+                    await reply.mark_plan(turn.turn_id, body, step.text)
             for call, saved in step.pairs():
                 view = ToolCallView(call.name, call.arguments, running=False)
                 await content.mount(view)
@@ -606,7 +607,12 @@ class RepluxApp(App[None]):
     .startup-warning { height: 1; color: $warning; text-wrap: nowrap; text-overflow: ellipsis; }
     .message { height: auto; margin-top: 1; color: $foreground; }
     .message-marker { width: 2; height: 1; }
-    .plan-message > .message-marker { width: 6; color: #c6b8eb; }
+    .plan-message { layout: vertical; }
+    PlanHeading { height: 1; }
+    PlanHeading Static { width: 1fr; color: $text-muted; }
+    PlanHeading .message-marker { width: 6; color: #c6b8eb; text-style: bold; }
+    PlanHeading Button { min-width: 11; color: #c6b8eb; }
+    .plan-message > .reply { border-left: solid #c6b8eb; padding: 0 1; }
     .user-message { background: $foreground 7%; }
     .user, .reply { width: 1fr; }
     .thinking {
@@ -774,6 +780,12 @@ class RepluxApp(App[None]):
         else:
             self.push_screen(SessionMenu(self._agent.session, ReadOnlyHistory), self._select_session)
 
+    def _update_plan_headings(self) -> None:
+        pending = self._agent.pending_plan
+        for heading in self.query(PlanHeading):
+            current = pending is not None and pending.turn_id == heading.turn_id
+            heading.status.update("Pending review" if current else "")
+
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None:
         try:
             self._agent.switch_mode(mode)
@@ -781,6 +793,7 @@ class RepluxApp(App[None]):
             self.command_warning(str(error))
             return
         self._composer.update_modes()
+        self._update_plan_headings()
         if task.strip():
             self.submit_task(task)
             return
@@ -1060,14 +1073,13 @@ class RepluxApp(App[None]):
                 reply = None
                 text = ""
             elif isinstance(event, (ReplyCompleted, PlanCompleted)):
-                if isinstance(event, PlanCompleted):
-                    text = event.response_text
-                elif event.text:
+                if event.text:
                     text = event.text
                 await update_reply(complete=True)
                 if isinstance(event, PlanCompleted):
                     assert reply is not None
-                    reply.mark_plan()
+                    await reply.mark_plan(event.turn_id, event.text, event.response_text)
+                    self._update_plan_headings()
             elif isinstance(event, AgentNotification):
                 await transcript.mount(Static(event.message, classes="turn-status", markup=False))
             elif isinstance(event, AgentFailed):

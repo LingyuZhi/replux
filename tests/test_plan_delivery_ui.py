@@ -12,8 +12,92 @@ from replux.agent import create_agent
 from replux.reply import ReplyMessage
 from replux.tui import RepluxApp
 from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
+from tests.test_manual_compaction import RESPONSE
+from tests.test_permission_acceptance import text_response
 from tests.test_plan_delivery import PLAN, PLAN_RESPONSE, final_only_reply, fragmented_reply, plan_tool_events
-from tests.tui_support import screen_text
+from tests.test_sessions_ui import submit
+from tests.tui_support import screen_lines, screen_text, text_position
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_copy_plan_keeps_markdown_separate_from_the_surrounding_reply(protocol: str) -> None:
+    body = "\n    keep_indent()\n\n**Steps**  \nRun this check.\n\n```python\nif ready:\n\tcheck()\n```\n\nDone.  \n"
+    response = f"Before the plan.<plan>\n{body}\n</plan>After the plan."
+    transport = RecordingTransport(ControlledSSE(reply_events(protocol, text=response)))
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(80, 40)) as pilot:
+        await submit(app, pilot, "/plan Prepare a check")
+        screen = screen_text(app)
+        assert screen.count("Copy plan") == 1
+        assert screen.count("keep_indent()") == screen.count("check()") == 1
+        assert screen.index("Before the plan.") < screen.index("keep_indent()") < screen.index("After the plan.")
+        await pilot.press("shift+tab", "enter")
+        assert app.clipboard == body
+        await pilot.press("tab")
+        await submit(app, pilot, "/work")
+        assert "Pending review" not in screen_text(app) and "Copy plan" in screen_text(app)
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert "Work Mode" in screen_text(app) and "Implement" not in screen_text(app)
+        app.copy_to_clipboard("")
+        await pilot.click(offset=text_position(app, "Copy plan"))
+        assert app.clipboard == body
+        assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_only_the_latest_plan_is_pending_but_all_versions_remain_copyable(protocol: str) -> None:
+    revised = PLAN.replace("notes.txt", "guide.txt")
+    latest = PLAN.replace("notes.txt", "manual.txt")
+    interrupted = reply_events(protocol, text="<plan>Interrupted revision.</plan>")
+    transport = RecordingTransport([
+        text_response(protocol, PLAN_RESPONSE), text_response(protocol, "The file is local."),
+        text_response(protocol, f"<plan>{revised}</plan>"), text_response(protocol, f"<plan>{latest}</plan>"),
+        text_response(protocol, "Check the file contents."), ControlledSSE(interrupted[:-1]),
+        text_response(protocol, RESPONSE), text_response(protocol, "No more changes."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(100, 94)) as pilot:
+        await submit(app, pilot, "/plan Update the notes")
+        await submit(app, pilot, "Where are they?")
+        screen = screen_text(app)
+        assert screen.count("Pending review") == 1 and screen.count("Copy plan") == 1
+        await submit(app, pilot, "Change the file.")
+        await submit(app, pilot, "Revise the file again.")
+        await submit(app, pilot, "How can I verify it?")
+        await submit(app, pilot, "Try another revision.")
+        await submit(app, pilot, "/compact")
+        screen = screen_text(app)
+        assert "Context compacted" in screen and "Failed after" in screen
+        assert screen.count("Pending review") == 1 and screen.count("Copy plan") == 3
+        assert screen.index("guide.txt") < screen.index("Pending review") < screen.index("manual.txt")
+        assert screen.count("Interrupted revision.") == 1
+        await pilot.press("shift+tab", "shift+tab", "enter")
+        assert app.clipboard == revised
+        await pilot.press("tab", "tab")
+        await submit(app, pilot, "Any other changes?")
+        request = transport.requests[-1].content
+        assert request.count(latest.replace("\n", "\\n").encode()) == 1
+        assert all(text not in request for text in (b"guide.txt", b"notes.txt", b"Interrupted revision."))
+
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Work Mode" in screen and "Pending review" not in screen and "Implement" not in screen
+        assert "Failed after" in screen and screen.count("Interrupted revision.") == 1
+        assert agent.pending_plan is None
+        buttons = [(line.index("Copy plan"), y) for y, line in enumerate(screen_lines(app)) if "Copy plan" in line]
+        for button, body in zip(buttons, [PLAN, revised, latest], strict=True):
+            await pilot.click(offset=button)
+            assert app.clipboard == body
+        app.query_one("#prompt", TextArea).focus()
+        await submit(app, pilot, "/plan")
+        assert "Pending review" not in screen_text(app) and agent.pending_plan is None
+        assert len(transport.requests) == 8
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

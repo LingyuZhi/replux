@@ -23,7 +23,7 @@ from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, T
 from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
-    AgentEvent, ReplyCompleted as ReplyCompleted, RequestUsage, StepCacheUsage, TextDelta as TextDelta,
+    AgentEvent, PlanCompleted, ReplyCompleted as ReplyCompleted, RequestUsage, StepCacheUsage, TextDelta as TextDelta,
     ThinkingDelta as ThinkingDelta,
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
@@ -228,6 +228,11 @@ class LLMClient(ABC):
     @abstractmethod
     def mode(self) -> AgentMode:
         """The application-controlled mode, retained across Turns."""
+
+    @property
+    def pending_plan(self) -> PlanCompleted | None:
+        """The current Plan available for review, independent of pinned history."""
+        return None
 
     @abstractmethod
     def switch_mode(self, mode: AgentMode) -> None:

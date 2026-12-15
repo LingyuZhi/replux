@@ -18,6 +18,7 @@ from tests.support import (
     EXPECTED_PLAN_TOOLS, EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events,
     thinking_events,
 )
+from tests.test_permission_acceptance import complete_turn, text_response
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 
 
@@ -107,6 +108,37 @@ async def test_clarification_then_one_formal_plan_preserves_native_context(proto
     reminder = context[-2]["content"]
     assert "<plan>" in reminder and "</plan>" in reminder and "Markdown" in reminder
     assert {tool["name"] for tool in body["tools"]} == EXPECTED_PLAN_TOOLS
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_only_a_completed_revision_replaces_the_plan_pending_review(protocol: str) -> None:
+    revision = PLAN_RESPONSE.replace("notes.txt", "guide.txt")
+    transport = RecordingTransport([
+        text_response(protocol, PLAN_RESPONSE), text_response(protocol, "The file is local."),
+        text_response(protocol, "<plan>Invalid.</plan><plan>Duplicate.</plan>"),
+        text_response(protocol, revision), text_response(protocol, "Updated the guide."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        agent.switch_mode("plan")
+        events = await complete_turn(agent, "Plan a notes update.")
+        [original] = [e for e in events if isinstance(e, PlanCompleted)]
+        assert agent.pending_plan == original
+        agent.switch_mode("plan")
+        await complete_turn(agent, "Where is the file?")
+        assert agent.pending_plan == original
+        await complete_turn(agent, "Revise the plan.")
+        assert agent.pending_plan == original
+        events = await complete_turn(agent, "Use guide.txt instead.")
+        [updated] = [e for e in events if isinstance(e, PlanCompleted)]
+        assert updated.text == PLAN.replace("notes.txt", "guide.txt")
+        assert agent.pending_plan == updated
+
+        agent.switch_mode("work")
+        assert agent.pending_plan is None and len(transport.requests) == 4
+        await complete_turn(agent, "Implement the revised plan.")
+        assert agent.pending_plan is None
+        agent.switch_mode("plan")
+        assert agent.pending_plan is None and len(transport.requests) == 5
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -282,9 +314,13 @@ async def test_interrupted_plan_is_not_delivered_or_treated_as_format_fallback(
         read_error=httpx.ReadTimeout("offline request failure") if ending == "request_error" else None,
         close_error=httpx.ReadError("offline cleanup failure") if ending == "close_error" else None,
     )
-    transport = RecordingTransport([pending, ControlledSSE(reply_events(protocol, text="Start a new proposal."))])
+    transport = RecordingTransport([
+        text_response(protocol, "<plan>Previous plan.</plan>"), pending, text_response(protocol, "Start a new proposal."),
+    ])
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         agent.switch_mode("plan")
+        events_before = await complete_turn(agent, "Plan the change.")
+        [previous] = [e for e in events_before if isinstance(e, PlanCompleted)]
         source = agent.stream_reply("unfinished planning turn")
         try:
             if ending == "cancelled":
@@ -299,9 +335,10 @@ async def test_interrupted_plan_is_not_delivered_or_treated_as_format_fallback(
         assert len([event for event in received if isinstance(event, AgentFailed)]) == (ending != "cancelled")
         [ended] = [event for event in received if isinstance(event, TurnFinished)]
         assert ended is received[-1] and ended.reason == ("cancelled" if ending == "cancelled" else "failed")
-        assert agent.mode == "plan" and len(transport.requests) == 1 and pending.closed
+        assert agent.mode == "plan" and len(transport.requests) == 2 and pending.closed
+        assert agent.pending_plan == previous
         _ = [event async for event in agent.stream_reply("try a fresh plan")]
-    body = json.loads(transport.requests[1].content)
+    body = json.loads(transport.requests[2].content)
     context = body["messages" if protocol == "anthropic" else "input"]
     native = json.dumps(context, ensure_ascii=False)
     assert "unfinished planning turn" not in native and "proposal" not in native
