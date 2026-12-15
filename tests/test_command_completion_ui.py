@@ -17,7 +17,9 @@ from tests.test_mcp_discovery import config_file, records, server
 from tests.tui_support import screen_lines, screen_text, text_color, text_position
 
 
-def sample_registry(dispatched: list[str]) -> CommandRegistry:
+def recording_app() -> tuple[RepluxApp, list[str]]:
+    dispatched: list[str] = []
+
     def record(context: CommandContext) -> CommandResult:
         dispatched.append(context.input.raw)
         return CommandResult("Done.")
@@ -27,14 +29,13 @@ def sample_registry(dispatched: list[str]) -> CommandRegistry:
     registry = CommandRegistry()
     for command in commands:
         registry.register(replace(command, type="local", handler=record))
-    return registry
+    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
+    return RepluxApp(agent, model="test", registry=registry), dispatched
 
 
 @pytest.mark.parametrize("width", [56, 80, 120])
 async def test_arrows_scroll_all_commands_and_click_only_fills_the_visible_row(width: int) -> None:
-    dispatched: list[str] = []
-    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
-    app = RepluxApp(agent, model="test", registry=sample_registry(dispatched))
+    app, dispatched = recording_app()
     async with app.run_test(size=(width, 24)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
         await pilot.press("/")
@@ -68,9 +69,7 @@ async def test_enter_on_a_single_prefix_completes_before_starting_a_new_session(
 
 
 async def test_enter_distinguishes_initial_highlight_from_arrow_selection_and_tab() -> None:
-    dispatched: list[str] = []
-    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
-    app = RepluxApp(agent, model="test", registry=sample_registry(dispatched))
+    app, dispatched = recording_app()
     async with app.run_test() as pilot:
         prompt = app.query_one("#prompt", TextArea)
         await pilot.press("/", "s", "down", "tab")
@@ -94,9 +93,7 @@ async def test_enter_distinguishes_initial_highlight_from_arrow_selection_and_ta
 async def test_alias_has_one_canonical_candidate_but_enter_dispatches_the_original(
     alias: str, completion: str,
 ) -> None:
-    dispatched: list[str] = []
-    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
-    app = RepluxApp(agent, model="test", registry=sample_registry(dispatched))
+    app, dispatched = recording_app()
     async with app.run_test() as pilot:
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = f"/{alias}"
@@ -111,9 +108,7 @@ async def test_alias_has_one_canonical_candidate_but_enter_dispatches_the_origin
 
 
 async def test_free_text_shows_usage_and_keeps_multiline_editing_and_focus_navigation() -> None:
-    dispatched: list[str] = []
-    agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
-    app = RepluxApp(agent, model="test", registry=sample_registry(dispatched))
+    app, dispatched = recording_app()
     async with app.run_test() as pilot:
         prompt = app.query_one("#prompt", TextArea)
         await pilot.press("/", "p", "l", "tab", "a", "ctrl+j", "space", "space", "/", "h")
@@ -178,6 +173,23 @@ async def test_mcp_completes_actions_then_exact_server_names_without_running_the
         assert not prompt.text and not transport.requests
 
 
+async def test_each_mcp_server_has_one_click_target_even_for_a_multiline_name(tmp_path: Path) -> None:
+    config = load_config(config_file(tmp_path / "config.yaml", {
+        "Team\nDocs": server(tmp_path / "docs", enabled=False),
+    }))
+    agent = create_agent(config, transport=RecordingTransport(ControlledSSE()))
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        prompt.text = "/mcp tools "
+        await pilot.pause()
+        assert r"Team\nDocs" in screen_lines(app)[-5]
+        await pilot.click(offset=text_position(app, "Docs"))
+        assert prompt.text == "/mcp tools Team\nDocs" and prompt.has_focus
+        await pilot.press("enter")
+        assert "(disabled)" in screen_text(app) and not prompt.text
+
+
 async def test_permission_menu_marks_the_current_mode_and_confirms_or_cancels() -> None:
     transport = RecordingTransport(ControlledSSE())
     agent = create_agent(provider_config(), transport=transport)
@@ -221,7 +233,13 @@ async def test_busy_rows_explain_why_and_remain_inert_until_the_turn_finishes() 
             assert prompt.text == "/" and prompt.has_focus
             await pilot.press("down", "down", "enter", "tab")
             assert prompt.text == "/" and agent.mode == "work"
-            await pilot.press("p", "l", "enter")
+            await pilot.press("p", "l", "a", "n", "space", "a", "ctrl+j", "b", "up")
+            assert prompt.cursor_location[0] == 0 and "/plan [task]" in screen_lines(app)[-6]
+            await pilot.press("tab")
+            assert not prompt.has_focus and prompt.text == "/plan a\nb"
+            await pilot.press("shift+tab")
+            prompt.text = "/pl"
+            await pilot.press("enter")
             assert prompt.text == "/pl" and "Busy" in screen_lines(app)[-5]
         finally:
             stream.release.set()
@@ -271,3 +289,22 @@ async def test_turn_finishing_keeps_the_users_explicit_choice() -> None:
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.press("enter")
         assert "Session ID" in screen_text(app)
+
+
+async def test_moving_over_a_disabled_command_does_not_select_a_future_argument() -> None:
+    stream = ControlledSSE(gate_after=0)
+    agent = create_agent(provider_config(), transport=RecordingTransport(stream))
+    app = RepluxApp(agent, model="test")
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        try:
+            await pilot.press("g", "o", "enter")
+            await asyncio.wait_for(stream.blocked.wait(), 3)
+            prompt.text = "/permission b"
+            await pilot.press("down")
+            assert "Busy" in screen_lines(app)[-5]
+        finally:
+            stream.release.set()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 3)
+        await pilot.press("enter")
+        assert agent.permission_mode == "default" and prompt.text == "/permission bypassPermissions"

@@ -500,6 +500,16 @@ class Composer(Vertical):
         self.query_one("#activity").set_class(isinstance(action, ToolCallView), "tool")
         self.query_one("#status", Static).update(action if isinstance(action, str) else action.ongoing_title)
 
+    def show_cancellation(self) -> None:
+        self.prompt.menu.refresh_availability()
+        self.show_action("Cancelling…")
+
+    async def show_permission_request(self, panel: PermissionPanel) -> None:
+        self.prompt.menu.display = False
+        self.query_one("#prompt-entry").display = False
+        self.show_action("Waiting for permission…")
+        await self.mount(panel, before="#statusline")
+
     def _tick(self) -> None:
         if not self._agent.is_idle:
             self.update_budget()
@@ -513,6 +523,7 @@ class Composer(Vertical):
             self._timer = None
         self._started_at = None
         self.show_action("Ready")
+        self.prompt.menu.refresh_availability()
         for selector in ("#activity-dot", "#activity-time", "#activity-hint"):
             self.query_one(selector).display = False
 
@@ -808,8 +819,7 @@ class RepluxApp(App[None]):
             self.exit()
         elif not self._cancelling:
             self._cancelling = True
-            self._composer.prompt.menu.refresh_availability()
-            self._composer.show_action("Cancelling…")
+            self._composer.show_cancellation()
             self._agent.cancel()
             self._dismiss_permission()
 
@@ -852,7 +862,6 @@ class RepluxApp(App[None]):
             if self.is_running:
                 self._dismiss_permission()
                 self._composer.stop()
-                self._composer.prompt.menu.refresh_availability()
                 self._composer.update_budget(self.query_one("#prompt", TextArea).text)
 
     async def _show_compaction(self, focus: str) -> None:
@@ -976,10 +985,7 @@ class RepluxApp(App[None]):
             elif isinstance(event, PermissionRequested):
                 if not self._cancelling:
                     panel = self._permission_panel = PermissionPanel(event)
-                    self._composer.prompt.menu.display = False
-                    self.query_one("#prompt-entry").display = False
-                    self._composer.show_action("Waiting for permission…")
-                    await self._composer.mount(panel, before="#statusline")
+                    await self._composer.show_permission_request(panel)
                     if self._permission_panel is panel:
                         panel.choices.focus()
             elif isinstance(event, ToolStarted):

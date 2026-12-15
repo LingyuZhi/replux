@@ -62,7 +62,7 @@ class Command:
     argument_hint: str = ""
     hidden: bool = False
     candidates: tuple[str, ...] | Callable[["CommandContext"], ArgumentCandidates] = ()
-    allow_while_busy: bool | Literal["queue"] = False
+    busy_policy: Literal["deny", "allow", "queue"] = "deny"
 
 
 class CommandRegistry:
@@ -154,9 +154,9 @@ class CommandDispatcher:
     def disabled_reason(self, command: Command) -> str | None:
         if not self.ui.is_busy:
             return None
-        if not command.allow_while_busy:
+        if command.busy_policy == "deny":
             return f"Cancel the active Turn and wait for cleanup before using /{command.name}."
-        if command.allow_while_busy == "queue" and self.ui.is_cleaning_up:
+        if command.busy_policy == "queue" and self.ui.is_cleaning_up:
             return "Wait for cleanup before requesting compaction."
         return None
 
@@ -200,7 +200,7 @@ def _help(context: CommandContext) -> CommandResult:
     for command in context.registry.complete():
         aliases = ", ".join(f"/{alias}" for alias in command.aliases)
         usage = command.usage + (f" ({aliases})" if aliases else "")
-        lines.append(usage if command.allow_while_busy else f"{usage} · idle only")
+        lines.append(f"{usage} · idle only" if command.busy_policy == "deny" else usage)
         lines.append(f"  {command.description}")
         if command.argument_hint:
             lines.append(f"  {command.argument_hint}")
@@ -330,11 +330,11 @@ def create_command_registry() -> CommandRegistry:
     registry = CommandRegistry()
     registry.register(Command(
         name="help", aliases=("h",), description="Show commands and keyboard shortcuts.", usage="/help",
-        type="local", handler=_help, allow_while_busy=True,
+        type="local", handler=_help, busy_policy="allow",
     ))
     registry.register(Command(
         name="status", description="Show the model, context budget, session and workspace.", usage="/status",
-        type="local", handler=_status, allow_while_busy=True,
+        type="local", handler=_status, busy_policy="allow",
     ))
     registry.register(Command(
         name="plan", description="Switch to Plan Mode for read-only exploration.", usage="/plan [task]",
@@ -349,7 +349,7 @@ def create_command_registry() -> CommandRegistry:
     registry.register(Command(
         name="compact", aliases=("compress",), description="Summarize older context and keep the Transcript.",
         usage="/compact [focus]", argument_hint="Describe what to keep. Can be queued once per Turn.",
-        type="prompt", allow_while_busy="queue", handler=_compact,
+        type="prompt", busy_policy="queue", handler=_compact,
     ))
     registry.register(Command(
         name="session", aliases=("sessions",), description="Open the session menu.", usage="/session",

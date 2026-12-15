@@ -20,6 +20,15 @@ class Candidate:
     label: str
     description: str = ""
 
+    def render(self, *, highlighted: bool = False) -> Content:
+        marker = "▸ " if highlighted else "  "
+        # Each screen row must stay aligned with its click target.
+        line = f"{marker}{self.label:<20}  {self.description}"
+        row = Content(line.replace("\n", r"\n"))
+        if self.text is None:
+            return row.stylize("#707070")
+        return row.stylize("bold #c6b8eb") if highlighted else row
+
 
 class CommandMenu(Static):
     VISIBLE_ROWS = 6
@@ -57,6 +66,11 @@ class CommandMenu(Static):
         if draft == "/" or draft == f"/{parsed.name}":
             self.matches = [self._command_row(match) for match in registry.complete(draft[1:])]
         elif command and not command.hidden and command.argument_hint:
+            row = self._command_row(command)
+            if row.text is None:
+                self.update(row.render())
+                self.display = True
+                return
             self._suggest_arguments(command, parsed)
             if not self.matches:
                 self.update(Content(f"{command.usage}  {command.argument_hint}"))
@@ -74,10 +88,6 @@ class CommandMenu(Static):
         return Candidate(text, command.usage, command.description)
 
     def _suggest_arguments(self, command: Command, parsed: ParsedCommand) -> None:
-        row = self._command_row(command)
-        if row.text is None:
-            self.matches = [row]
-            return
         choices = self.commands.argument_candidates(command, parsed)
         prefix = choices.typed.casefold()
         self.needs_more = choices.needs_more
@@ -90,17 +100,10 @@ class CommandMenu(Static):
         self.submit_draft = not prefix or any(value.casefold() == prefix for value in choices.values)
 
     def _show_rows(self) -> None:
-        rows = []
         visible = self.matches[self.first:self.first + self.VISIBLE_ROWS]
-        for index, candidate in enumerate(visible, self.first):
-            marker = "▸ " if index == self.index else "  "
-            row = Content(f"{marker}{candidate.label:<20}  {candidate.description}")
-            if candidate.text is None:
-                row = row.stylize("#707070")
-            elif index == self.index:
-                row = row.stylize("bold #c6b8eb")
-            rows.append(row)
-        self.update(Content("\n").join(rows))
+        self.update(Content("\n").join(
+            candidate.render(highlighted=index == self.index) for index, candidate in enumerate(visible, self.first)
+        ))
 
     def handle_prompt_key(self, key: str) -> bool:
         """Return True if the menu consumed the key. Otherwise the prompt handles it."""
