@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+from textual.containers import VerticalScroll
 from textual.widgets import TextArea
 from textual.worker import WorkerCancelled
 
@@ -14,7 +15,7 @@ from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages, turn_input
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_tool_calls import call, native_calls
-from tests.test_permission_acceptance import text_response, tool_response
+from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN, plan_events, plan_response
 from tests.test_request_user_input import FORMAT
 from tests.test_sessions_ui import memory_response, submit
@@ -295,3 +296,80 @@ async def test_cancelling_implementation_retains_the_write_without_reopening_rev
         assert len(transport.requests) == 4 and partial.encode() not in transport.requests[-1].content
         results = dict(result_pairs(protocol, transport.requests[-1]))
         assert results["write"]["status"] == "success" and "notes.txt" in results["write"]["output"]
+
+
+@pytest.mark.parametrize("new_session", [False, True], ids=["current", "new"])
+async def test_another_window_revising_the_plan_invalidates_the_open_review(new_session: bool) -> None:
+    config = provider_config()
+    transport = RecordingTransport(plan_response("anthropic"))
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(100, 44), notifications=True) as pilot:
+        await submit(app, pilot, "/plan Update the notes.")
+        original = agent.session.meta.id
+        revised = PLAN.replace("notes.txt", "guide.txt")
+        async with create_agent(config, transport=RecordingTransport(plan_response("anthropic", revised))) as other:
+            other.switch_session(original)
+            other.switch_mode("plan")
+            await complete_turn(other, "Update the guide instead.")
+        if new_session:
+            await pilot.press("down")
+        await pilot.press("enter")
+        await pilot.pause()
+        screen = screen_text(app)
+        assert "Session changed elsewhere" in screen and "Copy plan" in screen
+        assert "Implement plan" not in screen and "Implement this plan?" not in screen
+        assert agent.session.meta.id == original and agent.mode == "plan" and agent.pending_plan is None
+        assert len(transport.requests) == 1
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_approval_supplies_the_full_plan_when_another_window_released_it_before_compaction(protocol: str) -> None:
+    config = provider_config(protocol)
+    transport = RecordingTransport([
+        text_response(protocol, OLD_REPLY), plan_response(protocol), text_response(protocol, "Read it back."),
+        text_response(protocol, RESPONSE), text_response(protocol, "Implemented."),
+    ])
+    agent = create_agent(config, transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(100, 45)) as pilot:
+        await submit(app, pilot, "/plan Inspect the project.")
+        await submit(app, pilot, "Update the notes.")
+        await pilot.press("escape")
+        await submit(app, pilot, "How can I verify it?")
+        async with create_agent(config, transport=RecordingTransport([])) as other:
+            other.switch_session(agent.session.meta.id)
+            other.switch_mode("plan")
+        await submit(app, pilot, "/compact")
+        assert "Context compacted" in screen_text(app)
+        await pilot.click(offset=text_position(app, "Implement plan"))
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        request = transport.requests[-1]
+        assert agent.mode == "work" and len(transport.requests) == 5
+        assert request_messages(protocol, request)[-1]["content"].endswith(PLAN)
+
+
+async def test_review_focus_reveals_the_selected_revision_when_reading_an_old_plan() -> None:
+    revision = "# Revised goal\n\n" + "Read each step.\n\n" * 22 + "Verify the guide."
+    transport = RecordingTransport([
+        plan_response("anthropic"), text_response("anthropic", OLD_REPLY), plan_response("anthropic", revision),
+    ])
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(88, 36)) as pilot:
+        await submit(app, pilot, "/plan Update the notes.")
+        await pilot.press("escape")
+        await submit(app, pilot, "Explain the first step.")
+        app.query_one("#transcript", VerticalScroll).focus()
+        await pilot.press("home")
+        await pilot.wait_for_scheduled_animations()
+        assert "Edit notes.txt." in screen_text(app)
+        app.query_one("#prompt", TextArea).focus()
+        await submit(app, pilot, "Plan the guide instead.")
+        screen = screen_text(app)
+        assert "Revised goal" in screen and "Edit notes.txt." not in screen
+        assert "Implement this plan? · Turn 3" in screen and "Implement plan" in screen
+        await pilot.press("pagedown", "pagedown", "pagedown")
+        await pilot.wait_for_scheduled_animations()
+        assert "Verify the guide." in screen_text(app) and len(transport.requests) == 3

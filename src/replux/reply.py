@@ -241,12 +241,12 @@ class PlanHeading(Horizontal):
         super().__init__()
         self.turn_id = turn_id
         self.markdown = markdown
-        self.status = Static("", markup=False)
+        self.status = Static(f"Turn {turn_id}", markup=False)
         self.implement = Button("Implement plan", compact=True)
         self.implement.display = False
 
     def set_pending(self, pending: bool) -> None:
-        self.status.update("Pending review" if pending else "")
+        self.status.update(f"Pending review · Turn {self.turn_id}" if pending else f"Turn {self.turn_id}")
         self.implement.display = pending
 
     def compose(self) -> ComposeResult:

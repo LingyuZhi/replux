@@ -216,7 +216,7 @@ class PlanReview(Vertical):
         )
 
     def compose(self) -> ComposeResult:
-        yield Static("Implement this plan?", classes="heading")
+        yield Static(f"Implement this plan? · Turn {self.plan.turn_id}", classes="heading")
         yield self.choices
         yield Static("↑/↓ select · Enter confirm · Tab prompt · PgUp/PgDn history · Esc close", classes="hint")
 
@@ -797,20 +797,18 @@ class RepluxApp(App[None]):
                 await self._implement_plan(approval)
 
     async def _implement_plan(self, approval: PlanApproval) -> None:
-        if approval.plan is not self._agent.pending_plan:
+        try:
+            task = self._agent.approve_plan(approval.plan, new_session=approval.new_session)
+        except SessionChanged as error:
+            self._update_plan_headings()
+            self.command_warning(str(error))
             return
         if approval.new_session:
-            permission = self._agent.permission_mode
-            turns = self._agent.switch_session()
-            self._agent.switch_permission_mode(permission)
             self._generating = True
-            await self._show_session(turns)
-            task = f"Implement the following reviewed plan and verify the result.\n\n{approval.plan.text}"
+            await self._show_session([])
         else:
-            self._agent.switch_mode("work")
             self._composer.update_modes()
             self._update_plan_headings()
-            task = "Implement the latest plan delivered for review in this conversation. Follow its validation steps."
         self._start_request(task, self._composer.prompt.text)
 
     async def _offer_panel(self, panel: QuestionPanel | PlanReview, *, focus: bool = False) -> None:
@@ -832,6 +830,8 @@ class RepluxApp(App[None]):
             self._show_activity()
         else:
             panel.choices.focus()
+            heading = next(h for h in self.query(PlanHeading) if h.turn_id == panel.plan.turn_id)
+            heading.scroll_visible(animate=False, top=True)
             self._show_activity("Ready")
 
     def _dismiss_panel(self) -> None:

@@ -267,6 +267,10 @@ class LLMClient(ABC):
         """The current Plan available for review, independent of pinned history."""
         return None
 
+    def approve_plan(self, plan: PlanCompleted, *, new_session: bool) -> str:
+        """Enter Work Mode and return the task for the approved implementation Turn."""
+        raise NotImplementedError
+
     @abstractmethod
     def switch_mode(self, mode: AgentMode) -> None:
         """Switch only when idle, without starting a Turn or discarding context."""

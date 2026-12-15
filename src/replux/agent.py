@@ -46,7 +46,7 @@ from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprov
 from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
-from replux.sessions import SavedTurn, Session
+from replux.sessions import SavedTurn, Session, SessionChanged
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -285,6 +285,23 @@ class Agent(LLMClient, Generic[ContextItem]):
     def pending_plan(self) -> PlanCompleted | None:
         """Only the latest delivery in the current Plan Mode session is open for review."""
         return self._pending_plan
+
+    def approve_plan(self, plan: PlanCompleted, *, new_session: bool) -> str:
+        self._require_idle("Wait for the active Turn or compaction before implementing the plan.")
+        if plan is not self._pending_plan:
+            raise SessionChanged("This plan is no longer available for review.")
+        # A review also expires if another window has changed the source Conversation.
+        self._pending_plan = None
+        self._refresh_session()
+        if new_session:
+            permission = self._permission_mode
+            self.switch_session()
+            self._permission_mode = permission
+        else:
+            self.switch_mode("work")
+        if self._pinned_plan is not None:
+            return "Implement the latest plan delivered for review in this conversation. Follow its validation steps."
+        return f"Implement the following reviewed plan and verify the result.\n\n{plan.text}"
 
     def switch_mode(self, mode: AgentMode) -> None:
         if mode not in {"work", "plan"}:
