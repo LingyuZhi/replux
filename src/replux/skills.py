@@ -20,6 +20,10 @@ BUILTIN_SKILLS = Path(__file__).with_name("builtin_skills")
 ToolName = Annotated[str, Field(pattern=r"\S")]
 
 
+def _is_mcp_tool(name: str) -> bool:
+    return name == "load_mcp_tools" or name.startswith("mcp__")
+
+
 class Skill(BaseModel):
     model_config = ConfigDict(strict=True)
 
@@ -41,6 +45,15 @@ class Skill(BaseModel):
     @property
     def manual_restriction(self) -> str:
         return "" if self.user_invocable else "user-invocable: false"
+
+    @property
+    def is_review(self) -> bool:
+        return self.name == "review"
+
+    @property
+    def needs_mcp_discovery(self) -> bool:
+        # Reviews cannot call MCP tools, but declared dependencies still need validation.
+        return not self.is_review or any(_is_mcp_tool(name) for name in self.allowed_tools)
 
 
 @dataclass(frozen=True)
@@ -271,7 +284,7 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         skill = Skill.model_validate(fields)
         if skill.name != name:
             raise ValueError(f"name must match '{name}'.")
-        if skill.name == "review":
+        if skill.is_review:
             # Overrides can replace the procedure, but a review always runs in its own read-only fork.
             skill.mode = "fork"
             skill.scope = "turn"
@@ -355,7 +368,7 @@ def check_skill_entry(
     available = registered | {tool.name for tool in entry.tools}
     missing = [
         tool for tool in entry.skill.allowed_tools if tool not in available
-        and not (discovering_mcp and (tool == "load_mcp_tools" or tool.startswith("mcp__")))
+        and not (discovering_mcp and _is_mcp_tool(tool))
     ]
     if missing:
         return replace(entry, skill=None, error=f"allowedTools: unknown tool(s): {', '.join(missing)}.")

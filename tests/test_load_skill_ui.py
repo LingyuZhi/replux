@@ -448,6 +448,34 @@ async def test_changing_tools_without_mcp_only_replays_thinking_signed_for_the_s
     assert [key for key, _ in result_pairs("anthropic", after)] == ["load", "read"]
 
 
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_review_override_waits_for_mcp_dependencies_without_exposing_them(
+    workspace: Path, tmp_path: Path, protocol: str,
+) -> None:
+    install(
+        workspace / ".replux/skills/review.md",
+        "name: review\ndescription: Inspect changes.\nallowedTools: [read_file, run_command, mcp__docs__lookup]",
+        "Review project changes.",
+    )
+    log = tmp_path / "docs"
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": server(log, "pages", "gate")}, protocol))
+    transport = RecordingTransport(text_response(protocol, "Reviewed."))
+    app = RepluxApp(create_agent(config, transport=transport), model="test")
+    async with app.run_test() as pilot:
+        await wait_blocked(log)
+        app.query_one("#prompt", TextArea).text = "/review"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert "Waiting for MCP" in screen_text(app) and not transport.requests
+        log.with_suffix(".release").touch()
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.pause()
+        assert "Reviewed." in screen_text(app)
+    [request] = transport.requests
+    assert b"Review project changes." in request.content
+    assert {tool["name"] for tool in json.loads(request.content)["tools"]} == {"read_file", "run_command"}
+
+
 async def test_mcp_discovery_removes_an_invalid_skill_from_open_completions(workspace: Path, tmp_path: Path) -> None:
     local = workspace / ".replux/skills"
     install(local / "lookup.md", "name: lookup\ndescription: Check docs.\nallowedTools: [mcp__docs__lookup]")

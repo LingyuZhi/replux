@@ -938,7 +938,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session.accept(turn_id, user_input, self._mode, self._base_adapter.model)
         try:
             await events.emit(UserMessageAccepted(user_input, turn_id=turn_id))
-            if self._mcp is not None and (skill is None or skill.skill.name != "review"):
+            if self._mcp is not None and (skill is None or skill.skill.needs_mcp_discovery):
                 waiting = self._mcp.discovering
                 if waiting:
                     self._chat.budget = self.context_budget(user_input)
@@ -1027,7 +1027,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> None:
         # The parent waits. Share its clients and permissions, but keep replay, compaction and activations local.
         parent, adapter = self._chat, self._adapter
-        if skill.skill.name == "review":
+        if skill.skill.is_review:
             scope = "review"
         child = _Conversation(
             self._prefix.copy(), outer=parent.active_chain, chain=(*parent.chain, skill.skill.name),

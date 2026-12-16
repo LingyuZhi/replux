@@ -12,7 +12,7 @@ from textual.worker import WorkerCancelled
 from replux.agent import create_agent
 from replux.config import load_config
 from replux.events import TurnFinished
-from replux.skills import ActivateSkill
+from replux.skills import ActivateSkill, SkillCatalog
 from replux.tui import RepluxApp
 from tests.support import (
     EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages,
@@ -30,6 +30,10 @@ from tests.test_skills_ui import install, workspace as workspace
 from tests.test_tool_batch import read_call, result_pairs
 from tests.test_tool_ui import statuses
 from tests.tui_support import screen_text
+
+
+def _builtin_count(catalog: SkillCatalog) -> int:
+    return sum(entries[0].source == "built-in" for entries in catalog.values())
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -291,6 +295,7 @@ async def test_skill_reload_updates_discovery_menus_help_completions_and_model_s
     install(user_override, "name: override\ndescription: User override.", "User body.")
     transport = RecordingTransport([text_response(protocol, "Saw updated catalog.")])
     agent = create_agent(provider_config(protocol), transport=transport)
+    builtins = _builtin_count(agent.skills)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(150, 72)) as pilot:
         install(local / "added.md", "name: added\ndescription: Brand new flow.", "Added body.")
@@ -302,7 +307,7 @@ async def test_skill_reload_updates_discovery_menus_help_completions_and_model_s
         install(project_override, "name: override\ndescription: Project override.", "Project body.")
 
         await submit(app, pilot, "/skill reload")
-        assert "Reloaded Skills: 7 available." in screen_text(app) and not transport.requests
+        assert f"Reloaded Skills: {builtins + 4} available." in screen_text(app) and not transport.requests
 
         await submit(app, pilot, "/help")
         help_text = screen_text(app)
@@ -473,6 +478,7 @@ async def test_reload_while_session_skill_restricts_mcp_tools_still_recognizes_r
     config = load_config(config_file(tmp_path / "config.yaml", {"docs": server(log, "pages")}, "anthropic"))
     transport = RecordingTransport([text_response("anthropic", "Reading."), text_response("anthropic", "Searching.")])
     agent = create_agent(config, transport=transport)
+    builtins = _builtin_count(agent.skills)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(140, 44)) as pilot:
         await app.workers.wait_for_complete()
@@ -485,7 +491,7 @@ async def test_reload_while_session_skill_restricts_mcp_tools_still_recognizes_r
         )
         await submit(app, pilot, "/skill reload")
         screen = screen_text(app)
-        assert "Reloaded Skills: 6 available." in screen and "mcp__docs__lookup" not in screen
+        assert f"Reloaded Skills: {builtins + 3} available." in screen and "mcp__docs__lookup" not in screen
         await submit(app, pilot, "/skill list")
         assert "searcher · available" in screen_text(app) and "lookup-new · available" in screen_text(app)
         await submit(app, pilot, "/skill off reader")
