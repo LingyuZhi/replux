@@ -302,7 +302,7 @@ async def test_skill_reload_updates_discovery_menus_help_completions_and_model_s
         install(project_override, "name: override\ndescription: Project override.", "Project body.")
 
         await submit(app, pilot, "/skill reload")
-        assert "Reloaded Skills: 6 available." in screen_text(app) and not transport.requests
+        assert "Reloaded Skills: 7 available." in screen_text(app) and not transport.requests
 
         await submit(app, pilot, "/help")
         help_text = screen_text(app)
@@ -485,7 +485,7 @@ async def test_reload_while_session_skill_restricts_mcp_tools_still_recognizes_r
         )
         await submit(app, pilot, "/skill reload")
         screen = screen_text(app)
-        assert "Reloaded Skills: 5 available." in screen and "mcp__docs__lookup" not in screen
+        assert "Reloaded Skills: 6 available." in screen and "mcp__docs__lookup" not in screen
         await submit(app, pilot, "/skill list")
         assert "searcher · available" in screen_text(app) and "lookup-new · available" in screen_text(app)
         await submit(app, pilot, "/skill off reader")

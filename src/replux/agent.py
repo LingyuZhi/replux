@@ -600,15 +600,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self.session.meta.pinned_plan_turn is None:
             self._chat.pinned_plan = None
 
-    def stream_reply(
-        self, user_input: str, *, review: bool = False, skill: ActivateSkill | None = None,
-    ) -> TurnEvents:
+    def stream_reply(self, user_input: str, *, skill: ActivateSkill | None = None) -> TurnEvents:
         self.start()
         self._refresh_session()
         self._turn_id += 1
-        self._active_stream = TurnEvents(partial(
-            self._reply, user_input, self._turn_id, review=review, skill=skill,
-        ))
+        self._active_stream = TurnEvents(partial(self._reply, user_input, self._turn_id, skill=skill))
         self._streams.add(self._active_stream)
         return self._active_stream
 
@@ -838,6 +834,10 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _review_context(self, classifier: AutoClassifier) -> str:
         """Give the first decision current Git evidence using the normal read permissions and output budget."""
+        limits = self._chat.limits
+        if limits is not None and "run_command" not in limits:
+            return "Git status and diffs skipped because the active Skills do not allow run_command."
+
         def git(cwd: Path, command: str) -> ToolCall:
             return ToolCall(f"{cwd}: {command}", "run_command", json.dumps({"command": command, "cwd": str(cwd)}))
 
@@ -929,7 +929,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 await stream.follow_up.wait()
 
     async def _reply(
-        self, user_input: str, turn_id: int, events: TurnEvents, *, review: bool, skill: ActivateSkill | None,
+        self, user_input: str, turn_id: int, events: TurnEvents, *, skill: ActivateSkill | None,
     ) -> None:
         started = time.monotonic()
         classifier = AutoClassifier(user_input, partial(self._base_adapter.isolated_text, "classifier"))
@@ -938,7 +938,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session.accept(turn_id, user_input, self._mode, self._base_adapter.model)
         try:
             await events.emit(UserMessageAccepted(user_input, turn_id=turn_id))
-            if self._mcp is not None and not review:
+            if self._mcp is not None and (skill is None or skill.skill.name != "review"):
                 waiting = self._mcp.discovering
                 if waiting:
                     self._chat.budget = self.context_budget(user_input)
@@ -958,12 +958,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 else:
                     skill = replace(skill, entry=checked)
             if not run.failure:
-                scope: ToolScope = "review" if review else self._mode
                 if skill is not None and skill.skill.mode == "fork":
-                    await self._fork(turn, run, skill, scope)
+                    await self._fork(turn, run, skill, self._mode)
                     self._save_fork(turn, run)
                 else:
-                    await self._run_steps(turn, run, scope, skill)
+                    await self._run_steps(turn, run, self._mode, skill)
         except asyncio.CancelledError:
             if run.reason not in {"completed", "failed"}:
                 run.reason = "cancelled"
@@ -1028,6 +1027,8 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> None:
         # The parent waits. Share its clients and permissions, but keep replay, compaction and activations local.
         parent, adapter = self._chat, self._adapter
+        if skill.skill.name == "review":
+            scope = "review"
         child = _Conversation(
             self._prefix.copy(), outer=parent.active_chain, chain=(*parent.chain, skill.skill.name),
         )
@@ -1134,9 +1135,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._activate_skill(next_input, skill)
         try:
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
-            review_context = await self._review_context(classifier) if scope == "review" else None
-            if review_context is not None:
-                next_input.messages.insert(0, self._adapter.user_message(review_context))
+            if scope == "review":
+                next_input.messages.insert(0, self._adapter.user_message(await self._review_context(classifier)))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
 
@@ -1263,9 +1263,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 seq = step if archive is None else archive.reply(
                     turn_id, turn.archive_step, response.text, "".join(thinking), response.context_items,
                     chat.budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
-                    review_context=review_context,
                 )
-                review_context = None
                 drafts.clear()
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:

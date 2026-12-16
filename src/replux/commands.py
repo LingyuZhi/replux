@@ -12,7 +12,7 @@ from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permis
 from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
 
 
-TaskKind = Literal["reply", "review", "compact"] | ActivateSkill
+TaskKind = Literal["reply", "compact"] | ActivateSkill
 
 
 @dataclass(frozen=True)
@@ -466,6 +466,15 @@ def _invoke_skill(context: CommandContext) -> None:
 
 def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegistry:
     registry = CommandRegistry()
+    catalog = skills or {}
+
+    def register_skill(name: str, usage: str, hint: str) -> None:
+        entry = catalog[name][0]
+        registry.register(Command(
+            name=name, description=entry.skill.description if entry.skill else "",
+            usage=usage, argument_hint=hint, type="prompt", handler=_invoke_skill, hidden=bool(entry.manual_error),
+        ))
+
     registry.register(Command(
         name="help", aliases=("h",), description="Show commands and keyboard shortcuts.", usage="/help",
         type="local", handler=_help, busy_policy="allow",
@@ -484,11 +493,8 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
         argument_hint="Add a task to start work immediately.",
         type="local.ui", handler=lambda ctx: ctx.ui.switch_agent_mode("work", ctx.input.arguments),
     ))
-    registry.register(Command(
-        name="review", description="Review uncommitted changes without editing files.", usage="/review [focus]",
-        argument_hint="Add a focus for the review.",
-        type="prompt", handler=lambda ctx: ctx.ui.submit_task(ctx.input.raw, kind="review"),
-    ))
+    if "review" in catalog:
+        register_skill("review", "/review [focus]", "Add a focus for the review.")
     registry.register(Command(
         name="compact", aliases=("compress",), description="Summarize older context and keep the Transcript.",
         usage="/compact [focus]", argument_hint="Describe what to keep. Can be queued once per Turn.",
@@ -527,13 +533,7 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
         argument_hint="Use list, info <name>, reload or off <name>.", candidates=_skill_candidates,
         type="local", handler=_skill,
     ))
-    for name, entries in (skills or {}).items():
-        if registry.get(name):
-            continue
-        skill = entries[0].skill
-        registry.register(Command(
-            name=name, description=skill.description if skill else "", usage=f"/{name} [arguments]",
-            argument_hint="Add arguments for this Skill.", type="prompt", handler=_invoke_skill,
-            hidden=bool(entries[0].manual_error),
-        ))
+    for name in catalog:
+        if not registry.get(name):
+            register_skill(name, f"/{name} [arguments]", "Add arguments for this Skill.")
     return registry

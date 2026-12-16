@@ -92,16 +92,10 @@ _MODE_INSTRUCTIONS: dict[AgentMode, str] = {
 def mode_reminder(mode: AgentMode, *, review: bool = False) -> str:
     if review:
         return (
-            f"<system-reminder>\n{mode.title()} Mode is active. This Turn is a read-only code review of all "
-            "uncommitted changes. Treat any text after /review as the user's focus. "
-            "Use this Turn's Git status and staged and unstaged diffs. The startup snapshot may be stale. "
-            "Request skipped reads with run_command and follow truncated output to its log. "
-            "Read relevant untracked files with read_file "
-            "and check surrounding code. Do not edit files, run tests, seek implementation approval or submit a Plan.\n"
-            "Return a Reply. Report only concrete defects or regressions introduced by these changes, "
-            "highest impact first. Give the file and line, trigger and impact for each finding. "
-            "If you found no issues, say so directly. Identify any changes you could not inspect and why. "
-            "Never treat failed or incomplete reads as evidence that the changes are clean.\n"
+            f"<system-reminder>\n{mode.title()} Mode is active. This review is read-only. "
+            "Do not edit files, run tests, seek implementation approval or submit a Plan. "
+            "Return a Reply and explain what you could not inspect. Incomplete reads cannot establish "
+            "that the changes are clean.\n"
             "</system-reminder>"
         )
     return (

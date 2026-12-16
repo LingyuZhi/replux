@@ -24,10 +24,10 @@ def recording_app() -> tuple[RepluxApp, list[str]]:
         dispatched.append(context.input.raw)
         return CommandResult("Done.")
 
-    registry = CommandRegistry()
-    for command in create_command_registry().complete():
-        registry.register(replace(command, type="local", handler=record))
     agent = create_agent(provider_config(), transport=RecordingTransport(ControlledSSE()))
+    registry = CommandRegistry()
+    for command in create_command_registry(agent.skills).complete():
+        registry.register(replace(command, type="local", handler=record))
     return RepluxApp(agent, model="test", registry=registry), dispatched
 
 

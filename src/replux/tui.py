@@ -1270,7 +1270,7 @@ class RepluxApp(App[None]):
                 raise asyncio.CancelledError
             try:
                 skill = kind if isinstance(kind, ActivateSkill) else None
-                events = self._agent.stream_reply(user_input, review=kind == "review", skill=skill)
+                events = self._agent.stream_reply(user_input, skill=skill)
             except SessionChanged as error:
                 await user.remove()
                 self.query_one("#prompt", TextArea).load_text(draft)

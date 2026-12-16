@@ -271,6 +271,10 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         skill = Skill.model_validate(fields)
         if skill.name != name:
             raise ValueError(f"name must match '{name}'.")
+        if skill.name == "review":
+            # Overrides can replace the procedure, but a review always runs in its own read-only fork.
+            skill.mode = "fork"
+            skill.scope = "turn"
         if skill.history == "recent" and skill.recent_turns is None:
             raise ValueError("history: recent requires a positive integer recentTurns.")
         if skill.history != "recent" and "recentTurns" in fields:

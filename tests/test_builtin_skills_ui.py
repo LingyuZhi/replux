@@ -1,4 +1,4 @@
-"""Built-in /commit and /test inline Skills across TUI commands, model calls, and real worktrees."""
+"""Built-in Skills across TUI commands, model calls, and real worktrees."""
 
 import asyncio
 from collections.abc import Sequence
@@ -84,34 +84,35 @@ def _init_repo_with_remote(tmp_path: Path, files: dict[str, str]) -> tuple[Path,
     return repo, remote, initial_head
 
 
-def test_builtin_commit_and_test_skills_are_distributed_inside_the_package() -> None:
+def test_builtin_skills_are_distributed_inside_the_package() -> None:
     package = resources.files("replux").joinpath("builtin_skills")
-    for name in ("commit", "test"):
+    for name in ("commit", "review", "test"):
         assert package.joinpath(name, "SKILL.md").is_file()
         assert (skills.BUILTIN_SKILLS / name / "SKILL.md").is_file()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_builtin_commit_and_test_are_discovered_without_local_packages(protocol: str) -> None:
+async def test_builtin_skills_are_discovered_without_local_packages(protocol: str) -> None:
     transport = RecordingTransport(text_response(protocol, "Hello."))
     agent = create_agent(provider_config(protocol), transport=transport)
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(140, 72)) as pilot:
         await submit(app, pilot, "/skill list")
         listing = screen_text(app)
-        assert "commit · available · built-in" in listing
-        assert "test · available · built-in" in listing
-
-        for name in ("commit", "test"):
+        for name, mode in (("commit", "inline"), ("review", "fork"), ("test", "inline")):
+            assert f"{name} · available · built-in" in listing
             await submit(app, pilot, f"/skill info {name}")
             info = screen_text(app)
             assert f"builtin_skills/{name}/SKILL.md" in "".join(info.split())
-            assert "mode: inline · scope: turn" in info
+            assert f"mode: {mode} · scope: turn" in info
+            if name == "review":
+                assert "allowedTools: [read_file, find_files, search_content, run_command]" in info
             assert "user-invocable: true · disable-model-invocation: false" in info
 
         await submit(app, pilot, "/help")
         help_text = screen_text(app)
         assert "/commit [arguments]" in help_text
+        assert help_text.count("/review [focus]") == 1
         assert "/test [arguments]" in help_text
         await pilot.press("escape")
 
@@ -119,6 +120,11 @@ async def test_builtin_commit_and_test_are_discovered_without_local_packages(pro
         prompt.text = "/comm"
         await pilot.press("tab")
         assert prompt.text == "/commit "
+        prompt.text = "/rev"
+        await pilot.pause()
+        assert screen_text(app).count("/review [focus]") == 1
+        await pilot.press("tab")
+        assert prompt.text == "/review "
         prompt.text = "/te"
         await pilot.press("tab")
         assert prompt.text == "/test "
@@ -129,8 +135,9 @@ async def test_builtin_commit_and_test_are_discovered_without_local_packages(pro
     [request] = transport.requests
     loader, = [tool for tool in json.loads(request.content)["tools"] if tool["name"] == "load_skill"]
     summary = loader["description"]
-    assert "- commit:" in summary and "- test:" in summary
+    assert "- commit:" in summary and summary.count("- review:") == 1 and "- test:" in summary
     assert b"Active Skill: commit" not in request.content
+    assert b"Active Skill: review" not in request.content
     assert b"Active Skill: test" not in request.content
     assert b"git status --short" not in request.content
 

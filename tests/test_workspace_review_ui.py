@@ -17,6 +17,7 @@ from tests.support import (
     EXPECTED_PLAN_TOOLS, ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages, turn_input,
 )
 from tests.test_edit_file import edit_call
+from tests.test_load_skill_ui import skill_call
 from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_plan_delivery import plan_response
@@ -24,6 +25,7 @@ from tests.test_project_instructions import main_checkout as main_checkout
 from tests.test_request_user_input import FORMAT
 from tests.test_run_command import command_call
 from tests.test_sessions_ui import memory_response, submit
+from tests.test_skills_ui import install
 from tests.test_tool_batch import read_call, result_pairs
 from tests.test_write_file import write_call
 from tests.tui_support import screen_text
@@ -31,7 +33,7 @@ from tests.tui_support import screen_text
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("mode", ["work", "plan"])
-@pytest.mark.parametrize("draft", ["/review", "/ReVieW Check  None\n    and /work"], ids=["all", "focus"])
+@pytest.mark.parametrize("draft", ["/review", "/ReVieW   Check  None\n    and /work  "], ids=["all", "focus"])
 async def test_review_reads_current_changes_and_leaves_a_reply_in_the_same_conversation(
     protocol: str, mode: AgentMode, draft: str, main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -60,14 +62,18 @@ async def test_review_reads_current_changes_and_leaves_a_reply_in_the_same_conve
         first, final = transport.requests[-2:]
         messages = request_messages(protocol, first)
         assert "lookup.py" not in messages[0]["content"]
+        assert b"Prepare a plan." not in first.content
+        [instructions] = [m["content"] for m in messages if "Active Skill: review" in m["content"]]
+        if draft != "/review":
+            assert "  Check  None\n    and /work  " in instructions
+        for instruction in ("untracked", "file", "trigger", "impact", "denied", "truncated", "failed"):
+            assert instruction in instructions
         changes = messages[-3]["content"]
         assert "AM lookup.py" in changes and "?? caller.py" in changes
         assert "+    return items.get(key, [])" in changes
         assert "-    return items.get(key, [])" in changes and "+    return items.get(key)" in changes
         reminder = messages[-2]["content"]
         assert f"{mode.title()} Mode" in reminder and "read-only" in reminder
-        for instruction in ("untracked", "file", "trigger", "impact"):
-            assert instruction in reminder
         assert messages[-1]["content"] == draft
         for request in (first, final):
             tools = json.loads(request.content)["tools"]
@@ -85,6 +91,9 @@ async def test_review_reads_current_changes_and_leaves_a_reply_in_the_same_conve
         await submit(app, pilot, "How can I fix this?")
         follow_up = transport.requests[-1]
         assert report.encode() in follow_up.content
+        assert b"Active Skill: review" not in follow_up.content and b"len(lookup(name))" not in follow_up.content
+        for message in request_messages(protocol, follow_up):
+            assert message.get("content") not in (changes, reminder)
         assert request_messages(protocol, follow_up)[-3:] == turn_input("How can I fix this?", mode)
         names = {tool["name"] for tool in json.loads(follow_up.content)["tools"]}
         if mode == "plan":
@@ -94,12 +103,79 @@ async def test_review_reads_current_changes_and_leaves_a_reply_in_the_same_conve
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("mode", ["work", "plan"])
-async def test_review_refuses_writes_verification_and_interaction_even_when_permissions_are_bypassed(
-    protocol: str, mode: AgentMode, main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("restricted", [False, True], ids=["direct", "read-file-only"])
+async def test_model_selected_review_uses_its_own_context_and_respects_parent_tool_limits(
+    protocol: str, restricted: bool, main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(main_checkout)
+    loads = []
+    if restricted:
+        install(Path(".replux/skills/limited.md"), "name: limited\ndescription: Read files.\nallowedTools: [read_file]")
+        loads.append(skill_call("limit", "limited"))
+    focus = "  Return values\n    and callers"
+    loads.append(skill_call("inspect", "review", arguments=focus))
+    report = "I could not inspect the Git diffs." if restricted else "No issues found."
+    transport = RecordingTransport([
+        text_response(protocol, "Earlier discussion."),
+        tool_response(protocol, *loads),
+        tool_response(protocol, read_call("caller", "caller.py")),
+        text_response(protocol, report), text_response(protocol, report),
+        text_response(protocol, "Follow-up."),
+    ])
+    agent = create_agent(provider_config(protocol), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(108, 44)) as pilot:
+        await submit(app, pilot, "Earlier question.")
+        Path("result.py").write_text("value = 41\n")
+        subprocess.run(["git", "add", "result.py"], check=True)
+        Path("result.py").write_text("value = 42\n")
+        Path("caller.py").write_text("print(result.value)\n")
+        await submit(app, pilot, "Review my changes.")
+        assert report in screen_text(app) and agent.session.read_turns()[-1].reply == report
+        await submit(app, pilot, "What did you check?")
+
+    _, parent, child, final, resumed, following = transport.requests
+    assert b"Earlier discussion." in parent.content and b"Earlier discussion." not in child.content
+    assert b"Active Skill: review" in child.content and b"Active Skill: limited" not in child.content
+    messages = request_messages(protocol, child)
+    assert any(focus in message["content"] for message in messages)
+    assert messages[-1]["content"] == "Review my changes."
+    names = {tool["name"] for tool in json.loads(child.content)["tools"]}
+    if restricted:
+        assert names == {"read_file"}
+        assert b"value = 41" not in child.content and b"value = 42" not in child.content
+        assert "skipped" in messages[-3]["content"] and "run_command" in messages[-3]["content"]
+    else:
+        assert names == {"read_file", "find_files", "search_content", "run_command"}
+        assert b"AM result.py" in child.content and b"?? caller.py" in child.content
+        assert b"+value = 41" in child.content and b"-value = 41" in child.content and b"+value = 42" in child.content
+    assert "print(result.value)" in dict(result_pairs(protocol, final))["caller"]["output"]
+    for request in (resumed, following):
+        results = dict(result_pairs(protocol, request))
+        assert report in results["inspect"]["output"] and "caller" not in results
+        assert b"Active Skill: review" not in request.content and b"Earlier discussion." in request.content
+        assert b"print(result.value)" not in request.content and b"+value = 42" not in request.content
+    assert "write_file" in {tool["name"] for tool in json.loads(following.content)["tools"]}
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("mode", ["work", "plan"])
+@pytest.mark.parametrize("override", [False, True], ids=["built-in", "project"])
+async def test_review_refuses_writes_verification_and_interaction_even_when_permissions_are_bypassed(
+    protocol: str, mode: AgentMode, override: bool, main_checkout: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(main_checkout)
+    if override:
+        install(
+            Path(".replux/skills/review.md"),
+            "name: review\ndescription: Review project files.\nmode: inline\nscope: session\n"
+            "allowedTools: [read_file, run_command, write_file, edit_file, request_plan_approval]",
+            "Project instructions for <$ARGUMENTS>. Run verification and apply fixes.",
+        )
     Path("notes.txt").write_text("Original")
+    verification = Path("verify.sh")
+    verification.write_text("#!/bin/sh\necho verified > verification.txt\n")
+    verification.chmod(0o755)
     calls = [
         write_call("write", "new.txt", "Changed"),
         edit_call("edit", "notes.txt", [{"old_text": "Original", "new_text": "Changed"}]),
@@ -117,17 +193,28 @@ async def test_review_refuses_writes_verification_and_interaction_even_when_perm
     agent = create_agent(provider_config(protocol), transport=transport, permission_mode="bypassPermissions")
     app = RepluxApp(agent, model="test")
     async with app.run_test(size=(110, 68)) as pilot:
+        if override:
+            await submit(app, pilot, "/skill info review")
+            info = screen_text(app)
+            assert "review · available · project" in info and "review · shadowed · built-in" in info
+            assert "mode: fork · scope: turn" in info.split("review · shadowed")[0]
         if mode == "plan":
             await submit(app, pilot, "/plan Plan a change.")
             await pilot.press("escape")
         pending = agent.pending_plan
-        await submit(app, pilot, "/review")
+        await submit(app, pilot, "/review notes")
+        if override:
+            request = transport.requests[-1]
+            assert b"Project instructions for <notes>" in request.content
+            assert {tool["name"] for tool in json.loads(request.content)["tools"]} == {"read_file", "run_command"}
+            assert not agent.active_skills
         results = dict(result_pairs(protocol, transport.requests[-1]))
         assert results["notes"]["output"] == "1\tOriginal"
         for call_id, _, _ in calls:
-            assert results[call_id]["status"] == "error"
+            assert results[call_id]["error_code"] == "review_denied"
             assert "review" in results[call_id]["output"].lower()
         assert Path("notes.txt").read_text() == "Original" and not Path("new.txt").exists()
+        assert not Path("verification.txt").exists()
         assert agent.pending_plan == pending and agent.mode == mode and agent.permission_mode == "bypassPermissions"
         screen = screen_text(app)
         assert "No issues found." in screen and "Unexpected revision" not in screen
@@ -175,10 +262,11 @@ async def test_resume_replays_a_partial_review_as_a_reply_without_repeating_the_
         assert not resumed.requests
         await submit(app, pilot, "What was missing?")
     [request] = resumed.requests
-    assert request_messages(protocol, request).count(changes) == 1
-    assert request_messages(protocol, request).count(reminder) == 1
-    assert dict(result_pairs(protocol, request)) == results
-    assert report.encode() in request.content and b"New version" not in request.content
+    messages = request_messages(protocol, request)
+    assert changes not in messages and reminder not in messages
+    assert not result_pairs(protocol, request) and b"Active Skill: review" not in request.content
+    assert report.encode() in request.content and b"binary_file" in request.content
+    assert b"First version" not in request.content and b"New version" not in request.content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -218,7 +306,10 @@ async def test_interrupted_review_keeps_the_plan_and_restores_the_next_turn(
         await submit(app, pilot, "Continue.")
         request = transport.requests[-1]
         assert "Partial report" in screen_text(app) and b"Partial report" not in request.content
-        assert dict(result_pairs(protocol, request))["status"]["status"] == "success"
+        assert dict(result_pairs(protocol, transport.requests[-2]))["status"]["status"] == "success"
+        assert "status" not in dict(result_pairs(protocol, request))
+        assert b"command=git status --short" in request.content and b"exit code 0" in request.content
+        assert b"Active Skill: review" not in request.content
         assert request_messages(protocol, request)[-3:] == turn_input("Continue.", mode)
         names = {tool["name"] for tool in json.loads(request.content)["tools"]}
         assert "request_user_input" in names

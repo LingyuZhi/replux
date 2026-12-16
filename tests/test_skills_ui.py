@@ -145,7 +145,8 @@ async def test_help_completion_and_dispatch_agree_on_manual_access_and_command_p
     local = workspace / ".replux/skills"
     install(local / "draft.md", "name: draft\ndescription: Assemble notes.\ndisable-model-invocation: true")
     install(local / "draft-only.md", "name: draft-only\ndescription: Internal notes.\nuser-invocable: false")
-    for name in ("help", "h", "review", "skill"):
+    install(local / "review.md", "name: review\ndescription: Project review.")
+    for name in ("help", "h", "skill"):
         install(local / f"{name}.md", f"name: {name}\ndescription: Command collision.")
     transport = RecordingTransport(text_response("anthropic", "Drafted."))
     agent = create_agent(provider_config(), transport=transport)
@@ -155,7 +156,7 @@ async def test_help_completion_and_dispatch_agree_on_manual_access_and_command_p
         help_text = screen_text(app)
         assert "/draft [arguments]" in help_text and "Assemble notes." in help_text
         assert "Internal notes." not in help_text and "Command collision." not in help_text
-        assert help_text.count("/review [focus]") == 1
+        assert help_text.count("/review [focus]") == 1 and "Project review." in help_text
         await pilot.press("escape")
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "/dra"

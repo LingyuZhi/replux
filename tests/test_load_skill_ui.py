@@ -358,7 +358,7 @@ async def test_system_tools_still_obey_plan_mode_exclusivity_and_read_only_revie
         await submit(app, pilot, "/plan")
         await submit(app, pilot, "/discuss")
         assert agent.pending_plan and agent.pending_plan.text == PLAN and not Path("notes").exists()
-    work, _, review, _, plan, _, limited, final = transport.requests
+    work, _, review, reviewed, plan, _, limited, final = transport.requests
     system = {"load_skill", "compact_context", "request_user_input"}
     assert {tool["name"] for tool in json.loads(work.content)["tools"]} == system | {"write_file"}
     assert "load_skill" not in {tool["name"] for tool in json.loads(review.content)["tools"]}
@@ -366,7 +366,8 @@ async def test_system_tools_still_obey_plan_mode_exclusivity_and_read_only_revie
         assert {tool["name"] for tool in json.loads(request.content)["tools"]} == system | {"request_plan_approval"}
     results = dict(result_pairs(protocol, final))
     assert results["work"]["error_code"] == "work_mode_denied"
-    assert results["review"]["error_code"] == "review_denied"
+    assert dict(result_pairs(protocol, reviewed))["review"]["error_code"] == "review_denied"
+    assert "review" not in results
     assert results["plan"]["error_code"] == "plan_mode_denied"
     assert results["limit"]["status"] == "success"
     assert results["ask"]["error_code"] == results["compact"]["error_code"] == "exclusive_tool_batch"
