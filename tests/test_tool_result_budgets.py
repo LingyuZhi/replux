@@ -514,8 +514,9 @@ async def test_mandatory_fields_stay_in_the_estimate_even_when_no_preview_fits(
     protocol: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    # The command fits, but even empty results for all skipped calls exceed the batch budget.
-    config = replace(provider_config(protocol), context_window=12_000)
+    # Leave room for the Skill catalog and absolute paths in all 33 results.
+    # Mandatory fields alone still exceed the 1,600-token batch budget.
+    config = replace(provider_config(protocol), context_window=12_800)
     skipped = [read_call(f"later{i}", "notes") for i in range(32)]
     transport = RecordingTransport([
         tool_response(protocol, call("run", "run_command", command="printf error; exit 9"), *skipped),
