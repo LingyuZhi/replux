@@ -374,6 +374,8 @@ def _skill(context: CommandContext) -> CommandResult:
                 f"  user-invocable: {str(skill.user_invocable).lower()} · "
                 f"disable-model-invocation: {str(skill.disable_model_invocation).lower()}"
             )
+            if not entry.allow_implicit_invocation:
+                lines.append("  agents/openai.yaml policy.allow_implicit_invocation: false")
             if parts[0] == "info":
                 tools = "unrestricted"
                 if "allowed_tools" in skill.model_fields_set:

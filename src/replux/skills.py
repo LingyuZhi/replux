@@ -1,7 +1,7 @@
 """Read Skill definitions in worktree, user and built-in search order."""
 
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 import re
 from typing import Annotated, Literal
@@ -32,18 +32,18 @@ class Skill(BaseModel):
     external_tools: str | list[ToolName] = Field(default="", alias="allowed-tools")
 
     @property
-    def manual_restriction(self) -> str:
-        if not self.user_invocable:
-            return "user-invocable: false"
+    def execution_restriction(self) -> str:
         if self.mode == "fork":
             return "fork execution is unavailable"
         if self.scope != "turn":
             return "only scope: turn is supported"
         if "model" in self.model_fields_set:
             return "model selection is unavailable"
-        if "allowed_tools" in self.model_fields_set:
-            return "allowedTools restrictions are unavailable"
         return ""
+
+    @property
+    def manual_restriction(self) -> str:
+        return self.execution_restriction if self.user_invocable else "user-invocable: false"
 
 
 @dataclass(frozen=True)
@@ -53,6 +53,7 @@ class SkillEntry:
     skill: Skill | None
     body: str = ""
     error: str = ""
+    allow_implicit_invocation: bool = True
 
     @property
     def diagnostic(self) -> str:
@@ -66,6 +67,16 @@ class SkillEntry:
             return f"Cannot invoke /{self.skill.name} ({reason} in {self.path})."
         return ""
 
+    @property
+    def model_error(self) -> str:
+        if self.skill is None:
+            return self.diagnostic
+        if self.skill.disable_model_invocation:
+            return "disable-model-invocation: true"
+        if not self.allow_implicit_invocation:
+            return "agents/openai.yaml policy.allow_implicit_invocation: false"
+        return self.skill.execution_restriction
+
 
 # The first source for each name owns it even when the definition is invalid.
 SkillCatalog = Mapping[str, Sequence[SkillEntry]]
@@ -76,19 +87,31 @@ class ActivateSkill:
     entry: SkillEntry
     arguments: str
 
-    def prompt(self) -> str:
+    @property
+    def skill(self) -> Skill:
         skill = self.entry.skill
         assert skill is not None
+        return skill
+
+    def prompt(self) -> str:
         body = self.entry.body
         if "$ARGUMENTS" in body:
             body = body.replace("$ARGUMENTS", self.arguments)
         elif self.arguments:
             body += f"\n\nTask arguments:\n{self.arguments}"
         return (
-            f"Active Skill: {skill.name}\nSource: {self.entry.path}\n"
+            f"Active Skill: {self.skill.name}\nSource: {self.entry.path}\n"
             "Follow these instructions for this Turn within the current mode, permissions and user request.\n\n"
             f"{body}"
         )
+
+
+def allowed_tools(active: Iterable[ActivateSkill]) -> set[str] | None:
+    """An omitted allowlist leaves the current scope intact. An empty one allows only system tools."""
+    limits = [set(item.skill.allowed_tools) for item in active if "allowed_tools" in item.skill.model_fields_set]
+    if not limits:
+        return None
+    return set.intersection(*limits) | {"load_skill", "compact_context", "request_user_input", "request_plan_approval"}
 
 
 def _frontmatter(text: str) -> dict[str, object]:
@@ -112,6 +135,22 @@ def _frontmatter(text: str) -> dict[str, object]:
         loader.dispose()
 
 
+def _allows_implicit_invocation(path: Path) -> bool:
+    if path.name != "SKILL.md":
+        return True
+    metadata = path.parent / "agents/openai.yaml"
+    try:
+        policy = _frontmatter(metadata.read_text(encoding="utf-8")).get("policy", {})
+    except FileNotFoundError:
+        return True
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        raise ValueError(f"{metadata}: {error}") from error
+    allowed = policy.get("allow_implicit_invocation", True) if isinstance(policy, dict) else None
+    if not isinstance(allowed, bool):
+        raise ValueError(f"{metadata}: policy.allow_implicit_invocation must be a boolean.")
+    return allowed
+
+
 def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
     try:
         text = path.read_text(encoding="utf-8")
@@ -129,7 +168,7 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         body = text[header.end():]
         if not body.strip():
             raise ValueError("Expected a Markdown body.")
-        return SkillEntry(source, path, skill, body)
+        return SkillEntry(source, path, skill, body, allow_implicit_invocation=_allows_implicit_invocation(path))
     except ValidationError as error:
         issue = error.errors(include_input=False)[0]
         field = ".".join(map(str, issue["loc"])) or "frontmatter"
@@ -180,3 +219,25 @@ def discover_skills(directory: Path, worktree: Path) -> tuple[SkillCatalog, tupl
             if definition.error:
                 warnings.append(definition.diagnostic)
     return catalog, tuple(warnings)
+
+
+def check_skill_tools(
+    catalog: SkillCatalog, registered: frozenset[str], *, discovering_mcp: bool,
+) -> tuple[SkillCatalog, tuple[str, ...]]:
+    """Defer only MCP names until discovery registers the server tools."""
+    checked = {}
+    warnings = []
+    for name, entries in catalog.items():
+        definitions = []
+        for entry in entries:
+            if entry.skill is not None:
+                missing = [
+                    tool for tool in entry.skill.allowed_tools if tool not in registered
+                    and not (discovering_mcp and (tool == "load_mcp_tools" or tool.startswith("mcp__")))
+                ]
+                if missing:
+                    entry = replace(entry, skill=None, error=f"allowedTools: unknown tool(s): {', '.join(missing)}.")
+                    warnings.append(entry.diagnostic)
+            definitions.append(entry)
+        checked[name] = definitions
+    return checked, tuple(warnings)

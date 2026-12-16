@@ -194,7 +194,7 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
         previous = agent.context_budget(raw).input_tokens
         await submit(app, pilot, raw)
         before, first, classifier, final = transport.requests
-        assert b"Print a receipt" not in before.content
+        assert b"Print a receipt." in before.content and b"# Print a receipt" not in before.content
         for request in (first, final):
             assert request.content.count(b"# Print a receipt") == 1 and b"Earlier answer." in request.content
             assert b"fallback." not in request.content
@@ -215,7 +215,7 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
         assert "Print a receipt" not in str(saved)
         await submit(app, pilot, "Continue")
         after = transport.requests[-1]
-        assert b"Print a receipt" not in after.content and b"Printed." in after.content
+        assert b"# Print a receipt" not in after.content and b"Printed." in after.content
         assert dict(result_pairs(protocol, after))["print"]["output"].endswith("receipt")
 
 
@@ -271,7 +271,6 @@ async def test_user_files_override_shared_and_built_in_packages(
     ("mode: fork", "mode: fork"),
     ("model: custom", "model: custom"),
     ("scope: session", "scope: session"),
-    ("allowedTools: [read_file]", "allowedTools: [read_file]"),
 ])
 async def test_declared_execution_settings_are_visible_and_never_silently_ignored(
     workspace: Path, setting: str, expected: str,

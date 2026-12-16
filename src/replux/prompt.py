@@ -122,10 +122,14 @@ class APIPayload(TypedDict, Generic[ContextItem]):
 
 def assembleAPIPayload(
     scope: ToolScope, registry: ToolRegistry, history: Sequence[ContextItem], pending: Sequence[ContextItem],
+    *, allowed_tools: set[str] | None = None,
 ) -> APIPayload[ContextItem]:
+    tools = registry.definitions(scope=scope)
+    if allowed_tools is not None:
+        tools = [tool for tool in tools if tool.name in allowed_tools]
     return {
         "system_prompt": SYSTEM_PROMPT,
         "context": [*history, *pending],
-        "tools": registry.definitions(scope=scope),
+        "tools": tools,
         "tools_allowed": True,
     }

@@ -43,12 +43,13 @@ from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.base import RegisteredTool, ToolScope, error_result
+from replux.tools.load_skill import LoadSkillTool, SkillLoaded
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session, SessionChanged
-from replux.skills import ActivateSkill, discover_skills
+from replux.skills import ActivateSkill, allowed_tools, check_skill_tools, discover_skills
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -88,7 +89,7 @@ class _PendingInput(Generic[ContextItem]):
     steps: list[tuple[int, list[ContextItem]]]
     messages: list[ContextItem]
     scope: ToolScope
-    skill: ContextItem | None = None
+    skills: dict[str, ActivateSkill] = field(default_factory=dict)
     skill_replay: list[ContextItem] | None = None
 
 
@@ -139,10 +140,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._startup_permission_mode = validate_permission_mode(permission_mode) if permission_mode is not None else None
         root = tools.root if tools.root is not None else Path.cwd()
         self._mcp: MCPManager | None = None
+        self._on_skills_changed: Callable[[tuple[str, ...]], None] | None = None
         if mcp_servers:
             from replux.mcp_client import MCPManager
 
-            self._mcp = MCPManager(mcp_servers, root, tools)
+            self._mcp = MCPManager(mcp_servers, root, tools, self._mcp_discovered)
         self._permission_source = (
             permissions
             if permissions is not None
@@ -171,9 +173,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session = session
         self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
-        instructions, self.startup_warnings = load_instructions(root, project_root)
-        self.skills, skill_warnings = discover_skills(root, project_root)
-        self.startup_warnings += skill_warnings
+        instructions, self._session_warnings = load_instructions(root, project_root)
+        self._scanned_skills, skill_warnings = discover_skills(root, project_root)
+        self._session_warnings += skill_warnings
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
@@ -187,9 +189,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         memories = []
         for note in read_memories(self.session):
             if note.tokens > note.limit:
-                self.startup_warnings += (f"Skipped {note.name} (over {note.limit:,} tokens).",)
+                self._session_warnings += (f"Skipped {note.name} (over {note.limit:,} tokens).",)
             elif note.text.strip():
                 memories.append(note)
+        self._register_skills(new_session=True)
         if memories:
             environment += "\n\nLong-term notes follow any instructions, in order: " + ", ".join(
                 note.name for note in memories
@@ -365,10 +368,34 @@ class Agent(LLMClient, Generic[ContextItem]):
             raise ValueError(f"Unknown MCP server: {name}")
         self._mcp.reconnect(name)
 
-    def start(self) -> None:
+    def start(self, *, on_skills_changed: Callable[[tuple[str, ...]], None] | None = None) -> None:
         self._require_idle("A reply is already in progress.")
         if self._mcp is not None:
+            if on_skills_changed is not None:
+                self._on_skills_changed = on_skills_changed
             self._mcp.start()
+
+    def _mcp_discovered(self) -> None:
+        if self._scanned_skills:
+            self._register_skills()
+
+    def _register_skills(self, *, new_session: bool = False) -> None:
+        catalog, warnings = check_skill_tools(
+            self._scanned_skills, self._tools.registered_names | {LoadSkillTool.name},
+            discovering_mcp=self._mcp is not None and self._mcp.discovering,
+        )
+        previous = self.startup_warnings
+        self.startup_warnings = self._session_warnings + warnings
+        # Within a session only missing dependencies can change the scanned definitions.
+        if not new_session and previous == self.startup_warnings:
+            return
+        if self.skills:
+            self._tools.unregister(LoadSkillTool.name)
+        self.skills = catalog
+        if self.skills:
+            self._tools.register(LoadSkillTool(self.skills))
+        if not new_session and self._on_skills_changed is not None:
+            self._on_skills_changed(tuple(warning for warning in warnings if warning not in previous))
 
     async def wait_for_mcp(self) -> None:
         if self._mcp is not None:
@@ -555,6 +582,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
                 payload = assembleAPIPayload(
                     pending.scope, self._tools, self._context[:cut.offset], [self._adapter.user_message(prompt)],
+                    allowed_tools=allowed_tools(pending.skills.values()),
                 )
                 if self._adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
                     break
@@ -638,20 +666,32 @@ class Agent(LLMClient, Generic[ContextItem]):
             f"{call.id}\n{result.to_json()}" for call, result in selected
         )
 
+    def _activate_skill(self, pending: _PendingInput[ContextItem], activation: ActivateSkill) -> None:
+        name = activation.skill.name
+        if name in pending.skills:
+            pending.skill_replay = None
+        elif pending.skill_replay is not None:
+            pending.skill_replay.append(self._adapter.user_message(activation.prompt()))
+        pending.skills[name] = activation
+        if self._mcp is not None:
+            self._mcp.limit_tools(allowed_tools(pending.skills.values()))
+
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
         items = [item for _, step in pending.steps for item in step]
         prefix = self._context if history is None else history
-        if pending.skill is not None:
-            if prefix is self._context:
-                # Keep the Skill before this Turn's Steps so native signatures stay valid.
-                if pending.skill_replay is None:
-                    pending.skill_replay = [*prefix, pending.skill]
+        if pending.skills:
+            if history is None and pending.skill_replay is not None:
                 prefix = pending.skill_replay
             else:
-                prefix = [*prefix, pending.skill]
-        payload = assembleAPIPayload(pending.scope, self._tools, prefix, items)
+                # Preserve the prefix used to sign each Step until replacement or compaction.
+                prefix = [*prefix, *(self._adapter.user_message(item.prompt()) for item in pending.skills.values())]
+                if history is None:
+                    pending.skill_replay = prefix
+        payload = assembleAPIPayload(
+            pending.scope, self._tools, prefix, items, allowed_tools=allowed_tools(pending.skills.values()),
+        )
         context = payload["context"]
         if self._resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
@@ -710,7 +750,12 @@ class Agent(LLMClient, Generic[ContextItem]):
             messages = self._request_messages(user_input, self._mode, review=review)
             next_input = _PendingInput([], messages.copy(), "review" if review else self._mode)
             if skill is not None:
-                next_input.skill = self._adapter.user_message(skill.prompt())
+                # A slash command can arrive before its MCP dependencies are known.
+                if failure := self.skills[skill.skill.name][0].manual_error:
+                    reason = "failed"
+                    final_events.append(AgentFailed(LLMError(failure), turn_id=turn_id))
+                else:
+                    self._activate_skill(next_input, skill)
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             review_context = await self._review_context(classifier) if review else None
             if review_context is not None:
@@ -732,7 +777,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._commit_step(seq, items)
                 next_input.steps.clear()
 
-            while step < MAX_STEPS:
+            while not failure and step < MAX_STEPS:
                 response: ModelResponse[ContextItem] | None = None
                 reply_or_plan_started = False
                 try:
@@ -916,11 +961,16 @@ class Agent(LLMClient, Generic[ContextItem]):
                     break
                 if stop is not None:
                     raise stop
+                for _, loaded in paired:
+                    if isinstance(loaded, SkillLoaded):
+                        self._activate_skill(next_input, loaded.activation)
                 model_focus = "\n".join(result.focus for _, result in paired if isinstance(result, CompactionRequest))
         except asyncio.CancelledError:
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
         finally:
+            if self._mcp is not None:
+                self._mcp.limit_tools(None)
             self._active_budget = None
             if pending_usage is not None:
                 final_events.append(pending_usage)
@@ -1072,11 +1122,17 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
+        loads = sum(call.name == LoadSkillTool.name for call in calls)
         if interactive and len(calls) > 1:
+            reason = f"Call {interactive} alone, once per Step."
+        elif 0 < loads < len(calls):
+            reason = "Call load_skill separately from other tools."
+        else:
+            reason = ""
+        if reason:
             for call in calls:
                 yield batch.record(call, error_result(
-                    "exclusive_tool_batch",
-                    f"{call.name} was not run. Call {interactive} alone, once per Step.",
+                    "exclusive_tool_batch", f"{call.name} was not run. {reason}",
                 ))
             return
 

@@ -244,7 +244,7 @@ class LLMClient(ABC):
     def start_memory_updates(self, on_update: Callable[[str], None]) -> None:
         """Start automatic extraction for the application and report any failure."""
 
-    def start(self) -> None:
+    def start(self, *, on_skills_changed: Callable[[tuple[str, ...]], None] | None = None) -> None:
         """Start any background discovery once the event loop is running."""
 
     async def wait_for_mcp(self) -> None:
@@ -585,7 +585,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         classifier = purpose == "classifier"
         config = self._request_config(purpose)
-        bound = not classifier and bool(config.mcp_servers) and self._signed_prefix
+        bound = not classifier and self._signed_prefix
         try:
             content: list[ContentBlock] = []
             arguments: dict[int, _ToolArguments] = {}

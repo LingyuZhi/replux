@@ -264,6 +264,11 @@ class ToolRegistry:
     def get(self, name: str) -> RegisteredTool:
         return self._tools[name]
 
+    @property
+    def registered_names(self) -> frozenset[str]:
+        """Include tools awaiting a load request or a different mode."""
+        return frozenset(self._tools)
+
     def offered_tools(self, definitions: Iterable[ToolDefinition]) -> dict[str, RegisteredTool]:
         return {item.name: self._tools[item.name] for item in definitions}
 

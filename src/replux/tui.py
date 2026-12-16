@@ -732,7 +732,7 @@ class RepluxApp(App[None]):
     def on_mount(self) -> None:
         self.query_one("#transcript", VerticalScroll).anchor()
         self.query_one("#prompt", TextArea).focus()
-        self._agent.start()
+        self._agent.start(on_skills_changed=self._skills_changed)
         self._agent.start_memory_updates(self._memory_updated)
         if self._agent.mcp_servers:
             self._show_discovered_budget()
@@ -742,6 +742,17 @@ class RepluxApp(App[None]):
             self.notify(error, severity="warning")
         if isinstance(self.screen, MemoryMenu):
             self.screen.reload_memories()
+
+    def _skills_changed(self, warnings: tuple[str, ...]) -> None:
+        if not self.is_running:
+            return
+        if self._custom_registry is None:
+            self._commands.registry = create_command_registry(self._agent.skills)
+            if self._composer.prompt.menu.display:
+                self._composer.prompt.menu.suggest()
+        content = self.query_one("#transcript-content", Vertical)
+        for warning in warnings:
+            content.mount(Static(warning, classes="startup-warning", markup=False))
 
     @work
     async def _show_discovered_budget(self) -> None:

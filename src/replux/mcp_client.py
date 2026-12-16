@@ -129,6 +129,7 @@ class MCPClient:
             self.state = "failed"
             self.error = reason
             self.discovery_done.set()
+            self._refresh()
 
     async def run(self, registry: ToolRegistry) -> None:
         while not self.closed:
@@ -192,8 +193,8 @@ class MCPClient:
                             self._names[tool.name] += 1
                     deadline.reschedule(None)
                     self.state = "ready"
-                    self._refresh()
                     self.discovery_done.set()
+                    self._refresh()
                     await self.stop.wait()
         except* TimeoutError:
             self._failed(f"Startup timed out after {self.timeout:g}s.")
@@ -215,15 +216,19 @@ class MCPClient:
 
 
 class MCPManager:
-    def __init__(self, servers: dict[str, MCPServerConfig], root: Path, registry: ToolRegistry) -> None:
+    def __init__(
+        self, servers: dict[str, MCPServerConfig], root: Path, registry: ToolRegistry, on_discovery: Callable[[], None],
+    ) -> None:
         self._servers = servers
         self._registry = registry
+        self._on_discovery = on_discovery
         names: Counter[str] = Counter()
         self._clients = {
             name: MCPClient(name, config, root, names, self._refresh) for name, config in servers.items() if config.enabled
         }
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._loader = LoadMCPTools()
+        self._allowed_tools: set[str] | None = None
 
     def reconnect(self, name: str) -> None:
         if name not in self._servers:
@@ -258,6 +263,12 @@ class MCPManager:
             if task.done() and not task.cancelled():
                 task.result()
 
+    def limit_tools(self, allowed: set[str] | None) -> None:
+        """Keep the loader's catalog and selections within the active Turn's limits."""
+        if self._allowed_tools != allowed:
+            self._allowed_tools = allowed
+            self._refresh()
+
     def _refresh(self) -> None:
         if self._loader.tools:
             self._registry.unregister(self._loader.name)
@@ -266,11 +277,19 @@ class MCPManager:
         servers = {
             name: (client.summary, tools) for name, client in self._clients.items() if (tools := client.tools)
         }
+        if self._allowed_tools is not None:
+            servers = {
+                name: (summary, tuple(tool for tool in tools if tool.name in self._allowed_tools))
+                for name, (summary, tools) in servers.items()
+            }
         self._loader.replace_catalog(servers)
         if self._loader.tools:
             self._registry.register(self._loader)
             for tool in self._loader.tools.values():
                 self._registry.register(tool)
+        # Only a complete, unrestricted catalog can decide whether dependencies exist.
+        if self._allowed_tools is None and all(client.state != "starting" for client in self._clients.values()):
+            self._on_discovery()
 
     async def aclose(self) -> None:
         for name, task in self._tasks.items():
