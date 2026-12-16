@@ -2,7 +2,9 @@
 
 import asyncio
 from contextlib import suppress
+from dataclasses import replace
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -11,18 +13,22 @@ from textual.worker import WorkerCancelled
 
 from replux import skills
 from replux.agent import create_agent
+from replux.config import MCPServerConfig
 from replux.events import TurnFinished
 from replux.skills import ActivateSkill
 from replux.tui import RepluxApp
 from tests.support import (
     EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages,
+    thinking_events,
 )
 from tests.test_context_budget import budgets
+from tests.test_manual_compaction import OLD_REPLY, RESPONSE, SUMMARY
+from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_project_instructions import main_checkout as main_checkout
 from tests.test_run_command import command_call
 from tests.test_sessions_ui import submit
-from tests.test_tool_batch import read_call, result_pairs
+from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.tui_support import screen_text
 
 
@@ -63,9 +69,10 @@ allowed-tools: "Read Bash(git log:*)"
         assert "release" in listing and "project" in listing and "available" in listing
         assert "guide" not in listing and "loose" not in listing
         prompt = app.query_one("#prompt", TextArea)
-        prompt.text = "/skill info RE"
-        await pilot.press("tab")
-        assert prompt.text == "/skill info release"
+        for draft in ("/skill info RE", "/skill info\n  RE"):
+            prompt.text = draft
+            await pilot.press("tab")
+            assert prompt.text == "/skill info release"
         await pilot.press("enter")
         info = screen_text(app)
         assert str(package / "SKILL.md") in "".join(info.split()) and "Prepare notes: check all packages." in info
@@ -168,9 +175,13 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
     install(workspace / ".replux/skills/receipt.md", fields, body)
     install(workspace / ".agents/skills/receipt/SKILL.md", fields, "Shared fallback.")
     install(Path.home() / ".replux/skills/receipt.md", fields, "Personal fallback.")
+    earlier = reply_events(protocol, text="Earlier answer.")
+    tool = batch_events(protocol, (command_call("print", "printf receipt"),))
+    # Measure the local estimate without calibrating the prefix to fixture usage.
+    for events in (earlier, tool):
+        del (events[0]["message"] if protocol == "anthropic" else events[-1]["response"])["usage"]
     transport = RecordingTransport([
-        text_response(protocol, "Earlier answer."),
-        tool_response(protocol, command_call("print", "printf receipt")),
+        ControlledSSE(earlier), ControlledSSE(tool),
         text_response(protocol, '{"decision":"allow","reason":"Print the requested receipt."}'),
         text_response(protocol, "Printed."), text_response(protocol, "Done."),
     ])
@@ -194,6 +205,10 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
             assert budgets(json.loads(request.content))[-1][0] >= previous + 3000
         [message] = request_messages(protocol, classifier)
         assert json.loads(message["content"])["user_input"] == raw and b"Print a receipt" not in classifier.content
+        native = b"tool-signature" if protocol == "anthropic" else b"opaque-offline-data"
+        assert native in final.content
+        prefix = request_messages(protocol, first)
+        assert request_messages(protocol, final)[:len(prefix)] == prefix
         assert "Printed." in screen_text(app)
         [_, saved] = agent.session.read_turns()
         assert saved.user_input == raw and saved.reply == "Printed." and len(saved.steps) == 2
@@ -328,6 +343,10 @@ async def test_step_limit_releases_the_inline_skill(workspace: Path, protocol: s
 async def test_bad_entries_do_not_prevent_a_valid_neighbor_from_running(workspace: Path) -> None:
     local = workspace / ".replux/skills"
     install(local / "broken.md", "name: broken\ndescription: [")
+    install(local / "invalid.md", "name: invalid\ndescription: Bad flag.\nuser-invocable: !!bool maybe")
+    install(
+        local / "duplicate.md", "name: duplicate\ndescription: Conflict.\nuser-invocable: false\nuser-invocable: true",
+    )
     install(local / "missing.md", "name: missing")
     install(local / "empty.md", "name: empty\ndescription: Empty body.", body="  ")
     install(local / "docs/guide.md", "name: guide\ndescription: No entry point.")
@@ -337,10 +356,76 @@ async def test_bad_entries_do_not_prevent_a_valid_neighbor_from_running(workspac
     async with app.run_test(size=(140, 52)) as pilot:
         await submit(app, pilot, "/skill list")
         listing = screen_text(app)
-        for name in ("broken", "missing", "empty", "docs"):
+        for name in ("broken", "invalid", "duplicate", "missing", "empty", "docs"):
             assert f"{name} · error" in listing
+        assert "Duplicate field: user-invocable" in listing
         assert "description: Field required" in listing and "Markdown body" in listing
         assert "docs/SKILL.md" in listing and "guide ·" not in listing
         await submit(app, pilot, "/valid files")
         [request] = transport.requests
         assert b"Check files." in request.content and "Checked." in screen_text(app)
+
+
+async def test_plan_skill_does_not_replay_thinking_bound_to_work_tools(workspace: Path) -> None:
+    install(workspace / ".replux/skills/inspect.md", "name: inspect\ndescription: Inspect a note.", "Read this note.")
+    Path("note").write_text("Evidence.")
+    config = replace(
+        provider_config(), model="claude-opus-5-5",
+        mcp_servers={"docs": MCPServerConfig(command="docs", enabled=False)},
+    )
+    transport = RecordingTransport([
+        ControlledSSE(thinking_events()), tool_response("anthropic", read_call("read", "note")),
+        text_response("anthropic", "Found it."), text_response("anthropic", "Next."),
+    ])
+    app = RepluxApp(create_agent(config, transport=transport), model="test")
+    async with app.run_test() as pilot:
+        await submit(app, pilot, "Remember this.")
+        await submit(app, pilot, "/plan")
+        await submit(app, pilot, "/inspect")
+        await submit(app, pilot, "Continue.")
+        _, first, final, next_turn = transport.requests
+        for request in (first, final, next_turn):
+            assert b"opaque-signature" not in request.content and b"opaque-redacted" not in request.content
+        assert b"tool-signature" in final.content and b"tool-signature" not in next_turn.content
+        assert b"Read this note." not in next_turn.content and b"Evidence." in next_turn.content
+
+
+async def test_unreadable_skill_directory_leaves_other_sources_usable(workspace: Path) -> None:
+    shared = workspace / ".agents/skills"
+    shared.mkdir(parents=True)
+    install(workspace / ".replux/skills/check.md", "name: check\ndescription: Check notes.")
+    transport = RecordingTransport(text_response("anthropic", "Done."))
+    shared.chmod(0)
+    try:
+        if os.access(shared, os.R_OK):
+            pytest.skip("The current user can read directories with mode 000.")
+        app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
+        async with app.run_test(size=(110, 32)) as pilot:
+            screen = screen_text(app)
+            assert ".agents/skills" in screen and "Permission denied" in screen
+            await submit(app, pilot, "/check")
+            assert "Done." in screen_text(app) and len(transport.requests) == 1
+    finally:
+        shared.chmod(0o755)
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_compaction_replaces_the_prefix_and_keeps_one_copy_of_the_active_skill(
+    workspace: Path, protocol: str,
+) -> None:
+    install(workspace / ".replux/skills/trace.md", "name: trace\ndescription: Trace calls.", "Trace every caller.")
+    transport = RecordingTransport([
+        text_response(protocol, OLD_REPLY),
+        tool_response(protocol, call("shrink", "compact_context", focus="Preserve the API.")),
+        text_response(protocol, RESPONSE), text_response(protocol, "Traced."), text_response(protocol, "Next."),
+    ])
+    app = RepluxApp(create_agent(provider_config(protocol), transport=transport), model="test")
+    async with app.run_test() as pilot:
+        await submit(app, pilot, "Check the API.")
+        await submit(app, pilot, "/trace")
+        await submit(app, pilot, "What changed?")
+        _, first, summary, resumed, follow_up = transport.requests
+        assert b"Trace every caller." in first.content and b"Trace every caller." not in summary.content
+        assert request_messages(protocol, resumed)[1]["content"] == SUMMARY
+        assert resumed.content.count(b"Trace every caller.") == 1 and OLD_REPLY.encode() not in resumed.content
+        assert b"Trace every caller." not in follow_up.content and b"Traced." in follow_up.content

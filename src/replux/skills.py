@@ -91,14 +91,35 @@ class ActivateSkill:
         )
 
 
+def _frontmatter(text: str) -> dict[str, object]:
+    loader = yaml.SafeLoader(text)
+    try:
+        node = loader.get_single_node()
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError("Expected a frontmatter mapping.")
+        fields: dict[str, object] = {}
+        for key, value in node.value:
+            if not isinstance(key, yaml.ScalarNode):
+                raise ValueError("Expected a field name.")
+            if key.value in fields:
+                raise ValueError(f"Duplicate field: {key.value}.")
+            try:
+                fields[key.value] = loader.construct_object(value, deep=True)
+            except (KeyError, IndexError, ValueError) as error:
+                raise ValueError(f"{key.value}: invalid YAML value.") from error
+        return fields
+    finally:
+        loader.dispose()
+
+
 def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
     try:
         text = path.read_text(encoding="utf-8")
         header = re.match(r"---[ \t]*\n(.*?)^---[ \t]*(?:\n|$)", text, re.MULTILINE | re.DOTALL)
         if header is None:
             raise ValueError("Expected YAML frontmatter between --- lines.")
-        fields = yaml.safe_load(header[1])
-        if isinstance(fields, dict) and "context" in fields:
+        fields = _frontmatter(header[1])
+        if "context" in fields:
             if fields["context"] != "fork":
                 raise ValueError("context must be 'fork'.")
             fields.setdefault("mode", "fork")
@@ -136,17 +157,26 @@ def _locations(directory: Path, worktree: Path) -> Iterator[tuple[str, Path, boo
     yield "built-in", BUILTIN_SKILLS, True
 
 
-def discover_skills(directory: Path, worktree: Path) -> SkillCatalog:
+def discover_skills(directory: Path, worktree: Path) -> tuple[SkillCatalog, tuple[str, ...]]:
     catalog: dict[str, list[SkillEntry]] = {}
+    warnings: list[str] = []
     for source, root, single_files in _locations(directory, worktree):
-        if not root.is_dir():
+        try:
+            paths = sorted(root.iterdir())
+        except FileNotFoundError:
             continue
-        for path in sorted(root.iterdir()):
+        except OSError as error:
+            warnings.append(f"Cannot scan Skills in {root}\n{error.strerror}")
+            continue
+        for path in paths:
             if path.is_dir():
                 name, entry = path.name, path / "SKILL.md"
             elif single_files and path.suffix == ".md":
                 name, entry = path.stem, path
             else:
                 continue
-            catalog.setdefault(name.casefold(), []).append(_read_skill(source, entry, name))
-    return catalog
+            definition = _read_skill(source, entry, name)
+            catalog.setdefault(name.casefold(), []).append(definition)
+            if definition.error:
+                warnings.append(definition.diagnostic)
+    return catalog, tuple(warnings)

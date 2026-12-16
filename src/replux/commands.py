@@ -330,17 +330,21 @@ def _mcp(context: CommandContext) -> CommandResult:
     return CommandResult("\n".join(lines))
 
 
+def _skill_parts(arguments: str) -> list[str]:
+    return re.split(r"\s+", arguments.casefold().lstrip())
+
+
 def _skill_candidates(context: CommandContext) -> ArgumentCandidates:
-    action, space, name = context.input.arguments.partition(" ")
-    if not space:
-        return ArgumentCandidates(action, ("list", "info"), needs_more=True)
-    if action.casefold() == "info":
-        return ArgumentCandidates(name.lstrip(), tuple(context.agent.skills), preceding="info ")
+    parts = _skill_parts(context.input.arguments)
+    if len(parts) == 1:
+        return ArgumentCandidates(parts[0], ("list", "info"), needs_more=True)
+    if len(parts) == 2 and parts[0] == "info":
+        return ArgumentCandidates(parts[1], tuple(context.agent.skills), preceding="info ")
     return ArgumentCandidates("", ())
 
 
 def _skill(context: CommandContext) -> CommandResult:
-    parts = context.input.arguments.casefold().split()
+    parts = _skill_parts(context.input.arguments.rstrip())
     catalog = context.agent.skills
     if parts == ["list"]:
         names = list(catalog)

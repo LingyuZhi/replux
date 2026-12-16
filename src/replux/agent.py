@@ -89,6 +89,7 @@ class _PendingInput(Generic[ContextItem]):
     messages: list[ContextItem]
     scope: ToolScope
     skill: ContextItem | None = None
+    skill_replay: list[ContextItem] | None = None
 
 
 @dataclass
@@ -171,10 +172,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
-        self.skills = discover_skills(root, project_root)
-        self.startup_warnings += tuple(
-            entry.diagnostic for entries in self.skills.values() for entry in entries if entry.error
-        )
+        self.skills, skill_warnings = discover_skills(root, project_root)
+        self.startup_warnings += skill_warnings
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
@@ -468,6 +467,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._step_starts = starts
         self._retained_step_count = len(starts)
         pending.steps[:] = replay
+        pending.skill_replay = None
         self._adapter.reset_replay()
         return CompactionFinished("completed", before_tokens=before.input_tokens, after_tokens=after.input_tokens)
 
@@ -642,9 +642,16 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
         items = [item for _, step in pending.steps for item in step]
-        payload = assembleAPIPayload(
-            pending.scope, self._tools, self._context if history is None else history, items,
-        )
+        prefix = self._context if history is None else history
+        if pending.skill is not None:
+            if prefix is self._context:
+                # Keep the Skill before this Turn's Steps so native signatures stay valid.
+                if pending.skill_replay is None:
+                    pending.skill_replay = [*prefix, pending.skill]
+                prefix = pending.skill_replay
+            else:
+                prefix = [*prefix, pending.skill]
+        payload = assembleAPIPayload(pending.scope, self._tools, prefix, items)
         context = payload["context"]
         if self._resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
@@ -653,8 +660,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                 "Verify the files, dependencies and repository state before continuing. "
                 "They may have changed.</system-reminder>"
             ))
-        if pending.skill is not None:
-            context.append(pending.skill)
         feedback_at = len(context)
         context.extend(pending.messages)
         budget = self._adapter.context_budget(
@@ -721,6 +726,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._latest_request = _PinnedMessages(next_input.steps[0][0], messages, user_input)
                     committed = True
                 for seq, items in next_input.steps:
+                    if next_input.skill_replay is not None:
+                        next_input.skill_replay.extend(items)
+                        items = self._adapter.after_prefix_change(items)
                     self._commit_step(seq, items)
                 next_input.steps.clear()
 
@@ -818,8 +826,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 # Rejected decisions consume a Step but add no messages or budget feedback.
                 current = payload["context"][-1 - len(next_input.messages):]
                 next_input.messages.clear()
-                if reminded or next_input.skill is not None:
-                    # Temporary instructions are outside the replayed Step.
+                if reminded:
+                    # The next request omits the reminder that preceded this response.
                     current.extend(self._adapter.after_prefix_change(list(response.context_items)))
                     self._adapter.reset_replay()
                 else:
