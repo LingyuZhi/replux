@@ -45,6 +45,7 @@ from replux.reply import PlanHeading, ReplyMessage
 from replux.session_history import Recovery
 from replux.session_menu import Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
+from replux.skills import ActivateSkill
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
 
 
@@ -171,7 +172,7 @@ class CommandPanel(ModalScreen[None]):
         border: round #c6b8eb; background: $surface; padding: 0 1;
     }
     CommandPanel .heading { text-style: bold; color: #c6b8eb; }
-    CommandPanel VerticalScroll { height: auto; max-height: 70vh; scrollbar-size: 1 1; }
+    CommandPanel VerticalScroll { height: auto; max-height: 75vh; scrollbar-size: 1 1; }
     CommandPanel .hint { color: $text-muted; }
     """
 
@@ -650,7 +651,7 @@ class RepluxApp(App[None]):
     #startup-info Static { height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #startup-model, #startup-directory { color: $text-muted; }
     #startup-guide { margin-top: 1; color: #c6b8eb; }
-    .startup-warning { height: 1; color: $warning; text-wrap: nowrap; text-overflow: ellipsis; }
+    .startup-warning { height: auto; color: $warning; }
     .message { height: auto; margin-top: 1; color: $foreground; }
     .message-marker { width: 2; height: 1; }
     .with-plan { layout: vertical; }
@@ -700,7 +701,8 @@ class RepluxApp(App[None]):
     def __init__(self, agent: LLMClient, *, model: str, registry: CommandRegistry | None = None) -> None:
         super().__init__()
         self._agent = agent
-        self._commands = CommandDispatcher(registry or create_command_registry(), self, agent)
+        self._custom_registry = registry
+        self._commands = CommandDispatcher(registry or create_command_registry(agent.skills), self, agent)
         self.model = model
         self._composer = Composer(self._commands, model)
         self._generating = False
@@ -966,6 +968,8 @@ class RepluxApp(App[None]):
         await self._show_session(turns)
 
     async def _show_session(self, turns: list[SavedTurn]) -> None:
+        if self._custom_registry is None:
+            self._commands.registry = create_command_registry(self._agent.skills)
         self._composer.update_modes()
         self._composer.update_budget(self._composer.prompt.text)
         content = self.query_one("#transcript-content", Vertical)
@@ -1017,7 +1021,7 @@ class RepluxApp(App[None]):
     @work(name="request", description="Show Agent activity")
     async def _run_request(self, text: str, draft: str, *, kind: TaskKind) -> None:
         operation = self._show_compaction(text) if kind == "compact" else self._show_reply(
-            text, draft, review=kind == "review",
+            text, draft, kind=kind,
         )
         task = self._activity_task = asyncio.create_task(operation)
         try:
@@ -1084,7 +1088,7 @@ class RepluxApp(App[None]):
                 Static(message, classes="turn-outcome", markup=False),
             )
 
-    async def _show_reply(self, user_input: str, draft: str, *, review: bool) -> None:
+    async def _show_reply(self, user_input: str, draft: str, *, kind: TaskKind) -> None:
         transcript = self.query_one("#transcript-content", Vertical)
         user = UserMessage(user_input)
         reply: ReplyMessage | None = None
@@ -1232,7 +1236,8 @@ class RepluxApp(App[None]):
             if self._cancelling:
                 raise asyncio.CancelledError
             try:
-                events = self._agent.stream_reply(user_input, review=review)
+                skill = kind if isinstance(kind, ActivateSkill) else None
+                events = self._agent.stream_reply(user_input, review=kind == "review", skill=skill)
             except SessionChanged as error:
                 await user.remove()
                 self.query_one("#prompt", TextArea).load_text(draft)

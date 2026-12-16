@@ -48,6 +48,7 @@ from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session, SessionChanged
+from replux.skills import ActivateSkill, discover_skills
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -87,6 +88,7 @@ class _PendingInput(Generic[ContextItem]):
     steps: list[tuple[int, list[ContextItem]]]
     messages: list[ContextItem]
     scope: ToolScope
+    skill: ContextItem | None = None
 
 
 @dataclass
@@ -169,6 +171,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
         instructions, self.startup_warnings = load_instructions(root, project_root)
+        self.skills = discover_skills(root, project_root)
+        self.startup_warnings += tuple(
+            entry.diagnostic for entries in self.skills.values() for entry in entries if entry.error
+        )
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
@@ -375,12 +381,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self.session.meta.pinned_plan_turn is None:
             self._pinned_plan = None
 
-    def stream_reply(self, user_input: str, *, review: bool = False) -> TurnEvents:
+    def stream_reply(
+        self, user_input: str, *, review: bool = False, skill: ActivateSkill | None = None,
+    ) -> TurnEvents:
         self.start()
         self._refresh_session()
         self._turn_id += 1
         final_events: deque[AgentEvent] = deque()
-        events = self._reply_events(user_input, self._turn_id, final_events, review=review)
+        events = self._reply_events(user_input, self._turn_id, final_events, review=review, skill=skill)
         self._active_stream = TurnEvents(events, final_events=final_events)
         self._streams.add(self._active_stream)
         return self._active_stream
@@ -645,6 +653,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 "Verify the files, dependencies and repository state before continuing. "
                 "They may have changed.</system-reminder>"
             ))
+        if pending.skill is not None:
+            context.append(pending.skill)
         feedback_at = len(context)
         context.extend(pending.messages)
         budget = self._adapter.context_budget(
@@ -667,6 +677,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _reply_events(
         self, user_input: str, turn_id: int, final_events: deque[AgentEvent], *, review: bool,
+        skill: ActivateSkill | None,
     ) -> AsyncGenerator[AgentEvent, None]:
         step = 0
         recovery_step: int | None = None
@@ -693,6 +704,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     yield MCPWaitChanged(False, turn_id=turn_id)
             messages = self._request_messages(user_input, self._mode, review=review)
             next_input = _PendingInput([], messages.copy(), "review" if review else self._mode)
+            if skill is not None:
+                next_input.skill = self._adapter.user_message(skill.prompt())
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             review_context = await self._review_context(classifier) if review else None
             if review_context is not None:
@@ -805,8 +818,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 # Rejected decisions consume a Step but add no messages or budget feedback.
                 current = payload["context"][-1 - len(next_input.messages):]
                 next_input.messages.clear()
-                if reminded:
-                    # The next request omits the reminder that preceded this response.
+                if reminded or next_input.skill is not None:
+                    # Temporary instructions are outside the replayed Step.
                     current.extend(self._adapter.after_prefix_change(list(response.context_items)))
                     self._adapter.reset_replay()
                 else:

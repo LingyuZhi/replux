@@ -9,9 +9,10 @@ from typing import Literal, Protocol
 from replux.environment import current_git_branch
 from replux.llm import AgentMode, LLMClient
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
+from replux.skills import ActivateSkill, SkillCatalog
 
 
-TaskKind = Literal["reply", "review", "compact"]
+TaskKind = Literal["reply", "review", "compact"] | ActivateSkill
 
 
 @dataclass(frozen=True)
@@ -329,7 +330,71 @@ def _mcp(context: CommandContext) -> CommandResult:
     return CommandResult("\n".join(lines))
 
 
-def create_command_registry() -> CommandRegistry:
+def _skill_candidates(context: CommandContext) -> ArgumentCandidates:
+    action, space, name = context.input.arguments.partition(" ")
+    if not space:
+        return ArgumentCandidates(action, ("list", "info"), needs_more=True)
+    if action.casefold() == "info":
+        return ArgumentCandidates(name.lstrip(), tuple(context.agent.skills), preceding="info ")
+    return ArgumentCandidates("", ())
+
+
+def _skill(context: CommandContext) -> CommandResult:
+    parts = context.input.arguments.casefold().split()
+    catalog = context.agent.skills
+    if parts == ["list"]:
+        names = list(catalog)
+    elif len(parts) == 2 and parts[0] == "info":
+        names = parts[1:]
+        if names[0] not in catalog:
+            return CommandResult(f"Unknown Skill: {names[0]}", keep_draft=True)
+    else:
+        raise InvalidArguments
+    lines = []
+    for name in names:
+        for index, entry in enumerate(catalog[name]):
+            skill = entry.skill
+            status = "shadowed" if index else "available"
+            if entry.error:
+                status = ("shadowed · " if index else "") + f"error: {entry.error}"
+            elif not index and skill is not None:
+                command = context.registry.get(name)
+                if command and command.handler is not _invoke_skill:
+                    status = f"shadowed by /{command.name}"
+                elif skill.manual_restriction:
+                    status = f"manual invocation disabled ({skill.manual_restriction})"
+            lines.append(f"{name} · {status} · {entry.source} · {entry.path}")
+            if skill is None:
+                continue
+            lines.append(
+                f"  user-invocable: {str(skill.user_invocable).lower()} · "
+                f"disable-model-invocation: {str(skill.disable_model_invocation).lower()}"
+            )
+            if parts[0] == "info":
+                tools = "unrestricted"
+                if "allowed_tools" in skill.model_fields_set:
+                    tools = f"[{', '.join(skill.allowed_tools)}]"
+                lines.extend((
+                    f"  {skill.description}",
+                    f"  mode: {skill.mode} · scope: {skill.scope} · model: {skill.model} · history: {skill.history}",
+                    f"  allowedTools: {tools}",
+                    f"  allowed-tools: {skill.external_tools or 'none'} (no permissions granted)",
+                ))
+    return CommandResult("\n".join(lines) or "No Skills found.")
+
+
+def _invoke_skill(context: CommandContext) -> None:
+    command = context.input
+    entry = context.agent.skills[command.name.casefold()][0]
+    if reason := entry.manual_error:
+        context.ui.show_result(CommandResult(reason, keep_draft=True))
+        return
+    # Only the first separator belongs to the command. Keep any indentation after it.
+    arguments = command.raw[len(command.name) + 2:]
+    context.ui.submit_task(command.raw, kind=ActivateSkill(entry, arguments))
+
+
+def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegistry:
     registry = CommandRegistry()
     registry.register(Command(
         name="help", aliases=("h",), description="Show commands and keyboard shortcuts.", usage="/help",
@@ -386,4 +451,18 @@ def create_command_registry() -> CommandRegistry:
         name="exit", aliases=("quit",), description="Exit Replux.", usage="/exit",
         type="local.ui", handler=lambda ctx: ctx.ui.exit(),
     ))
+    registry.register(Command(
+        name="skill", description="List Skills or inspect a definition.", usage="/skill list | info <name>",
+        argument_hint="Use /skill info <name> to check sources and settings.", candidates=_skill_candidates,
+        type="local", handler=_skill,
+    ))
+    for name, entries in (skills or {}).items():
+        if registry.get(name):
+            continue
+        skill = entries[0].skill
+        registry.register(Command(
+            name=name, description=skill.description if skill else "", usage=f"/{name} [arguments]",
+            argument_hint="Add arguments for this Skill.", type="prompt", handler=_invoke_skill,
+            hidden=bool(entries[0].manual_error),
+        ))
     return registry

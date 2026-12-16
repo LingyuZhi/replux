@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
     from replux.memories import ExtractionResult
     from replux.sessions import SavedTurn, Session
+    from replux.skills import ActivateSkill, SkillCatalog
 
 
 StreamEvent = AgentEvent
@@ -229,6 +230,7 @@ async def _protect_response_cleanup(response: httpx.Response) -> None:
 
 class LLMClient(ABC):
     startup_warnings: tuple[str, ...] = ()
+    skills: "SkillCatalog" = {}
     session: "Session"
 
     def switch_session(self, session_id: str | None = None) -> list["SavedTurn"]:
@@ -294,7 +296,9 @@ class LLMClient(ABC):
         """Whether another Turn may start; cleanup counts as active work."""
 
     @abstractmethod
-    def stream_reply(self, user_input: str, *, review: bool = False) -> ReplyStream:
+    def stream_reply(
+        self, user_input: str, *, review: bool = False, skill: "ActivateSkill | None" = None,
+    ) -> ReplyStream:
         """Yield located Turn events, reporting known failures before a failed terminal event.
 
         A workspace review restricts just this Turn to read-only tools.
