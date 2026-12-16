@@ -35,8 +35,6 @@ class Skill(BaseModel):
     def execution_restriction(self) -> str:
         if self.mode == "fork":
             return "fork execution is unavailable"
-        if self.scope != "turn":
-            return "only scope: turn is supported"
         if "model" in self.model_fields_set:
             return "model selection is unavailable"
         return ""
@@ -51,6 +49,7 @@ class SkillEntry:
     source: str
     path: Path
     skill: Skill | None
+    expected_name: str
     body: str = ""
     error: str = ""
     allow_implicit_invocation: bool = True
@@ -99,9 +98,10 @@ class ActivateSkill:
             body = body.replace("$ARGUMENTS", self.arguments)
         elif self.arguments:
             body += f"\n\nTask arguments:\n{self.arguments}"
+        duration = "until deactivated" if self.skill.scope == "session" else "for this Turn"
         return (
             f"Active Skill: {self.skill.name}\nSource: {self.entry.path}\n"
-            "Follow these instructions for this Turn within the current mode, permissions and user request.\n\n"
+            f"Follow these instructions {duration} within the current mode, permissions and user request.\n\n"
             f"{body}"
         )
 
@@ -168,15 +168,17 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         body = text[header.end():]
         if not body.strip():
             raise ValueError("Expected a Markdown body.")
-        return SkillEntry(source, path, skill, body, allow_implicit_invocation=_allows_implicit_invocation(path))
+        return SkillEntry(
+            source, path, skill, name, body, allow_implicit_invocation=_allows_implicit_invocation(path),
+        )
     except ValidationError as error:
         issue = error.errors(include_input=False)[0]
         field = ".".join(map(str, issue["loc"])) or "frontmatter"
-        return SkillEntry(source, path, None, error=f"{field}: {issue['msg']}")
+        return SkillEntry(source, path, None, name, error=f"{field}: {issue['msg']}")
     except OSError as error:
-        return SkillEntry(source, path, None, error=error.strerror or str(error))
+        return SkillEntry(source, path, None, name, error=error.strerror or str(error))
     except (ValueError, yaml.YAMLError) as error:
-        return SkillEntry(source, path, None, error=str(error))
+        return SkillEntry(source, path, None, name, error=str(error))
 
 
 def _locations(directory: Path, worktree: Path) -> Iterator[tuple[str, Path, bool]]:
@@ -221,6 +223,28 @@ def discover_skills(directory: Path, worktree: Path) -> tuple[SkillCatalog, tupl
     return catalog, tuple(warnings)
 
 
+def check_skill_entry(
+    entry: SkillEntry, registered: frozenset[str], *, discovering_mcp: bool,
+) -> SkillEntry:
+    if entry.skill is None:
+        return entry
+    missing = [
+        tool for tool in entry.skill.allowed_tools if tool not in registered
+        and not (discovering_mcp and (tool == "load_mcp_tools" or tool.startswith("mcp__")))
+    ]
+    if missing:
+        return replace(entry, skill=None, error=f"allowedTools: unknown tool(s): {', '.join(missing)}.")
+    return entry
+
+
+def reload_skill(
+    entry: SkillEntry, registered: frozenset[str], *, discovering_mcp: bool,
+) -> SkillEntry:
+    return check_skill_entry(
+        _read_skill(entry.source, entry.path, entry.expected_name), registered, discovering_mcp=discovering_mcp,
+    )
+
+
 def check_skill_tools(
     catalog: SkillCatalog, registered: frozenset[str], *, discovering_mcp: bool,
 ) -> tuple[SkillCatalog, tuple[str, ...]]:
@@ -230,14 +254,9 @@ def check_skill_tools(
     for name, entries in catalog.items():
         definitions = []
         for entry in entries:
-            if entry.skill is not None:
-                missing = [
-                    tool for tool in entry.skill.allowed_tools if tool not in registered
-                    and not (discovering_mcp and (tool == "load_mcp_tools" or tool.startswith("mcp__")))
-                ]
-                if missing:
-                    entry = replace(entry, skill=None, error=f"allowedTools: unknown tool(s): {', '.join(missing)}.")
-                    warnings.append(entry.diagnostic)
-            definitions.append(entry)
+            updated = check_skill_entry(entry, registered, discovering_mcp=discovering_mcp)
+            if updated is not entry:
+                warnings.append(updated.diagnostic)
+            definitions.append(updated)
         checked[name] = definitions
     return checked, tuple(warnings)

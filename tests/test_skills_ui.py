@@ -270,7 +270,6 @@ async def test_user_files_override_shared_and_built_in_packages(
     ("context: fork\nhistory: summary", "mode: fork"),
     ("mode: fork", "mode: fork"),
     ("model: custom", "model: custom"),
-    ("scope: session", "scope: session"),
 ])
 async def test_declared_execution_settings_are_visible_and_never_silently_ignored(
     workspace: Path, setting: str, expected: str,

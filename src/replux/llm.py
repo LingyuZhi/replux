@@ -36,7 +36,7 @@ if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
     from replux.memories import ExtractionResult
     from replux.sessions import SavedTurn, Session
-    from replux.skills import ActivateSkill, SkillCatalog
+    from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
 
 
 StreamEvent = AgentEvent
@@ -243,6 +243,24 @@ class LLMClient(ABC):
 
     def start_memory_updates(self, on_update: Callable[[str], None]) -> None:
         """Start automatic extraction for the application and report any failure."""
+
+    @property
+    def active_skills(self) -> Mapping[str, "ActivateSkill"]:
+        """Skills currently active in this open Conversation."""
+        return {}
+
+    def resolve_skill(self, name: str) -> "SkillEntry | None":
+        """Re-read the owning Skill definition from disk before invoking it."""
+        entries = self.skills.get(name.casefold())
+        return entries[0] if entries else None
+
+    def reload_skills(self) -> tuple[str, ...]:
+        """Rescan Skill definitions from disk while idle and return diagnostics."""
+        raise NotImplementedError
+
+    def deactivate_skill(self, name: str) -> bool:
+        """Stop retaining one active cross-Turn Skill while idle."""
+        return False
 
     def start(self, *, on_skills_changed: Callable[[tuple[str, ...]], None] | None = None) -> None:
         """Start any background discovery once the event loop is running."""

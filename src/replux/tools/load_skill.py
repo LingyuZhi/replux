@@ -1,10 +1,11 @@
 """Select a Skill for the current Turn without copying its instructions into history."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from pydantic import Field
 
-from replux.skills import ActivateSkill, SkillCatalog
+from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
 from replux.tools.base import Tool, ToolParams, ToolResult, error_result
 
 
@@ -23,8 +24,9 @@ class LoadSkillTool(Tool[LoadSkillParams]):
     category = "read"
     params_model = LoadSkillParams
 
-    def __init__(self, catalog: SkillCatalog) -> None:
+    def __init__(self, catalog: SkillCatalog, resolve: Callable[[SkillEntry], SkillEntry]) -> None:
         self.catalog = catalog
+        self._resolve = resolve
         summaries = [
             f"- {skill.name}: {skill.description}" for entries in catalog.values()
             if (skill := entries[0].skill) is not None and not entries[0].model_error
@@ -40,7 +42,7 @@ class LoadSkillTool(Tool[LoadSkillParams]):
         entries = self.catalog.get(params.name)
         if not entries:
             return error_result("unknown_skill", f"Unknown Skill: {params.name}.")
-        entry = entries[0]
+        entry = self._resolve(entries[0])
         if entry.skill is None:
             return error_result("invalid_skill", entry.diagnostic)
         if reason := entry.model_error:

@@ -750,6 +750,8 @@ class RepluxApp(App[None]):
             self._commands.registry = create_command_registry(self._agent.skills)
             if self._composer.prompt.menu.display:
                 self._composer.prompt.menu.suggest()
+        if not self._generating:
+            self._composer.update_budget(self._composer.prompt.text)
         content = self.query_one("#transcript-content", Vertical)
         for warning in warnings:
             content.mount(Static(warning, classes="startup-warning", markup=False))

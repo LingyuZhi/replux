@@ -263,13 +263,19 @@ class MCPManager:
             if task.done() and not task.cancelled():
                 task.result()
 
+    @property
+    def discovered_names(self) -> frozenset[str]:
+        """All discovered MCP tool names, even while an active Skill narrows the visible catalog."""
+        tools = {tool.name for client in self._clients.values() for tool in client.tools}
+        return frozenset(tools | {self._loader.name}) if tools else frozenset()
+
     def limit_tools(self, allowed: set[str] | None) -> None:
         """Keep the loader's catalog and selections within the active Turn's limits."""
         if self._allowed_tools != allowed:
             self._allowed_tools = allowed
-            self._refresh()
+            self._refresh(notify=False)
 
-    def _refresh(self) -> None:
+    def _refresh(self, *, notify: bool = True) -> None:
         if self._loader.tools:
             self._registry.unregister(self._loader.name)
             for tool in self._loader.tools.values():
@@ -287,8 +293,7 @@ class MCPManager:
             self._registry.register(self._loader)
             for tool in self._loader.tools.values():
                 self._registry.register(tool)
-        # Only a complete, unrestricted catalog can decide whether dependencies exist.
-        if self._allowed_tools is None and all(client.state != "starting" for client in self._clients.values()):
+        if notify and all(client.state != "starting" for client in self._clients.values()):
             self._on_discovery()
 
     async def aclose(self) -> None:

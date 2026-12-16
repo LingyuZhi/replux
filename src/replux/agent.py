@@ -2,7 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, aclosing
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
@@ -10,6 +10,7 @@ import json
 from pathlib import Path
 import secrets
 import time
+from types import MappingProxyType
 from typing import Generic, TYPE_CHECKING
 from weakref import WeakSet
 
@@ -49,7 +50,9 @@ from replux.tools.request_user_input import UserInput
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session, SessionChanged
-from replux.skills import ActivateSkill, allowed_tools, check_skill_tools, discover_skills
+from replux.skills import (
+    ActivateSkill, SkillEntry, allowed_tools, check_skill_entry, check_skill_tools, discover_skills, reload_skill,
+)
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
@@ -167,6 +170,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         else:
             mode, checker = DEFAULT_PERMISSION_MODE, self._permission_source
         project_root, project, environment = session_environment(root)
+        self._project_root = project_root
         session = Session.start(root, project, adapter.protocol, adapter.model, session_id)
         if self._memory_updates is not None and self.session.path != session.path:
             self._memory_updates.pending.put_nowait(self.session)
@@ -174,8 +178,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._resuming = session_id is not None
         self._resume_reminder = self.session.resume_gap
         instructions, self._session_warnings = load_instructions(root, project_root)
-        self._scanned_skills, skill_warnings = discover_skills(root, project_root)
-        self._session_warnings += skill_warnings
+        self._scanned_skills, self._skill_discovery_warnings = discover_skills(root, project_root)
+        self._active_skills: dict[str, ActivateSkill] = {}
+        self._sync_mcp_limits()
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
@@ -370,32 +375,70 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def start(self, *, on_skills_changed: Callable[[tuple[str, ...]], None] | None = None) -> None:
         self._require_idle("A reply is already in progress.")
+        if on_skills_changed is not None:
+            self._on_skills_changed = on_skills_changed
         if self._mcp is not None:
-            if on_skills_changed is not None:
-                self._on_skills_changed = on_skills_changed
             self._mcp.start()
+
+    @property
+    def active_skills(self) -> Mapping[str, ActivateSkill]:
+        return MappingProxyType(self._active_skills)
+
+    def _sync_mcp_limits(self) -> None:
+        if self._mcp is not None:
+            self._mcp.limit_tools(allowed_tools(self._active_skills.values()))
+
+    def deactivate_skill(self, name: str) -> bool:
+        self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
+        if self._active_skills.pop(name.casefold(), None) is None:
+            return False
+        self._sync_mcp_limits()
+        if self._on_skills_changed is not None:
+            self._on_skills_changed(())
+        return True
 
     def _mcp_discovered(self) -> None:
         if self._scanned_skills:
             self._register_skills()
 
-    def _register_skills(self, *, new_session: bool = False) -> None:
+    def _known_tool_names(self) -> frozenset[str]:
+        mcp = self._mcp.discovered_names if self._mcp is not None else frozenset()
+        return self._tools.registered_names | {LoadSkillTool.name} | mcp
+
+    def _reload_entry(self, entry: SkillEntry) -> SkillEntry:
+        return reload_skill(
+            entry, self._known_tool_names(),
+            discovering_mcp=self._mcp is not None and self._mcp.discovering,
+        )
+
+    def resolve_skill(self, name: str) -> SkillEntry | None:
+        entries = self.skills.get(name.casefold())
+        return self._reload_entry(entries[0]) if entries else None
+
+    def reload_skills(self) -> tuple[str, ...]:
+        self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
+        self._scanned_skills, self._skill_discovery_warnings = discover_skills(self._root, self._project_root)
+        return self._register_skills(reloaded=True)
+
+    def _register_skills(self, *, new_session: bool = False, reloaded: bool = False) -> tuple[str, ...]:
         catalog, warnings = check_skill_tools(
-            self._scanned_skills, self._tools.registered_names | {LoadSkillTool.name},
+            self._scanned_skills, self._known_tool_names(),
             discovering_mcp=self._mcp is not None and self._mcp.discovering,
         )
         previous = self.startup_warnings
-        self.startup_warnings = self._session_warnings + warnings
-        # Within a session only missing dependencies can change the scanned definitions.
-        if not new_session and previous == self.startup_warnings:
-            return
-        if self.skills:
+        all_warnings = self._skill_discovery_warnings + warnings
+        self.startup_warnings = self._session_warnings + all_warnings
+        if not new_session and not reloaded and catalog == self.skills:
+            return all_warnings
+        if LoadSkillTool.name in self._tools.registered_names:
             self._tools.unregister(LoadSkillTool.name)
         self.skills = catalog
         if self.skills:
-            self._tools.register(LoadSkillTool(self.skills))
+            self._tools.register(LoadSkillTool(self.skills, self._reload_entry))
         if not new_session and self._on_skills_changed is not None:
-            self._on_skills_changed(tuple(warning for warning in warnings if warning not in previous))
+            added = () if reloaded else tuple(warning for warning in warnings if warning not in previous)
+            self._on_skills_changed(added)
+        return all_warnings
 
     async def wait_for_mcp(self) -> None:
         if self._mcp is not None:
@@ -531,7 +574,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             else:
                 started = CompactionStarted(source, turn_id=turn_id, step=step)
                 yield started
-                next_input = pending or _PendingInput([], self._request_messages("", self._mode), self._mode)
+                next_input = pending or _PendingInput(
+                    [], self._request_messages("", self._mode), self._mode, skills=dict(self._active_skills),
+                )
                 usage, result = await self._summarize(
                     focus or "", "" if self._compaction_paused else model_focus, next_input, recent, started,
                 )
@@ -673,8 +718,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         elif pending.skill_replay is not None:
             pending.skill_replay.append(self._adapter.user_message(activation.prompt()))
         pending.skills[name] = activation
-        if self._mcp is not None:
-            self._mcp.limit_tools(allowed_tools(pending.skills.values()))
+        self._active_skills[name] = activation
+        self._sync_mcp_limits()
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
@@ -711,7 +756,9 @@ class Agent(LLMClient, Generic[ContextItem]):
     def context_budget(self, draft: str = "") -> ContextBudget:
         if self._active_budget is not None:
             return self._active_budget
-        return self._step_input(_PendingInput([], self._request_messages(draft, self._mode), self._mode))[1]
+        return self._step_input(_PendingInput(
+            [], self._request_messages(draft, self._mode), self._mode, skills=dict(self._active_skills),
+        ))[1]
 
     async def wait_idle(self) -> None:
         stream = self._active_stream
@@ -748,14 +795,17 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if waiting:
                     yield MCPWaitChanged(False, turn_id=turn_id)
             messages = self._request_messages(user_input, self._mode, review=review)
-            next_input = _PendingInput([], messages.copy(), "review" if review else self._mode)
+            next_input = _PendingInput(
+                [], messages.copy(), "review" if review else self._mode, skills=dict(self._active_skills),
+            )
             if skill is not None:
                 # A slash command can arrive before its MCP dependencies are known.
-                if failure := self.skills[skill.skill.name][0].manual_error:
+                checked = check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False)
+                if failure := checked.manual_error:
                     reason = "failed"
                     final_events.append(AgentFailed(LLMError(failure), turn_id=turn_id))
                 else:
-                    self._activate_skill(next_input, skill)
+                    self._activate_skill(next_input, replace(skill, entry=checked))
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             review_context = await self._review_context(classifier) if review else None
             if review_context is not None:
@@ -969,8 +1019,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             if reason not in {"completed", "failed"}:
                 reason = "cancelled"
         finally:
-            if self._mcp is not None:
-                self._mcp.limit_tools(None)
+            self._active_skills = {
+                name: item for name, item in self._active_skills.items() if item.skill.scope == "session"
+            }
+            self._sync_mcp_limits()
             self._active_budget = None
             if pending_usage is not None:
                 final_events.append(pending_usage)

@@ -9,7 +9,7 @@ from typing import Literal, Protocol
 from replux.environment import current_git_branch
 from replux.llm import AgentMode, LLMClient
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
-from replux.skills import ActivateSkill, SkillCatalog
+from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
 
 
 TaskKind = Literal["reply", "review", "compact"] | ActivateSkill
@@ -337,26 +337,80 @@ def _skill_parts(arguments: str) -> list[str]:
 def _skill_candidates(context: CommandContext) -> ArgumentCandidates:
     parts = _skill_parts(context.input.arguments)
     if len(parts) == 1:
-        return ArgumentCandidates(parts[0], ("list", "info"), needs_more=True)
+        return ArgumentCandidates(parts[0], ("list", "info", "reload", "off"), needs_more=True)
     if len(parts) == 2 and parts[0] == "info":
-        return ArgumentCandidates(parts[1], tuple(context.agent.skills), preceding="info ")
+        names = tuple(dict.fromkeys((*context.agent.skills, *context.agent.active_skills)))
+        return ArgumentCandidates(parts[1], names, preceding="info ")
+    if len(parts) == 2 and parts[0] == "off":
+        deactivatable = tuple(
+            name for name, item in context.agent.active_skills.items() if item.skill.scope == "session"
+        )
+        return ArgumentCandidates(parts[1], deactivatable, preceding="off ")
     return ArgumentCandidates("", ())
+
+
+def _append_skill_metadata(lines: list[str], entry: SkillEntry, *, detailed: bool) -> None:
+    skill = entry.skill
+    if skill is None:
+        return
+    lines.append(
+        f"  user-invocable: {str(skill.user_invocable).lower()} · "
+        f"disable-model-invocation: {str(skill.disable_model_invocation).lower()}"
+    )
+    if not entry.allow_implicit_invocation:
+        lines.append("  agents/openai.yaml policy.allow_implicit_invocation: false")
+    if detailed:
+        tools = "unrestricted"
+        if "allowed_tools" in skill.model_fields_set:
+            tools = f"[{', '.join(skill.allowed_tools)}]"
+        lines.extend((
+            f"  {skill.description}",
+            f"  mode: {skill.mode} · scope: {skill.scope} · model: {skill.model} · history: {skill.history}",
+            f"  allowedTools: {tools}",
+            f"  allowed-tools: {skill.external_tools or 'none'} (no permissions granted)",
+        ))
 
 
 def _skill(context: CommandContext) -> CommandResult:
     parts = _skill_parts(context.input.arguments.rstrip())
+    if parts == ["reload"]:
+        warnings = context.agent.reload_skills()
+        catalog = context.agent.skills
+        available = sum(1 for entries in catalog.values() if entries[0].skill is not None)
+        errors = sum(1 for entries in catalog.values() if entries[0].skill is None)
+        summary = f"Reloaded Skills: {available} available"
+        if errors:
+            summary += f", {errors} error{'s' if errors != 1 else ''}"
+        summary += "."
+        if warnings:
+            return CommandResult("\n\n".join((summary, *warnings)))
+        return CommandResult(summary)
     catalog = context.agent.skills
+    active = context.agent.active_skills
+    if len(parts) == 2 and parts[0] == "off":
+        name = parts[1]
+        if not context.agent.deactivate_skill(name):
+            return CommandResult(f"Skill is not active: {name}", keep_draft=True)
+        return CommandResult(f"Deactivated Skill: {name}.")
     if parts == ["list"]:
-        names = list(catalog)
+        names = list(dict.fromkeys((*catalog, *active)))
     elif len(parts) == 2 and parts[0] == "info":
         names = parts[1:]
-        if names[0] not in catalog:
+        if names[0] not in catalog and names[0] not in active:
             return CommandResult(f"Unknown Skill: {names[0]}", keep_draft=True)
     else:
         raise InvalidArguments
-    lines = []
+    detailed = parts[0] == "info"
+    lines: list[str] = []
     for name in names:
-        for index, entry in enumerate(catalog[name]):
+        active_item = active.get(name)
+        entries = catalog.get(name, ())
+        if not entries and active_item is not None:
+            entry = active_item.entry
+            lines.append(f"{name} · active ({active_item.skill.scope}, removed) · {entry.source} · {entry.path}")
+            _append_skill_metadata(lines, entry, detailed=detailed)
+            continue
+        for index, entry in enumerate(entries):
             skill = entry.skill
             status = "shadowed" if index else "available"
             if entry.error:
@@ -367,31 +421,30 @@ def _skill(context: CommandContext) -> CommandResult:
                     status = f"shadowed by /{command.name}"
                 elif skill.manual_restriction:
                     status = f"manual invocation disabled ({skill.manual_restriction})"
+            differs = not index and active_item is not None and active_item.entry != entry
+            if not index and active_item is not None:
+                if differs:
+                    status = f"active ({active_item.skill.scope}, differs from catalog) · {status}"
+                else:
+                    tag = f"active ({active_item.skill.scope})"
+                    status = tag if status == "available" else f"{tag} · {status}"
             lines.append(f"{name} · {status} · {entry.source} · {entry.path}")
-            if skill is None:
-                continue
-            lines.append(
-                f"  user-invocable: {str(skill.user_invocable).lower()} · "
-                f"disable-model-invocation: {str(skill.disable_model_invocation).lower()}"
-            )
-            if not entry.allow_implicit_invocation:
-                lines.append("  agents/openai.yaml policy.allow_implicit_invocation: false")
-            if parts[0] == "info":
-                tools = "unrestricted"
-                if "allowed_tools" in skill.model_fields_set:
-                    tools = f"[{', '.join(skill.allowed_tools)}]"
-                lines.extend((
-                    f"  {skill.description}",
-                    f"  mode: {skill.mode} · scope: {skill.scope} · model: {skill.model} · history: {skill.history}",
-                    f"  allowedTools: {tools}",
-                    f"  allowed-tools: {skill.external_tools or 'none'} (no permissions granted)",
-                ))
+            _append_skill_metadata(lines, entry, detailed=detailed)
+            if differs:
+                assert active_item is not None
+                if detailed or active_item.entry.path != entry.path:
+                    lines.append(f"  active version: {active_item.entry.source} · {active_item.entry.path}")
+                if detailed:
+                    _append_skill_metadata(lines, active_item.entry, detailed=True)
     return CommandResult("\n".join(lines) or "No Skills found.")
 
 
 def _invoke_skill(context: CommandContext) -> None:
     command = context.input
-    entry = context.agent.skills[command.name.casefold()][0]
+    entry = context.agent.resolve_skill(command.name)
+    if entry is None:
+        context.ui.command_warning(f"Unknown command: /{command.name}. Try /help.")
+        return
     if reason := entry.manual_error:
         context.ui.show_result(CommandResult(reason, keep_draft=True))
         return
@@ -458,8 +511,9 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
         type="local.ui", handler=lambda ctx: ctx.ui.exit(),
     ))
     registry.register(Command(
-        name="skill", description="List Skills or inspect a definition.", usage="/skill list | info <name>",
-        argument_hint="Use /skill info <name> to check sources and settings.", candidates=_skill_candidates,
+        name="skill", description="List, inspect, reload or deactivate Skills.",
+        usage="/skill list | info <name> | reload | off <name>",
+        argument_hint="Use list, info <name>, reload or off <name>.", candidates=_skill_candidates,
         type="local", handler=_skill,
     ))
     for name, entries in (skills or {}).items():
