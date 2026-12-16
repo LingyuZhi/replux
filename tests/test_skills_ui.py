@@ -223,7 +223,8 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
     ("name", "bad--name"), ("name", "mismatch"), ("name", "n" * 65),
     ("description", "1"), ("description", "d" * 1025), ("user-invocable", '"false"'),
     ("disable-model-invocation", "0"), ("mode", "background"), ("scope", "always"),
-    ("model", '""'), ("history", "all"), ("allowedTools", "read_file"),
+    ("model", '""'), ("model", "two models"), ("model", "{name: custom}"),
+    ("history", "all"), ("history", "recent\nmode: fork"), ("allowedTools", "read_file"),
     ("allowedTools", "null"), ("allowedTools", '[""]'), ("allowed-tools", "12"),
     ("metadata", "[]"), ("compatibility", "[]"), ("license", "[]"),
 ])
@@ -266,30 +267,42 @@ async def test_user_files_override_shared_and_built_in_packages(
         assert b"Packaged instructions." not in first.content and b"Built-in checks." in second.content
 
 
-@pytest.mark.parametrize(("setting", "expected"), [
-    ("context: fork\nhistory: summary", "mode: fork"),
-    ("mode: fork\nhistory: recent", "mode: fork"),
-    ("model: custom", "model: custom"),
-])
-async def test_declared_execution_settings_are_visible_and_never_silently_ignored(
-    workspace: Path, setting: str, expected: str,
-) -> None:
-    install(workspace / ".replux/skills/audit/SKILL.md", f"name: audit\ndescription: Examine files.\n{setting}")
-    transport = RecordingTransport(ControlledSSE())
-    app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
-    async with app.run_test(size=(120, 32)) as pilot:
+async def test_skill_info_shows_fork_history_and_model_and_isolates_bad_turn_counts(workspace: Path) -> None:
+    local = workspace / ".replux/skills"
+    fields = "description: Examine files.\ncontext: fork\nhistory: recent"
+    install(local / "audit.md", f"name: audit\n{fields}\nrecentTurns: 2\nmodel: custom")
+    for name, count in (("zero", "0"), ("negative", "-1"), ("boolean", "true"), ("string", '"2"')):
+        install(local / f"{name}.md", f"name: {name}\n{fields}\nrecentTurns: {count}")
+    install(local / "brief.md", "name: brief\ndescription: Brief the team.\nmode: fork\nhistory: summary")
+    transport = RecordingTransport(text_response("anthropic", "Hello."))
+    config = provider_config()
+    app = RepluxApp(create_agent(config, transport=transport), model=config.model)
+    async with app.run_test(size=(150, 50)) as pilot:
+        await submit(app, pilot, "/skill list")
+        listing = screen_text(app)
+        for name in ("zero", "negative", "boolean", "string"):
+            assert f"{name} · error: recentTurns" in listing and f"{name}.md" in "".join(listing.split())
         await submit(app, pilot, "/skill info audit")
-        assert expected in screen_text(app)
-        await submit(app, pilot, "/audit")
-        assert "Cannot invoke /audit" in screen_text(app) and not transport.requests
+        info = screen_text(app)
+        assert "audit · available" in info and "model: custom" in info
+        assert "history: recent" in info and "recentTurns: 2" in info
+        await submit(app, pilot, "/skill info brief")
+        info = screen_text(app)
+        assert "history: summary" in info and f"model: inherit ({config.model})" in info
+        assert not transport.requests
+        await submit(app, pilot, "Hello")
+        assert b"brief: Brief the team." in transport.requests[0].content
+        assert b"zero: Examine files." not in transport.requests[0].content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["failed", "cancelled"])
+@pytest.mark.parametrize("mode", ["inline", "fork"])
 async def test_interrupted_skill_keeps_tool_results_without_instructions(
-    workspace: Path, protocol: str, ending: str,
+    workspace: Path, protocol: str, ending: str, mode: str,
 ) -> None:
-    install(workspace / ".replux/skills/check.md", "name: check\ndescription: Verify the notes.", "Read every line.")
+    install(workspace / ".replux/skills/check.md",
+            f"name: check\ndescription: Verify the notes.\nmode: {mode}\nmodel: verifier", "Read every line.")
     Path("notes").write_text("Saved evidence.")
     stream = ControlledSSE(
         reply_events(protocol, text="Partial reply.")[:-1], gate_after=0 if ending == "cancelled" else None,
@@ -312,15 +325,23 @@ async def test_interrupted_skill_keeps_tool_results_without_instructions(
         assert stream.closed and agent.is_idle
         await submit(app, pilot, "What did you find?")
         first, interrupted, follow_up = transport.requests
+        assert [json.loads(r.content)["model"] for r in transport.requests] == [
+            "verifier", "verifier", provider_config(protocol).model,
+        ]
         assert b"Read every line." in first.content and b"Read every line." in interrupted.content
         assert b"Read every line." not in follow_up.content and b"Partial reply." not in follow_up.content
-        assert "Saved evidence." in dict(result_pairs(protocol, follow_up))["read"]["output"]
+        if mode == "inline":
+            assert "Saved evidence." in dict(result_pairs(protocol, follow_up))["read"]["output"]
+        else:
+            assert b"Fork operations" in follow_up.content and b"Saved evidence." not in follow_up.content
+            assert not result_pairs(protocol, follow_up)
         assert "Continuing." in screen_text(app)
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_step_limit_releases_the_inline_skill(workspace: Path, protocol: str) -> None:
-    install(workspace / ".replux/skills/scan.md", "name: scan\ndescription: Scan notes.", "Read until done.")
+    install(workspace / ".replux/skills/scan.md",
+            "name: scan\ndescription: Scan notes.\nmodel: scanner", "Read until done.")
     Path("notes").write_text("Kept.")
     transport = RecordingTransport([
         *(tool_response(protocol, read_call(str(i), "notes")) for i in range(EXPECTED_STEP_LIMIT)),
@@ -332,8 +353,10 @@ async def test_step_limit_releases_the_inline_skill(workspace: Path, protocol: s
         assert events[-1] == TurnFinished("step_limit", turn_id=1, step=EXPECTED_STEP_LIMIT)
         assert len(transport.requests) == EXPECTED_STEP_LIMIT
         assert all(request.content.count(b"Read until done.") == 1 for request in transport.requests)
+        assert all(json.loads(request.content)["model"] == "scanner" for request in transport.requests)
         _ = [event async for event in agent.stream_reply("Continue")]
         follow_up = transport.requests[-1]
+        assert json.loads(follow_up.content)["model"] == provider_config(protocol).model
         assert b"Read until done." not in follow_up.content
         assert len(result_pairs(protocol, follow_up)) == EXPECTED_STEP_LIMIT
 

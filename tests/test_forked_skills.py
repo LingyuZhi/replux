@@ -35,9 +35,11 @@ def fork_skill(name: str = "inspect") -> None:
 async def test_load_batch_waits_for_each_fork_and_rejects_cycles_in_the_current_chain(protocol: str) -> None:
     fork_skill()
     fork_skill("nested")
-    install(Path(".replux/skills/narrow.md"), "name: narrow\ndescription: Read only.\nallowedTools: [read_file]",
+    install(Path(".replux/skills/narrow.md"),
+            "name: narrow\ndescription: Read only.\nallowedTools: [read_file]\nmodel: reader",
             "Outer instructions.")
-    install(Path(".replux/skills/tips.md"), "name: tips\ndescription: Advice.\nscope: session", "Local advice.")
+    install(Path(".replux/skills/tips.md"),
+            "name: tips\ndescription: Advice.\nscope: session\nmodel: advisor", "Local advice.")
     transport = RecordingTransport([
         tool_response(protocol, skill_call("limit", "narrow"), skill_call("first", "inspect"),
                       skill_call("again", "inspect")),
@@ -64,6 +66,10 @@ async def test_load_batch_waits_for_each_fork_and_rejects_cycles_in_the_current_
         ("inner", 2), ("first", 1), ("again", 1),
     ]
     _, first, inner, refused, checked, resumed, again, parent, after = transport.requests
+    assert [json.loads(r.content)["model"] for r in transport.requests] == [
+        provider_config(protocol).model, "reader", "advisor", "advisor", "advisor", "advisor",
+        "reader", "reader", provider_config(protocol).model,
+    ]
     for request in (first, inner, refused, checked, resumed, again, parent):
         assert {t["name"] for t in json.loads(request.content)["tools"]} == {
             "load_skill", "compact_context", "request_user_input", "read_file",
@@ -170,6 +176,127 @@ async def test_cancel_fork_joins_script_before_finishing_and_removes_its_private
     assert b"private_watch" not in after.content and b"Use the helper." not in after.content
     [(key, result)] = result_pairs(protocol, after)
     assert key == "fork" and "process group was stopped" in result["output"] and "skipped" in result["output"]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_forks_after_recovery_use_only_visible_history_and_whole_recent_turns(protocol: str) -> None:
+    local = Path(".replux/skills")
+    install(local / "brief.md", "name: brief\ndescription: Brief.\nmode: fork\nhistory: summary")
+    install(local / "reviewer.md",
+            "name: reviewer\ndescription: Review.\nmode: fork\nhistory: recent\nrecentTurns: 3")
+    Path("old").write_text(OLD_REPLY)
+    Path("notes").write_text("Whole Turn evidence.")
+    Path("partial").write_text("Evidence before failure.")
+    transport = RecordingTransport([
+        tool_response(protocol, read_call("old", "old")), text_response(protocol, "Retained final Step."),
+        text_response(protocol, RESPONSE),
+        tool_response(protocol, read_call("whole", "notes")), text_response(protocol, "Whole Turn reply."),
+        tool_response(protocol, read_call("partial", "partial")), ControlledSSE(reply_events(protocol)[:-1]),
+        text_response(protocol, "Private synopsis."), text_response(protocol, "Public brief."),
+        text_response(protocol, "Reviewed."), text_response(protocol, "Continued."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        await complete_turn(agent, "Read old details.")
+        compacted = [e async for e in agent.compact()]
+        assert [e.reason for e in compacted if isinstance(e, CompactionFinished)] == ["completed"]
+        await complete_turn(agent, "Read the notes.")
+        failed = [e async for e in agent.stream_reply("Interrupted task.")]
+        assert failed[-1] == TurnFinished("failed", turn_id=3, step=2)
+        session_id = agent.session.meta.id
+        agent.switch_session(session_id)
+        for turn_id, name in enumerate(("brief", "reviewer"), 4):
+            command = ActivateSkill(agent.skills[name][0], "details")
+            events = [e async for e in agent.stream_reply(f"/{name} details", skill=command)]
+            assert events[-1] == TurnFinished("completed", turn_id=turn_id, step=1)
+        assert all(not turn.damaged for turn in agent.switch_session(session_id))
+        await complete_turn(agent, "Continue.")
+    summary, brief, recent, after = transport.requests[-4:]
+    for request in (summary, after):
+        assert OLD_REPLY.encode() not in request.content
+        assert b"Primary Request and Intent" in request.content and b"Retained final Step." in request.content
+        assert b"Whole Turn evidence." in request.content and b"Evidence before failure." in request.content
+        assert b"Private synopsis." not in request.content
+    assert b"Private synopsis." in brief.content and b"Retained final Step." not in brief.content
+    assert b"Public brief." in recent.content and b"/brief details" in recent.content
+    assert b"Whole Turn evidence." in recent.content and b"Whole Turn reply." in recent.content
+    assert [key for key, _ in result_pairs(protocol, recent)] == ["whole"]
+    for excluded in (b"Interrupted task.", b"Read old details.", b"Retained final Step.", b"Primary Request and Intent"):
+        assert excluded not in recent.content
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+@pytest.mark.parametrize("ending", ["failed", "cancelled"])
+async def test_interrupted_summary_belongs_to_the_loading_step_and_never_starts_the_child(
+    protocol: str, ending: str,
+) -> None:
+    fork_skill()
+    install(Path(".replux/skills/brief.md"),
+            "name: brief\ndescription: Brief.\nmode: fork\nhistory: summary\nmodel: specialist")
+    summary = ControlledSSE(
+        reply_events(protocol, text="Incomplete synopsis.")[:-1], gate_after=0 if ending == "cancelled" else None,
+    )
+    transport = RecordingTransport([
+        text_response(protocol, "Previous context."),
+        tool_response(protocol, skill_call("first", "inspect"), skill_call("second", "brief")),
+        text_response(protocol, "First result."), summary,
+        *([text_response(protocol, "Recovered.")] if ending == "failed" else []),
+        text_response(protocol, "Follow-up."),
+    ])
+    config = provider_config(protocol)
+    async with create_agent(config, transport=transport) as agent, asyncio.timeout(6):
+        await complete_turn(agent, "First task.")
+        stream = agent.stream_reply("Inspect and brief me.")
+        if ending == "cancelled":
+            await summary.blocked.wait()
+            agent.cancel()
+        events = [e async for e in stream]
+        assert summary.closed
+        assert [(e.skill, e.step) for e in events if isinstance(e, CompactionUsage)] == [("brief", 1)]
+        assert [e.reason for e in events if isinstance(e, TurnFinished)] == [
+            "cancelled" if ending == "cancelled" else "completed",
+        ]
+        await complete_turn(agent, "Continue.")
+    assert all(json.loads(r.content)["model"] == config.model for r in transport.requests)
+    after = transport.requests[-1]
+    assert b"Previous context." in after.content and b"Incomplete synopsis." not in after.content
+    (_, first), (_, second) = result_pairs(protocol, after)
+    assert "First result." in first["output"]
+    if ending == "failed":
+        assert second["error_code"] == "fork_failed" and "summary" in second["output"]
+    else:
+        assert second["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_history_summary_reports_usage_without_spending_the_last_decision(protocol: str) -> None:
+    install(Path(".replux/skills/brief.md"), "name: brief\ndescription: Brief.\nmode: fork\nhistory: summary")
+    summary = reply_events(protocol, text="Separate background.")
+    if protocol == "anthropic":
+        summary[0]["message"]["usage"].update(
+            input_tokens=137, cache_read_input_tokens=12, cache_creation_input_tokens=7, cost=0.25,
+        )
+    else:
+        summary[-1]["response"]["usage"].update(
+            input_tokens=137, input_tokens_details={"cached_tokens": 12, "cache_write_tokens": 7}, cost=0.25,
+        )
+    transport = RecordingTransport([
+        *(tool_response(protocol, call(f"unknown-{i}", "unknown")) for i in range(EXPECTED_STEP_LIMIT - 3)),
+        tool_response(protocol, skill_call("start", "brief")), ControlledSSE(summary),
+        text_response(protocol, "Child conclusion."), text_response(protocol, "Final decision."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        events = await complete_turn(agent, "Investigate.")
+    assert [e for e in events if isinstance(e, CompactionUsage)] == [
+        CompactionUsage(137, 5, 12, 7, 0.25, turn_id=1, step=58, skill="brief"),
+    ]
+    assert not any(isinstance(e, CompactionFinished) for e in events)
+    assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, 61))
+    assert events[-1] == TurnFinished("completed", turn_id=1, step=60)
+    assert len(transport.requests) == EXPECTED_STEP_LIMIT + 1
+    summary_request, child, final = transport.requests[-3:]
+    assert len(result_pairs(protocol, summary_request)) == 57
+    assert b"Separate background." in child.content and b"Separate background." not in final.content
+    assert b"Child conclusion." in final.content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

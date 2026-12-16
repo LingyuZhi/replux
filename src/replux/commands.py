@@ -230,7 +230,7 @@ async def _status(context: CommandContext) -> CommandResult:
     branch = await asyncio.to_thread(current_git_branch, meta.cwd)
     budget = agent.context_budget()
     lines = (
-        f"Model: {context.ui.model}",
+        f"Model: {agent.skill_model or context.ui.model}",
         f"Mode: {agent.mode.title()} Mode",
         f"Permissions: {agent.permission_mode}",
         f"Context: ~{budget.input_tokens} / {budget.context_window} tokens",
@@ -349,7 +349,7 @@ def _skill_candidates(context: CommandContext) -> ArgumentCandidates:
     return ArgumentCandidates("", ())
 
 
-def _append_skill_metadata(lines: list[str], entry: SkillEntry, *, detailed: bool) -> None:
+def _append_skill_metadata(lines: list[str], entry: SkillEntry, inherited_model: str | None) -> None:
     skill = entry.skill
     if skill is None:
         return
@@ -359,13 +359,19 @@ def _append_skill_metadata(lines: list[str], entry: SkillEntry, *, detailed: boo
     )
     if not entry.allow_implicit_invocation:
         lines.append("  agents/openai.yaml policy.allow_implicit_invocation: false")
-    if detailed:
+    if inherited_model is not None:
+        model = f"inherit ({inherited_model})" if skill.model == "inherit" else skill.model
+        history: str = skill.history
+        if skill.history == "recent":
+            history = f"recent · recentTurns: {skill.recent_turns}"
+        elif skill.mode == "inline":
+            history = "none (inline uses the current conversation)"
         tools = "unrestricted"
         if "allowed_tools" in skill.model_fields_set:
             tools = f"[{', '.join(skill.allowed_tools)}]"
         lines.extend((
             f"  {skill.description}",
-            f"  mode: {skill.mode} · scope: {skill.scope} · model: {skill.model} · history: {skill.history}",
+            f"  mode: {skill.mode} · scope: {skill.scope} · model: {model} · history: {history}",
             f"  allowedTools: {tools}",
             f"  allowed-tools: {skill.external_tools or 'none'} (no permissions granted)",
         ))
@@ -403,7 +409,7 @@ def _skill(context: CommandContext) -> CommandResult:
             return CommandResult(f"Unknown Skill: {names[0]}", keep_draft=True)
     else:
         raise InvalidArguments
-    detailed = parts[0] == "info"
+    inherited_model = (context.agent.skill_model or context.ui.model) if parts[0] == "info" else None
     lines: list[str] = []
     for name in names:
         active_item = active.get(name)
@@ -411,7 +417,7 @@ def _skill(context: CommandContext) -> CommandResult:
         if not entries and active_item is not None:
             entry = active_item.entry
             lines.append(f"{name} · active ({active_item.skill.scope}, removed) · {entry.source} · {entry.path}")
-            _append_skill_metadata(lines, entry, detailed=detailed)
+            _append_skill_metadata(lines, entry, inherited_model)
             continue
         for index, entry in enumerate(entries):
             skill = entry.skill
@@ -432,13 +438,13 @@ def _skill(context: CommandContext) -> CommandResult:
                     tag = f"active ({active_item.skill.scope})"
                     status = tag if status == "available" else f"{tag} · {status}"
             lines.append(f"{name} · {status} · {entry.source} · {entry.path}")
-            _append_skill_metadata(lines, entry, detailed=detailed)
+            _append_skill_metadata(lines, entry, inherited_model)
             if differs:
                 assert active_item is not None
-                if detailed or active_item.entry.path != entry.path:
+                if inherited_model is not None or active_item.entry.path != entry.path:
                     lines.append(f"  active version: {active_item.entry.source} · {active_item.entry.path}")
-                if detailed:
-                    _append_skill_metadata(lines, active_item.entry, detailed=True)
+                if inherited_model is not None:
+                    _append_skill_metadata(lines, active_item.entry, inherited_model)
     return CommandResult("\n".join(lines) or "No Skills found.")
 
 

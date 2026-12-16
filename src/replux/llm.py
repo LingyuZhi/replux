@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, Mapping, Sequence
 from contextlib import aclosing
+from copy import copy
 from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
@@ -249,6 +250,11 @@ class LLMClient(ABC):
         """Skills currently active in this open Conversation."""
         return {}
 
+    @property
+    def skill_model(self) -> str | None:
+        """The active Skill override, or None to use the startup model."""
+        return None
+
     def resolve_skill(self, name: str) -> "SkillEntry | None":
         """Re-read the owning Skill definition from disk before invoking it."""
         entries = self.skills.get(name.casefold())
@@ -376,6 +382,13 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     @property
     def model(self) -> str:
         return self._config.model
+
+    def for_model(self, model: str) -> Self:
+        """Share the provider client, keeping replay and token estimates local to this model."""
+        adapter = copy(self)
+        adapter._config = replace(self._config, model=model)
+        adapter.reset_replay()
+        return adapter
 
     @abstractmethod
     def _definitions(self, tools: Sequence[ToolDefinition]) -> Sequence[Mapping[str, object]]:
@@ -532,11 +545,6 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         self._config = config
         self._previous_tools: tuple[ToolDefinition, ...] | None = None
         self._thinking_from = 0
-        # These models bind thinking signatures to the preceding tools and messages.
-        self._signed_prefix = config.model.startswith((
-            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
-            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
-        ))
         self._sdk = AsyncAnthropic(
             api_key=config.api_key,
             base_url=config.base_url,
@@ -546,6 +554,14 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                 transport=transport, event_hooks={"response": [_protect_response_cleanup]},
             ),
         )
+
+    @property
+    def _signed_prefix(self) -> bool:
+        # These models bind thinking signatures to the preceding tools and messages.
+        return self.model.startswith((
+            "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
+            "claude-fable-5-1", "claude-fable-5-2", "claude-mythos-5-1", "claude-mythos-5-2",
+        ))
 
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}

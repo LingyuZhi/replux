@@ -16,7 +16,7 @@ from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import RecordingTransport, provider_config, request_messages
 from tests.test_mcp_discovery import catalog, config_file, records, server, wait_blocked
-from tests.test_mcp_tool_calls import call, load
+from tests.test_mcp_tool_calls import call, load, native_calls
 from tests.test_mcp_ui import wait_for_approval
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_plan_delivery import PLAN, plan_response
@@ -364,6 +364,64 @@ async def test_system_tools_still_obey_plan_mode_exclusivity_and_read_only_revie
     assert results["plan"]["error_code"] == "plan_mode_denied"
     assert results["limit"]["status"] == "success"
     assert results["ask"]["error_code"] == results["compact"]["error_code"] == "exclusive_tool_batch"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_inline_model_conflicts_preserve_active_instructions_and_tool_pairs(
+    workspace: Path, protocol: str,
+) -> None:
+    local = workspace / ".replux/skills"
+    install(local / "guide.md", "name: guide\ndescription: Guide.\nscope: session\nmodel: fast", "Follow the guide.")
+    install(local / "tips.md", "name: tips\ndescription: Tips.\nscope: session\nmodel: fast", "Follow the tips.")
+    install(local / "audit.md", "name: audit\ndescription: Audit.\nmodel: careful", "Audit instructions.")
+    install(local / "extra.md", "name: extra\ndescription: Extra.", "Extra instructions.")
+    Path("note").write_text("Recorded evidence.")
+    config = provider_config(protocol)
+    transport = RecordingTransport([
+        tool_response(protocol, skill_call("first", "guide"), skill_call("second", "tips"),
+                      skill_call("conflict", "audit"), skill_call("later", "extra")),
+        tool_response(protocol, read_call("read", "note")), text_response(protocol, "Guided."),
+        text_response(protocol, "Still fast."), text_response(protocol, "Audited."), text_response(protocol, "Done."),
+    ])
+    app = RepluxApp(create_agent(config, transport=transport), model=config.model)
+    async with app.run_test(size=(130, 44)) as pilot:
+        await submit(app, pilot, "Guide me.")
+        await submit(app, pilot, "/audit")
+        assert "conflict" in screen_text(app) and len(transport.requests) == 3
+        await submit(app, pilot, "/skill off guide")
+        await submit(app, pilot, "/skill info extra")
+        assert "model: inherit (fast)" in screen_text(app)
+        assert "fast" in screen_text(app).splitlines()[-1]
+        await submit(app, pilot, "/status")
+        assert "Model: fast" in screen_text(app)
+        await pilot.press("escape")
+        await submit(app, pilot, "/extra")
+        await submit(app, pilot, "/skill off tips")
+        assert config.model in screen_text(app).splitlines()[-1]
+        await submit(app, pilot, "/audit")
+        await submit(app, pilot, "Continue.")
+    first, loaded, read, remaining, manual, after = transport.requests
+    assert [json.loads(r.content)["model"] for r in transport.requests] == [
+        config.model, "fast", "fast", "fast", "careful", config.model,
+    ]
+    assert all(r.url == first.url for r in transport.requests)
+    results = dict(result_pairs(protocol, loaded))
+    assert results["first"]["status"] == results["second"]["status"] == "success"
+    assert results["conflict"]["status"] == "error" and results["later"]["status"] == "skipped"
+    assert all(word in results["conflict"]["output"] for word in ("conflict", "careful", "fast"))
+    assert b"Follow the guide." in loaded.content and b"Follow the tips." in loaded.content
+    assert b"Audit instructions." not in loaded.content and b"Extra instructions." not in loaded.content
+    signature = b"tool-signature" if protocol == "anthropic" else b"opaque-offline-data"
+    assert signature not in loaded.content and read.content.count(signature) == 1
+    assert b"Follow the tips." in remaining.content and b"Follow the guide." not in remaining.content
+    assert b"Extra instructions." in remaining.content
+    assert b"Audit instructions." in manual.content and b"Audit instructions." not in after.content
+    for request in (manual, after):
+        assert signature not in request.content and b"Recorded evidence." in request.content
+        calls = [c[0] for c in native_calls(json.loads(request.content))]
+        assert calls == [key for key, _ in result_pairs(protocol, request)] == [
+            "first", "second", "conflict", "later", "read",
+        ]
 
 
 async def test_changing_tools_without_mcp_only_replays_thinking_signed_for_the_same_tools(workspace: Path) -> None:

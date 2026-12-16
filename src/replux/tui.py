@@ -535,6 +535,10 @@ class Composer(Vertical):
                 self._show_token_counts(self._budget)
 
     def update_budget(self, draft: str = "") -> None:
+        model = self._agent.skill_model or self._model
+        label = self.query_one("#current-model", Static)
+        if label.content != model:
+            label.update(model)
         budget = self._agent.context_budget(draft if CommandParser.parse(draft) is None else "")
         if budget == self._budget:
             return

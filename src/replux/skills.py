@@ -32,22 +32,15 @@ class Skill(BaseModel):
     disable_model_invocation: bool = Field(default=False, alias="disable-model-invocation")
     mode: Literal["inline", "fork"] = "inline"
     scope: Literal["turn", "session"] = "turn"
-    model: str = Field(default="inherit", pattern=r"\S")
+    model: str = Field(default="inherit", pattern=r"^\S+$")
     history: Literal["none", "recent", "summary"] = "none"
+    recent_turns: int | None = Field(default=None, gt=0, alias="recentTurns")
     allowed_tools: list[ToolName] = Field(default_factory=list, alias="allowedTools")
     external_tools: str | list[ToolName] = Field(default="", alias="allowed-tools")
 
     @property
-    def execution_restriction(self) -> str:
-        if self.mode == "fork" and self.history != "none":
-            return f"history: {self.history} is unavailable"
-        if "model" in self.model_fields_set:
-            return "model selection is unavailable"
-        return ""
-
-    @property
     def manual_restriction(self) -> str:
-        return self.execution_restriction if self.user_invocable else "user-invocable: false"
+        return "" if self.user_invocable else "user-invocable: false"
 
 
 @dataclass(frozen=True)
@@ -103,7 +96,7 @@ class SkillEntry:
             return "disable-model-invocation: true"
         if not self.allow_implicit_invocation:
             return "agents/openai.yaml policy.allow_implicit_invocation: false"
-        return self.skill.execution_restriction
+        return ""
 
 
 # The first source for each name owns it even when the definition is invalid.
@@ -278,6 +271,12 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         skill = Skill.model_validate(fields)
         if skill.name != name:
             raise ValueError(f"name must match '{name}'.")
+        if skill.history == "recent" and skill.recent_turns is None:
+            raise ValueError("history: recent requires a positive integer recentTurns.")
+        if skill.history != "recent" and "recentTurns" in fields:
+            raise ValueError("recentTurns requires history: recent.")
+        if skill.mode != "fork" and skill.history != "none":
+            raise ValueError(f"history: {skill.history} requires mode: fork.")
         body = text[header.end():]
         if not body.strip():
             raise ValueError("Expected a Markdown body.")

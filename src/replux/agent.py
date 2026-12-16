@@ -4,7 +4,7 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, aclosing, nullcontext
-from copy import copy
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 import json
@@ -86,6 +86,8 @@ class _PinnedMessages(Generic[ContextItem]):
 class _StepStart:
     seq: int
     offset: int
+    # Only the first Step of a completed Turn carries its length. A compacted suffix loses this marker.
+    turn_steps: int = 0
 
 
 @dataclass
@@ -116,6 +118,39 @@ class _Conversation(Generic[ContextItem]):
     def commit(self, seq: int, items: list[ContextItem]) -> None:
         self.starts.append(_StepStart(seq, len(self.messages)))
         self.messages.extend(items)
+
+    def complete_turn(self) -> None:
+        assert self.latest_request is not None
+        for length, start in enumerate(reversed(self.starts), 1):
+            if start.seq == self.latest_request.seq:
+                self.starts[-length] = replace(start, turn_steps=length)
+                return
+
+    def step_items(self, index: int) -> list[ContextItem]:
+        end = self.starts[index + 1].offset if index + 1 < len(self.starts) else len(self.messages)
+        return self.messages[self.starts[index].offset:end]
+
+    def copy_recent(
+        self, count: int, child: "_Conversation[ContextItem]", adapter: ProtocolAdapter[ContextItem],
+    ) -> None:
+        turns = [i for i, start in enumerate(self.starts) if start.turn_steps]
+        for first in turns[-count:]:
+            for index in range(first, first + self.starts[first].turn_steps):
+                # Inherited Steps precede the child's decision numbers. Image trimming mutates native blocks.
+                start = replace(self.starts[index], seq=index - len(self.starts), offset=len(child.messages))
+                child.starts.append(start)
+                child.messages.extend(deepcopy(adapter.after_prefix_change(self.step_items(index))))
+
+    def change_model(self, adapter: ProtocolAdapter[ContextItem]) -> None:
+        """Discard model-bound thinking while preserving the native Step boundaries."""
+        if not self.starts:
+            return
+        messages = self.messages[:self.starts[0].offset]
+        for index, start in enumerate(self.starts):
+            step = self.step_items(index)
+            self.starts[index] = replace(start, offset=len(messages))
+            messages.extend(adapter.after_prefix_change(step))
+        self.messages = messages
 
 
 @dataclass
@@ -151,6 +186,7 @@ class _PendingInput(Generic[ContextItem]):
     messages: list[ContextItem]
     scope: ToolScope
     skill_replay: list[ContextItem] | None = None
+    batch_step: int | None = None
 
 
 @dataclass
@@ -192,7 +228,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         permissions: PermissionChecker | Callable[[], tuple[PermissionMode, PermissionChecker]] | None = None,
         mcp_servers: dict[str, MCPServerConfig] | None = None,
     ) -> None:
-        self._adapter = adapter
+        self._base_adapter = self._adapter = adapter
         self._tools = tools
         self._active_stream: TurnEvents | None = None
         self._streams: WeakSet[TurnEvents] = WeakSet()
@@ -222,7 +258,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
         """Start in Work Mode and return the Transcript for the selected Conversation."""
         self._require_idle("Wait for the active Turn to finish before switching sessions.")
-        adapter = self._adapter
+        adapter = self._base_adapter
         root = self._root
         if callable(self._permission_source):
             mode, checker = self._permission_source()
@@ -234,6 +270,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._memory_updates is not None and self.session.path != session.path:
             self._memory_updates.pending.put_nowait(self.session)
         self.session = session
+        self._adapter = adapter
         instructions, self._session_warnings = load_instructions(root, project_root)
         self._scanned_skills, self._skill_discovery_warnings = discover_skills(root, project_root)
         self._chat = _Conversation[ContextItem](
@@ -332,6 +369,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._chat.commit(step.seq, items)
                 if pinned:
                     self._chat.pinned_plan = _PinnedMessages(step.seq, response)
+            if turn.reason == "completed" and not turn.damaged:
+                self._chat.complete_turn()
 
     def _summary_prefix(self, summary: str) -> list[ContextItem]:
         boundary = compaction_boundary(self._tools.session.result_index)
@@ -435,7 +474,19 @@ class Agent(LLMClient, Generic[ContextItem]):
     def active_skills(self) -> Mapping[str, ActivateSkill]:
         return MappingProxyType(self._chat.skills)
 
+    @property
+    def skill_model(self) -> str | None:
+        # Within a Conversation all explicit selections agree. A fork can override its parent.
+        for item in reversed(self._chat.active_chain):
+            if item.skill.model != "inherit":
+                return item.skill.model
+        return None
+
     def _sync_active_skills(self) -> None:
+        model = self.skill_model or self._base_adapter.model
+        if model != self._adapter.model:
+            self._adapter = self._adapter.for_model(model)
+            self._chat.change_model(self._adapter)
         desired: dict[str, tuple[str, SkillToolSpec]] = {}
         for item in self._chat.skills.values():
             for spec in item.entry.tools:
@@ -480,12 +531,22 @@ class Agent(LLMClient, Generic[ContextItem]):
             discovering_mcp=self._mcp is not None and self._mcp.discovering,
         )
 
-    def _check_active_tool_conflicts(self, entry: SkillEntry) -> SkillEntry:
-        if entry.skill is None or not entry.tools:
+    def _check_active_conflicts(self, entry: SkillEntry) -> SkillEntry:
+        skill = entry.skill
+        if skill is None:
+            return entry
+        if skill.mode == "inline" and skill.model != "inherit":
+            for name, item in self._chat.skills.items():
+                if name != skill.name and item.skill.model not in ("inherit", skill.model):
+                    return replace(
+                        entry, skill=None,
+                        error=f"model: '{skill.model}' conflicts with '{item.skill.model}' from active Skill '{name}'.",
+                    )
+        if not entry.tools:
             return entry
         owners = {
             spec.name: active.skill.name for active in self._chat.active_chain
-            if active.skill.name != entry.skill.name for spec in active.entry.tools
+            if active.skill.name != skill.name for spec in active.entry.tools
         }
         for spec in entry.tools:
             if owner := owners.get(spec.name):
@@ -496,11 +557,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         return entry
 
     def _resolve_for_load(self, entry: SkillEntry) -> SkillEntry:
-        return self._check_active_tool_conflicts(self._reload_entry(entry))
+        return self._check_active_conflicts(self._reload_entry(entry))
 
     def resolve_skill(self, name: str) -> SkillEntry | None:
         entries = self.skills.get(name.casefold())
-        return self._check_active_tool_conflicts(self._reload_entry(entries[0])) if entries else None
+        return self._resolve_for_load(entries[0]) if entries else None
 
     def reload_skills(self) -> tuple[str, ...]:
         self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
@@ -616,14 +677,14 @@ class Agent(LLMClient, Generic[ContextItem]):
             candidate.extend(request.items)
         starts = []
         for start, step in zip(self._chat.starts[-len(recent):], recent, strict=True):
-            starts.append(_StepStart(start.seq, len(candidate)))
+            starts.append(replace(start, offset=len(candidate)))
             candidate.extend(step)
         replay = [(seq, self._adapter.after_prefix_change(step)) for seq, step in pending.steps]
         _, after = self._step_input(replace(pending, steps=replay), history=candidate)
         if after.input_tokens >= before.input_tokens:
             return CompactionFinished("failed", "The summary did not shorten the context.")
-        assert self._chat.latest_request is not None
         if not self._chat.chain:
+            assert self._chat.latest_request is not None
             self.session.compact(self._turn_id, started.step or 0, SavedCompaction(
                 summary, covered, [start.seq for start in starts], self._chat.latest_request.seq,
                 self._chat.pinned_plan.seq if self._chat.pinned_plan else None,
@@ -808,12 +869,18 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _activate_skill(self, pending: _PendingInput[ContextItem], activation: ActivateSkill) -> None:
         name = activation.skill.name
-        if name in self._chat.skills:
+        replacing = name in self._chat.skills
+        model = self._adapter.model
+        self._chat.skills[name] = activation
+        self._sync_active_skills()
+        if model != self._adapter.model:
+            # The current batch will append its results to the same Step after activation.
+            for _, items in pending.steps:
+                items[:] = self._adapter.after_prefix_change(items)
+        if replacing or model != self._adapter.model:
             pending.skill_replay = None
         elif pending.skill_replay is not None:
             pending.skill_replay.append(self._adapter.user_message(activation.prompt()))
-        self._chat.skills[name] = activation
-        self._sync_active_skills()
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
@@ -863,10 +930,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, user_input: str, turn_id: int, events: TurnEvents, *, review: bool, skill: ActivateSkill | None,
     ) -> None:
         started = time.monotonic()
-        classifier = AutoClassifier(user_input, partial(self._adapter.isolated_text, "classifier"))
+        classifier = AutoClassifier(user_input, partial(self._base_adapter.isolated_text, "classifier"))
         turn = _Turn[ContextItem](turn_id, user_input, classifier, events)
         run = _Run[ContextItem]()
-        self.session.accept(turn_id, user_input, self._mode, self._adapter.model)
+        self.session.accept(turn_id, user_input, self._mode, self._base_adapter.model)
         try:
             await events.emit(UserMessageAccepted(user_input, turn_id=turn_id))
             if self._mcp is not None and not review:
@@ -879,7 +946,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     await events.emit(MCPWaitChanged(False, turn_id=turn_id))
             if skill is not None:
                 # A slash command can arrive before its MCP dependencies are known.
-                checked = self._check_active_tool_conflicts(
+                checked = self._check_active_conflicts(
                     check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False),
                 )
                 if checked.manual_error:
@@ -891,7 +958,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if not run.failure:
                 scope: ToolScope = "review" if review else self._mode
                 if skill is not None and skill.skill.mode == "fork":
-                    await self._fork(turn, run, skill, scope, manual=True)
+                    await self._fork(turn, run, skill, scope)
                     self._save_fork(turn, run)
                 else:
                     await self._run_steps(turn, run, scope, skill)
@@ -912,25 +979,74 @@ class Agent(LLMClient, Generic[ContextItem]):
                 events.follow_up = self._start_compaction()
         duration = time.monotonic() - started
         plan = self._pending_plan.text if turn.delivery is not None and self._pending_plan else None
+        if run.reason == "completed":
+            self._chat.complete_turn()
         self.session.finish(
             turn_id, turn.archive_step, run.reason, duration, run.failure, committed=run.committed, plan=plan,
         )
         events.final.append(TurnFinished(run.reason, duration, turn_id=turn_id, step=turn.step))
 
+    async def _fork_summary(
+        self, turn: _Turn[ContextItem], name: str, scope: ToolScope, pending: _PendingInput[ContextItem] | None,
+    ) -> str:
+        # Include earlier paired Steps, even if they are still pending. The loading batch has no results yet.
+        history = self._chat.messages.copy()
+        if pending is not None:
+            for _, items in pending.steps[:-1]:
+                history.extend(items)
+        if len(history) == len(self._prefix):
+            return ""
+        prompt = self._adapter.user_message(
+            "Summarize the preceding conversation as background for a separate task. "
+            "Preserve user goals, constraints, decisions, relevant tool results and unresolved issues. "
+            "Omit the startup environment, project instructions and internal reminders. "
+            "Return only the concise summary. Do not call tools."
+        )
+        payload = assembleAPIPayload(scope, self._tools, history, [prompt], allowed_tools=self._chat.limits)
+        payload["tools_allowed"] = False
+        usage = RequestUsage()
+        try:
+            async with aclosing(self._adapter.stream_response(**payload, purpose="summary")) as stream:
+                async for event in stream:
+                    if isinstance(event, RequestUsage):
+                        usage = event
+                    elif isinstance(event, ModelResponse):
+                        if event.tool_calls or not event.text.strip():
+                            raise LLMError("Expected a non-empty text summary without tool calls.")
+                        return event.text.strip()
+            raise LLMError("The history summary request did not finish.")
+        finally:
+            step = pending.batch_step if pending is not None else None
+            await turn.events.emit(CompactionUsage(**asdict(usage), turn_id=turn.id, step=step, skill=name))
+
     async def _fork(
         self, turn: _Turn[ContextItem], run: _Run[ContextItem], skill: ActivateSkill, scope: ToolScope,
-        *, manual: bool = False,
+        *, pending: _PendingInput[ContextItem] | None = None,
     ) -> None:
         # The parent waits. Share its clients and permissions, but keep replay, compaction and activations local.
         parent, adapter = self._chat, self._adapter
-        self._chat = _Conversation(
+        child = _Conversation(
             self._prefix.copy(), outer=parent.active_chain, chain=(*parent.chain, skill.skill.name),
         )
-        self._adapter = copy(adapter)
-        self._adapter.reset_replay()
+        if skill.skill.history == "recent":
+            assert skill.skill.recent_turns is not None
+            parent.copy_recent(skill.skill.recent_turns, child, adapter)
+        elif skill.skill.history == "summary":
+            try:
+                summary = await self._fork_summary(turn, skill.skill.name, scope, pending)
+            except LLMError as error:
+                run.reason = "failed"
+                run.failure = f"History summary for Skill '{skill.skill.name}' failed: {error}"
+                if pending is None:
+                    turn.events.final.append(AgentFailed(LLMError(run.failure), turn_id=turn.id))
+                return
+            if summary:
+                child.messages.append(adapter.user_message(f"Conversation summary (background only):\n{summary}"))
+        self._chat = child
+        self._adapter = adapter.for_model(adapter.model if skill.skill.model == "inherit" else skill.skill.model)
         try:
             with self._mcp.fork_selection() if self._mcp is not None else nullcontext():
-                await self._run_steps(turn, run, scope, skill, delegated=not manual)
+                await self._run_steps(turn, run, scope, skill, delegated=pending is not None)
         finally:
             self._chat, self._adapter = parent, adapter
             self._sync_active_skills()
@@ -948,7 +1064,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if turn.step >= MAX_STEPS:
             return error_result("step_limit", f"No Steps left to fork Skill '{skill.name}'.")
         child = _Run[ContextItem]()
-        await self._fork(turn, child, activation, pending.scope)
+        await self._fork(turn, child, activation, pending.scope, pending=pending)
         report = [f"Forked Skill {skill.name} · {child.reason}"]
         if child.reply is not None:
             report.append(child.reply.text)
@@ -1387,6 +1503,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
         scope, classifier, step = next_input.scope, turn.classifier, turn.step
+        next_input.batch_step = step
         interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
         loads = sum(call.name == LoadSkillTool.name for call in calls)
         if interactive and len(calls) > 1:

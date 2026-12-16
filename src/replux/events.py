@@ -80,6 +80,8 @@ class RequestUsage:
 class CompactionUsage(EventLocation, RequestUsage):
     """Usage of one summary request, separate from decision Steps."""
 
+    skill: str | None = None
+
 
 @dataclass(frozen=True)
 class CompactionFinished(EventLocation):
