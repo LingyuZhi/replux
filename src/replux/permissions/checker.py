@@ -1,6 +1,6 @@
 """PermissionChecker combining permission layers before Tool Call execution."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -32,6 +32,10 @@ class PermissionChecker:
 
     def clear_session_rules(self) -> None:
         self._rules.clear_session_rules()
+
+    def set_read_only_roots(self, roots: Sequence[Path | str]) -> None:
+        """Replace temporary read-only directories for active Skill packages."""
+        self._sandbox.set_read_only_roots(roots)
 
     async def allow_always(self, rule: str) -> Path:
         """Persist an exact allow rule atomically to the local YAML file and apply it immediately."""

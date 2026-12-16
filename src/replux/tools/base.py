@@ -124,6 +124,15 @@ class PlanVerification:
 
 
 @dataclass(frozen=True)
+class SkillToolApproval:
+    """Origin details shown when an exclusive Skill script tool asks for approval."""
+
+    skill_name: str
+    entrypoint: str
+    script: Path
+
+
+@dataclass(frozen=True)
 class PreparedToolCall:
     """One validated Tool Call ready for permission checks and execution."""
 
@@ -133,6 +142,7 @@ class PreparedToolCall:
     execute: Callable[[], Awaitable[ToolResult]]
     mcp_selection: str | None = None
     plan_verification: PlanVerification | None = None
+    skill_tool: SkillToolApproval | None = None
 
 
 @dataclass(frozen=True)

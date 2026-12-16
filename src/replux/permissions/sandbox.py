@@ -52,6 +52,7 @@ class PathSandbox:
             dict.fromkeys((self._root, *(_normalize_root(item, base=self._root) for item in allowed_paths)))
         )
         self._session = session
+        self._extra_read_only_roots: tuple[Path, ...] = ()
 
     @property
     def root(self) -> Path:
@@ -61,11 +62,20 @@ class PathSandbox:
     def writable_roots(self) -> tuple[Path, ...]:
         return self._writable_roots
 
+    def set_read_only_roots(self, roots: Sequence[Path | str]) -> None:
+        """Replace temporary read-only directories such as active Skill packages."""
+        if isinstance(roots, (str, bytes, Path)):
+            raise TypeError("roots must be a sequence of paths, not a single string or Path.")
+        self._extra_read_only_roots = tuple(dict.fromkeys(_normalize_root(item, base=self._root) for item in roots))
+
     @property
     def read_only_roots(self) -> tuple[Path, ...]:
-        if self._session is None:
-            return ()
-        return tuple(path.resolve(strict=False) for path in self._session.read_only_paths)
+        session_roots = (
+            tuple(path.resolve(strict=False) for path in self._session.read_only_paths)
+            if self._session is not None
+            else ()
+        )
+        return tuple(dict.fromkeys((*session_roots, *self._extra_read_only_roots)))
 
     def _is_writable(self, resolved: Path) -> bool:
         if self._session is not None and self._session.protects(resolved):
@@ -100,6 +110,8 @@ class PathSandbox:
             return f"Path {str(raw_path)!r} resolves to {resolved}, which is inside a read-only allowed directory."
         if any(resolved.is_relative_to(allowed) for allowed in self._writable_roots):
             return None
+        if not read_only and any(resolved.is_relative_to(allowed) for allowed in self._extra_read_only_roots):
+            return f"Path {str(raw_path)!r} resolves to {resolved}, which is inside a read-only allowed directory."
         return f"Path {str(raw_path)!r} resolves to {resolved}, which is outside the allowed directories."
 
     def check(self, tool_name: str, params: Mapping[str, Any]) -> str | None:

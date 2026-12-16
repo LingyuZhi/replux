@@ -1,5 +1,6 @@
 """Run one short Bash command and keep its output bounded."""
 
+from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
 import os
@@ -137,26 +138,60 @@ class RunCommandTool(Tool[RunCommandParams]):
             return error_result(
                 "cwd_not_a_directory", f"Working directory is not a directory: {cwd}.", cwd=str(cwd),
             )
-        log_path = self._session.create_log()
-        with log_path.open("wb", buffering=0) as log_file:
-            capture = _Capture(log_file, byte_limit=self.byte_limit, log_limit=self.log_limit)
-            try:
-                outcome = await run_process_group(
-                    # Privileged Bash ignores BASH_ENV and imported shell functions/options.
-                    [self._bash, *(["-p"] if plan_mode else []), "-c", params.command],
-                    cwd=cwd,
-                    env=env,
-                    on_output=capture.add,
-                    timeout_seconds=float(params.timeout_seconds),
-                    grace_seconds=self.grace_seconds,
-                )
-            except OSError as error:
-                message = f"Cannot run the command: {error.strerror or 'unknown error'}."
-                return ToolResult(
-                    "error", message, "command_failed", {"cwd": str(cwd), "exit_code": None},
-                    log=CommandLog(str(log_path), len(message)),
-                )
-        return _result(outcome, capture, log_path=log_path, cwd=cwd, params=params, line_limit=self.line_limit)
+        return await run_logged_process(
+            # Privileged Bash ignores BASH_ENV and imported shell functions/options.
+            [self._bash, *(["-p"] if plan_mode else []), "-c", params.command],
+            cwd=cwd,
+            session=self._session,
+            timeout_seconds=float(params.timeout_seconds),
+            grace_seconds=self.grace_seconds,
+            line_limit=self.line_limit,
+            byte_limit=self.byte_limit,
+            log_limit=self.log_limit,
+            tail_lines=params.tail_lines,
+            env=env,
+        )
+
+
+async def run_logged_process(
+    argv: Sequence[str],
+    *,
+    cwd: Path,
+    session: SessionDirectory,
+    timeout_seconds: float,
+    grace_seconds: float = PROCESS_TERMINATION_GRACE_SECONDS,
+    line_limit: int = COMMAND_OUTPUT_LINE_LIMIT,
+    byte_limit: int = COMMAND_OUTPUT_BYTE_LIMIT,
+    log_limit: int = COMMAND_LOG_BYTE_LIMIT,
+    tail_lines: int | None = None,
+    env: dict[str, str] | None = None,
+    stdin_data: bytes | None = None,
+    subject: str = "Command",
+) -> ToolResult:
+    """Run one process group, log its merged output, and return a bounded ToolResult."""
+    log_path = session.create_log()
+    with log_path.open("wb", buffering=0) as log_file:
+        capture = _Capture(log_file, byte_limit=byte_limit, log_limit=log_limit)
+        try:
+            outcome = await run_process_group(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin_data=stdin_data,
+                on_output=capture.add,
+                timeout_seconds=timeout_seconds,
+                grace_seconds=grace_seconds,
+            )
+        except OSError as error:
+            message = f"Cannot run the {subject.lower()}: {error.strerror or 'unknown error'}."
+            return ToolResult(
+                "error", message, "command_failed", {"cwd": str(cwd), "exit_code": None},
+                log=CommandLog(str(log_path), len(message)),
+            )
+    return _result(
+        outcome, capture, log_path=log_path, cwd=cwd, timeout_seconds=timeout_seconds,
+        tail_lines=tail_lines, line_limit=line_limit, subject=subject,
+    )
 
 
 def _resolve_cwd(root: Path, cwd: str | None) -> Path:
@@ -234,47 +269,51 @@ def _result(
     *,
     log_path: Path,
     cwd: Path,
-    params: RunCommandParams,
+    timeout_seconds: float,
+    tail_lines: int | None,
     line_limit: int,
+    subject: str,
 ) -> ToolResult:
     limited = outcome.output_limited or capture.limited
     notes: list[str] = []
     details: dict[str, object] = {"exit_code": outcome.return_code, "cwd": str(cwd)}
     status: ToolStatus
     error_code: str | None = None
+    lower = subject.lower()
+    timeout_text = f"{int(timeout_seconds)}" if float(timeout_seconds).is_integer() else f"{timeout_seconds:g}"
     if outcome.cancelled:
         status = "cancelled"
-        notes.append("Command was cancelled and its process group was stopped.")
+        notes.append(f"{subject} was cancelled and its process group was stopped.")
     elif limited:
         status = "error"
         error_code = "output_limit_exceeded"
-        notes.append(f"Command stopped because captured output reached the {_byte_text(capture.log_limit)} log limit.")
+        notes.append(f"{subject} stopped because captured output reached the {_byte_text(capture.log_limit)} log limit.")
     elif outcome.timed_out:
         status = "error"
         error_code = "timeout"
-        notes.append(f"Command timed out after {params.timeout_seconds} seconds and its process group was stopped.")
+        notes.append(f"{subject} timed out after {timeout_text} seconds and its process group was stopped.")
     elif outcome.return_code != 0:
         status = "error"
         error_code = "command_failed"
-        notes.append(f"Command failed with exit code {outcome.return_code}.")
+        notes.append(f"{subject} failed with exit code {outcome.return_code}.")
     else:
         status = "success"
-        notes.append(f"Command finished with exit code {outcome.return_code}.")
+        notes.append(f"{subject} finished with exit code {outcome.return_code}.")
     if limited:
-        notes.append(f"The log at {log_path} contains only the captured prefix, not the complete command output.")
+        notes.append(f"The log at {log_path} contains only the captured prefix, not the complete {lower} output.")
         details["log_path"] = str(log_path)
         details["log_contents"] = "captured prefix only"
     if status != "success":
-        notes.append("Changes the command already made were kept.")
+        notes.append(f"Changes the {lower} already made were kept.")
         details["side_effects"] = "kept"
     tail = capture.tail
-    if params.tail_lines is not None:
-        line_limit = min(line_limit, params.tail_lines)
-    preview = tail.finish(line_limit, prefer_whole_lines=params.tail_lines is not None)
+    if tail_lines is not None:
+        line_limit = min(line_limit, tail_lines)
+    preview = tail.finish(line_limit, prefer_whole_lines=tail_lines is not None)
     shown = _utf8_slice(preview).decode("utf-8", errors="replace")
     truncated = tail.cut_lines or tail.cut_bytes
     lines = shown.removesuffix("\n").count("\n") + 1 if shown else 0
-    if lines and (truncated or params.tail_lines is not None):
+    if lines and (truncated or tail_lines is not None):
         details["start_line"] = tail.start_line
         details["end_line"] = tail.start_line + lines - 1
     if truncated:

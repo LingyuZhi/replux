@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sys
 
 import pytest
 from textual.widgets import TextArea
@@ -39,7 +40,15 @@ async def test_model_loads_the_same_instructions_and_arguments_as_the_slash_comm
     package = workspace / ".agents/skills/draft"
     install(package / "SKILL.md", "name: draft\ndescription: Assemble release notes.", "Review <$ARGUMENTS>.")
     (package / "guide.md").write_text("Private reference.")
-    (package / "tool.json").write_text('[{"name": "private_tool"}]')
+    helper = package / "helper.py"
+    helper.write_text(f"#!{sys.executable}\nprint('ok')\n")
+    helper.chmod(0o755)
+    (package / "tool.json").write_text(json.dumps([{
+        "name": "private_tool",
+        "description": "Private package helper.",
+        "input_schema": {"type": "object"},
+        "script": "helper.py",
+    }]))
     args = "  first  line\n  next  "
     transport = RecordingTransport([
         tool_response(protocol, skill_call("select", "draft", arguments=args)),

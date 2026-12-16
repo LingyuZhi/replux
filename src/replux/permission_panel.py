@@ -47,7 +47,8 @@ class PermissionPanel(Vertical):
     PermissionPanel > VerticalScroll { height: 20vh; min-height: 1; max-height: 8; scrollbar-size: 1 1; }
     PermissionPanel > .verification-details { height: auto; max-height: 36vh; }
     PermissionPanel > .mcp-details { min-height: 4; max-height: 5; }
-    PermissionPanel > .mcp-details.expanded { height: 36vh; max-height: 16; }
+    PermissionPanel > .skill-details { height: auto; max-height: 8; }
+    PermissionPanel > .expanded { height: 36vh; max-height: 16; }
     PermissionPanel > .permission-hint { color: $text-muted; }
     """
 
@@ -74,14 +75,27 @@ class PermissionPanel(Vertical):
                     f"Command: {self._arguments['command']}",
                     markup=False,
                 )
-        elif request.mcp_selection is not None:
-            server, _, original = request.mcp_selection.partition("/")
+        elif request.mcp_selection is not None or request.skill_tool is not None:
+            headers: tuple[str, ...]
+            if request.mcp_selection is not None:
+                server, _, original = request.mcp_selection.partition("/")
+                headers = (f"Server: {server}  Tool: {original}",)
+                details_class = "mcp-details"
+            else:
+                assert request.skill_tool is not None
+                skill_tool = request.skill_tool
+                headers = (
+                    f"Skill: {skill_tool.skill_name}  Tool: {request.tool_name}",
+                    f"Script: {skill_tool.entrypoint} ({skill_tool.script})",
+                )
+                details_class = "skill-details"
             preview, hidden = _argument_preview(self._arguments)
             if hidden:
                 self._preview = preview
-            with VerticalScroll(classes="mcp-details"):
-                yield Static(f"Server: {server}  Tool: {original}", markup=False)
-                yield Static(preview, classes="mcp-arguments", markup=False)
+            with VerticalScroll(classes=details_class):
+                for line in headers:
+                    yield Static(line, markup=False)
+                yield Static(preview, classes="tool-arguments", markup=False)
                 yield Static(f"Reason: {request.reason}", markup=False)
             if "allow_session" in request.allowed_decisions:
                 yield Static(
@@ -107,7 +121,7 @@ class PermissionPanel(Vertical):
             return
         self._expanded = not self._expanded
         text = json.dumps(self._arguments, ensure_ascii=False, indent=2) if self._expanded else self._preview
-        self.query_one(".mcp-arguments", Static).update(text)
+        self.query_one(".tool-arguments", Static).update(text)
         self.query_one(".permission-hint", Static).update(self._hint())
         details = self.query_one(VerticalScroll)
         details.set_class(self._expanded, "expanded")

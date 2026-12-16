@@ -47,11 +47,13 @@ from replux.tools.base import RegisteredTool, ToolScope, error_result
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import UserInput
+from replux.tools.skill_tool import SkillScriptTool
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.skills import (
-    ActivateSkill, SkillEntry, allowed_tools, check_skill_entry, check_skill_tools, discover_skills, reload_skill,
+    ActivateSkill, SkillEntry, SkillToolSpec, allowed_tools, check_skill_entry, check_skill_tools, discover_skills,
+    reload_skill,
 )
 
 if TYPE_CHECKING:
@@ -158,6 +160,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._pending_permissions: dict[str, _PendingPermission] = {}
         self._rules_version = 0
         self._memory_updates: MemoryUpdates[ContextItem] | None = None
+        self._registered_skill_tools: dict[str, SkillScriptTool] = {}
+        self._pending_load_skills: dict[str, SkillEntry] = {}
         self.switch_session()
 
     def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
@@ -180,11 +184,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         instructions, self._session_warnings = load_instructions(root, project_root)
         self._scanned_skills, self._skill_discovery_warnings = discover_skills(root, project_root)
         self._active_skills: dict[str, ActivateSkill] = {}
-        self._sync_mcp_limits()
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
         self._permissions = checker
+        self._sync_active_skills()
         self._tools.session.bind(self.session.path)
         self._mode: AgentMode = "work"
         self._permission_mode = self._startup_permission_mode or mode
@@ -384,7 +388,25 @@ class Agent(LLMClient, Generic[ContextItem]):
     def active_skills(self) -> Mapping[str, ActivateSkill]:
         return MappingProxyType(self._active_skills)
 
-    def _sync_mcp_limits(self) -> None:
+    def _sync_active_skills(self) -> None:
+        desired: dict[str, tuple[str, SkillToolSpec]] = {}
+        for item in self._active_skills.values():
+            for spec in item.entry.tools:
+                desired[spec.name] = (item.skill.name, spec)
+        for name, tool in list(self._registered_skill_tools.items()):
+            wanted = desired.get(name)
+            if wanted is None or wanted != (tool.skill_name, tool.spec):
+                self._tools.unregister(name)
+                del self._registered_skill_tools[name]
+        for name, (skill_name, spec) in desired.items():
+            if name not in self._registered_skill_tools:
+                tool = SkillScriptTool(skill_name, spec, self._root, self._tools.session)
+                self._tools.register(tool)
+                self._registered_skill_tools[name] = tool
+        packages = [
+            package for item in self._active_skills.values() if (package := item.entry.package_dir) is not None
+        ]
+        self._permissions.set_read_only_roots(packages)
         if self._mcp is not None:
             self._mcp.limit_tools(allowed_tools(self._active_skills.values()))
 
@@ -392,7 +414,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
         if self._active_skills.pop(name.casefold(), None) is None:
             return False
-        self._sync_mcp_limits()
+        self._sync_active_skills()
         if self._on_skills_changed is not None:
             self._on_skills_changed(())
         return True
@@ -403,7 +425,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _known_tool_names(self) -> frozenset[str]:
         mcp = self._mcp.discovered_names if self._mcp is not None else frozenset()
-        return self._tools.registered_names | {LoadSkillTool.name} | mcp
+        return (self._tools.registered_names - self._registered_skill_tools.keys()) | {LoadSkillTool.name} | mcp
 
     def _reload_entry(self, entry: SkillEntry) -> SkillEntry:
         return reload_skill(
@@ -411,9 +433,38 @@ class Agent(LLMClient, Generic[ContextItem]):
             discovering_mcp=self._mcp is not None and self._mcp.discovering,
         )
 
+    def _check_active_tool_conflicts(
+        self, entry: SkillEntry, *, pending: Mapping[str, SkillEntry] = MappingProxyType({}),
+    ) -> SkillEntry:
+        if entry.skill is None or not entry.tools:
+            return entry
+        target = entry.skill.name.casefold()
+        owners: dict[str, str] = {}
+        for active_name, active_item in self._active_skills.items():
+            if active_name != target:
+                for spec in active_item.entry.tools:
+                    owners[spec.name] = active_item.skill.name
+        for pending_name, pending_entry in pending.items():
+            if pending_name != target and pending_entry.skill is not None:
+                for spec in pending_entry.tools:
+                    owners[spec.name] = pending_entry.skill.name
+        for spec in entry.tools:
+            if owner := owners.get(spec.name):
+                return replace(
+                    entry, skill=None,
+                    error=f"tool.json: tool '{spec.name}' conflicts with active Skill '{owner}'.",
+                )
+        return entry
+
+    def _resolve_for_load(self, entry: SkillEntry) -> SkillEntry:
+        resolved = self._check_active_tool_conflicts(self._reload_entry(entry), pending=self._pending_load_skills)
+        if resolved.skill is not None and not resolved.model_error:
+            self._pending_load_skills[resolved.skill.name.casefold()] = resolved
+        return resolved
+
     def resolve_skill(self, name: str) -> SkillEntry | None:
         entries = self.skills.get(name.casefold())
-        return self._reload_entry(entries[0]) if entries else None
+        return self._check_active_tool_conflicts(self._reload_entry(entries[0])) if entries else None
 
     def reload_skills(self) -> tuple[str, ...]:
         self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
@@ -434,7 +485,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._tools.unregister(LoadSkillTool.name)
         self.skills = catalog
         if self.skills:
-            self._tools.register(LoadSkillTool(self.skills, self._reload_entry))
+            self._tools.register(LoadSkillTool(self.skills, self._resolve_for_load))
         if not new_session and self._on_skills_changed is not None:
             added = () if reloaded else tuple(warning for warning in warnings if warning not in previous)
             self._on_skills_changed(added)
@@ -719,7 +770,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             pending.skill_replay.append(self._adapter.user_message(activation.prompt()))
         pending.skills[name] = activation
         self._active_skills[name] = activation
-        self._sync_mcp_limits()
+        self._sync_active_skills()
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
@@ -800,7 +851,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             )
             if skill is not None:
                 # A slash command can arrive before its MCP dependencies are known.
-                checked = check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False)
+                checked = self._check_active_tool_conflicts(
+                    check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False),
+                )
                 if failure := checked.manual_error:
                     reason = "failed"
                     final_events.append(AgentFailed(LLMError(failure), turn_id=turn_id))
@@ -1022,7 +1075,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._active_skills = {
                 name: item for name, item in self._active_skills.items() if item.skill.scope == "session"
             }
-            self._sync_mcp_limits()
+            self._sync_active_skills()
             self._active_budget = None
             if pending_usage is not None:
                 final_events.append(pending_usage)
@@ -1119,6 +1172,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     allowed_decisions=allowed_decisions,
                     mcp_selection=prepared.mcp_selection,
                     plan_verification=prepared.plan_verification,
+                    skill_tool=prepared.skill_tool,
                 )
             )
             ready.set()
@@ -1241,46 +1295,50 @@ class Agent(LLMClient, Generic[ContextItem]):
 
         offset = 0
         failed = False
-        for group in batch.groups:
-            if failed:
-                for call in calls[offset:]:
-                    yield batch.record(call, ToolResult.skipped_after_failure())
-                return
-            end = group.end
-            next_call = offset
-            running: set[asyncio.Task[None]] = set()
-            try:
-                while running or next_call < end:
-                    while next_call < end and len(running) < group.limit:
-                        task = asyncio.create_task(run(calls[next_call]))
-                        task.add_done_callback(lambda _: ready.set())
-                        running.add(task)
-                        next_call += 1
-                    await ready.wait()
-                    ready.clear()
-                    done = {task for task in running if task.done()}
-                    for task in done:
-                        task.result()
-                    running.difference_update(done)
-                    while pending:
-                        yield pending.popleft()
-            finally:
-                # Stop and join every operation, even when delivery is paused or
-                # a sibling raised a defect. Repeated cancellation cannot cut cleanup short.
-                for task in running:
-                    if not task.done():
-                        task.cancel()
-                finishing = asyncio.gather(*running, return_exceptions=True)
-                while not finishing.done():
-                    try:
-                        await asyncio.shield(finishing)
-                    except asyncio.CancelledError:
-                        pass
-                for outcome in finishing.result():
-                    if isinstance(outcome, BaseException):
-                        raise outcome
-            failed = any(batch.finished[call.id].result.status != "success" for call in calls[offset:end])
-            offset = end
+        self._pending_load_skills.clear()
+        try:
+            for group in batch.groups:
+                if failed:
+                    for call in calls[offset:]:
+                        yield batch.record(call, ToolResult.skipped_after_failure())
+                    return
+                end = group.end
+                next_call = offset
+                running: set[asyncio.Task[None]] = set()
+                try:
+                    while running or next_call < end:
+                        while next_call < end and len(running) < group.limit:
+                            task = asyncio.create_task(run(calls[next_call]))
+                            task.add_done_callback(lambda _: ready.set())
+                            running.add(task)
+                            next_call += 1
+                        await ready.wait()
+                        ready.clear()
+                        done = {task for task in running if task.done()}
+                        for task in done:
+                            task.result()
+                        running.difference_update(done)
+                        while pending:
+                            yield pending.popleft()
+                finally:
+                    # Stop and join every operation, even when delivery is paused or
+                    # a sibling raised a defect. Repeated cancellation cannot cut cleanup short.
+                    for task in running:
+                        if not task.done():
+                            task.cancel()
+                    finishing = asyncio.gather(*running, return_exceptions=True)
+                    while not finishing.done():
+                        try:
+                            await asyncio.shield(finishing)
+                        except asyncio.CancelledError:
+                            pass
+                    for outcome in finishing.result():
+                        if isinstance(outcome, BaseException):
+                            raise outcome
+                failed = any(batch.finished[call.id].result.status != "success" for call in calls[offset:end])
+                offset = end
+        finally:
+            self._pending_load_skills.clear()
 
     async def aclose(self) -> None:
         self._closed = True

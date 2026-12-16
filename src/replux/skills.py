@@ -2,12 +2,18 @@
 
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+import errno
+import json
+import os
 from pathlib import Path
 import re
-from typing import Annotated, Literal
+import stat
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
+
+from replux.mcp_schema import input_schema_error
 
 
 BUILTIN_SKILLS = Path(__file__).with_name("builtin_skills")
@@ -45,6 +51,24 @@ class Skill(BaseModel):
 
 
 @dataclass(frozen=True)
+class SkillToolSpec:
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    entrypoint: str
+    script: Path
+
+
+class _ToolManifestItem(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    name: str = Field(max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    description: str = Field(pattern=r"\S")
+    input_schema: dict[str, Any]
+    script: str = Field(pattern=r"\S")
+
+
+@dataclass(frozen=True)
 class SkillEntry:
     source: str
     path: Path
@@ -53,6 +77,11 @@ class SkillEntry:
     body: str = ""
     error: str = ""
     allow_implicit_invocation: bool = True
+    tools: tuple[SkillToolSpec, ...] = ()
+
+    @property
+    def package_dir(self) -> Path | None:
+        return self.path.parent if self.path.name == "SKILL.md" else None
 
     @property
     def diagnostic(self) -> str:
@@ -99,8 +128,15 @@ class ActivateSkill:
         elif self.arguments:
             body += f"\n\nTask arguments:\n{self.arguments}"
         duration = "until deactivated" if self.skill.scope == "session" else "for this Turn"
+        package_note = ""
+        if (package := self.entry.package_dir) is not None:
+            package_note = (
+                f"Package directory: {package}\n"
+                "Resolve relative file references in these instructions against the package directory "
+                "(including sibling files and subdirectories). Read package files only when needed.\n"
+            )
         return (
-            f"Active Skill: {self.skill.name}\nSource: {self.entry.path}\n"
+            f"Active Skill: {self.skill.name}\nSource: {self.entry.path}\n{package_note}"
             f"Follow these instructions {duration} within the current mode, permissions and user request.\n\n"
             f"{body}"
         )
@@ -151,6 +187,83 @@ def _allows_implicit_invocation(path: Path) -> bool:
     return allowed
 
 
+def _parse_json_unique(text: str) -> object:
+    def unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON key '{key}'.")
+            result[key] = value
+        return result
+
+    return json.loads(text, object_pairs_hook=unique_object)
+
+
+def _resolve_package_script(package: Path, entrypoint: str) -> Path:
+    if "\x00" in entrypoint or Path(entrypoint).is_absolute():
+        raise ValueError("script must be a relative path inside the Skill package.")
+    pkg_root = package.resolve(strict=False)
+    try:
+        resolved = (package / entrypoint).resolve(strict=False)
+    except RuntimeError as error:
+        raise ValueError(f"script '{entrypoint}' contains a symlink loop.") from error
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise ValueError(f"script '{entrypoint}' contains a symlink loop.") from error
+        raise ValueError(f"cannot resolve script '{entrypoint}': {error.strerror or error}.") from error
+    if not resolved.is_relative_to(pkg_root):
+        raise ValueError(f"script '{entrypoint}' must stay inside the Skill package.")
+    try:
+        info = os.stat(resolved)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ValueError(f"script '{entrypoint}' was not found.") from error
+    except OSError as error:
+        raise ValueError(f"cannot access script '{entrypoint}': {error.strerror or error}.") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError(f"script '{entrypoint}' must be a regular file.")
+    if not (os.access(resolved, os.X_OK) and (info.st_mode & 0o111)):
+        raise ValueError(f"script '{entrypoint}' is not executable.")
+    return resolved
+
+
+def _read_package_tools(path: Path) -> tuple[SkillToolSpec, ...]:
+    if path.name != "SKILL.md":
+        return ()
+    manifest = path.parent / "tool.json"
+    if not manifest.exists() and not manifest.is_symlink():
+        return ()
+    try:
+        raw = _parse_json_unique(manifest.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"{manifest}: invalid JSON ({error.msg}).") from error
+    except (OSError, UnicodeDecodeError, ValueError) as error:
+        raise ValueError(f"{manifest}: {error}") from error
+    if not isinstance(raw, list):
+        raise ValueError(f"{manifest}: expected a JSON array of tool definitions.")
+    seen: set[str] = set()
+    specs: list[SkillToolSpec] = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"{manifest}[{index}]: expected a tool object.")
+        try:
+            parsed = _ToolManifestItem.model_validate(item)
+        except ValidationError as error:
+            issue = error.errors(include_input=False)[0]
+            field = ".".join(map(str, issue["loc"])) or "tool"
+            raise ValueError(f"{manifest}[{index}].{field}: {issue['msg']}") from error
+        if parsed.name in seen:
+            raise ValueError(f"{manifest}[{index}].name: duplicate tool name '{parsed.name}'.")
+        if problem := input_schema_error(parsed.input_schema, field="input_schema"):
+            raise ValueError(f"{manifest}[{index}].input_schema: {problem}")
+        try:
+            script = _resolve_package_script(path.parent, parsed.script)
+        except ValueError as error:
+            raise ValueError(f"{manifest}[{index}].script: {error}") from error
+        seen.add(parsed.name)
+        specs.append(SkillToolSpec(parsed.name, parsed.description, parsed.input_schema, parsed.script, script))
+    return tuple(specs)
+
+
 def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
     try:
         text = path.read_text(encoding="utf-8")
@@ -169,7 +282,9 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
         if not body.strip():
             raise ValueError("Expected a Markdown body.")
         return SkillEntry(
-            source, path, skill, name, body, allow_implicit_invocation=_allows_implicit_invocation(path),
+            source, path, skill, name, body,
+            allow_implicit_invocation=_allows_implicit_invocation(path),
+            tools=_read_package_tools(path),
         )
     except ValidationError as error:
         issue = error.errors(include_input=False)[0]
@@ -228,8 +343,15 @@ def check_skill_entry(
 ) -> SkillEntry:
     if entry.skill is None:
         return entry
+    conflicts = [tool.name for tool in entry.tools if tool.name in registered]
+    if conflicts:
+        return replace(
+            entry, skill=None,
+            error=f"tool.json: tool(s) conflict with existing tool(s): {', '.join(conflicts)}.",
+        )
+    available = registered | {tool.name for tool in entry.tools}
     missing = [
-        tool for tool in entry.skill.allowed_tools if tool not in registered
+        tool for tool in entry.skill.allowed_tools if tool not in available
         and not (discovering_mcp and (tool == "load_mcp_tools" or tool.startswith("mcp__")))
     ]
     if missing:

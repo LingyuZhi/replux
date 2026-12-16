@@ -5,7 +5,7 @@ from typing import Literal, TYPE_CHECKING
 
 from replux.permissions.types import PermissionResolution
 from replux.tools import ToolResult
-from replux.tools.base import PlanVerification
+from replux.tools.base import PlanVerification, SkillToolApproval
 from replux.tools.request_user_input import UserInput
 
 if TYPE_CHECKING:
@@ -104,6 +104,7 @@ class PermissionRequested(EventLocation):
     allowed_decisions: tuple[PermissionResolution, ...]
     mcp_selection: str | None = None
     plan_verification: PlanVerification | None = None
+    skill_tool: SkillToolApproval | None = None
 
 
 @dataclass(frozen=True)

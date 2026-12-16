@@ -369,6 +369,9 @@ def _append_skill_metadata(lines: list[str], entry: SkillEntry, *, detailed: boo
             f"  allowedTools: {tools}",
             f"  allowed-tools: {skill.external_tools or 'none'} (no permissions granted)",
         ))
+        if entry.tools:
+            declared = ", ".join(f"{tool.name} ({tool.entrypoint})" for tool in entry.tools)
+            lines.append(f"  tools: {declared}")
 
 
 def _skill(context: CommandContext) -> CommandResult:

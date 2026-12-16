@@ -7,17 +7,14 @@ from functools import partial
 import json
 from typing import Any
 
-from jsonschema import ValidationError  # type: ignore[import-untyped]
 from mcp import ClientSession, MCPError, Tool as MCPTool
 from mcp.types import (
     CONNECTION_CLOSED, HEADER_MISMATCH, INTERNAL_ERROR, INVALID_REQUEST, MISSING_REQUIRED_CLIENT_CAPABILITY, PARSE_ERROR,
     URL_ELICITATION_REQUIRED, CallToolResult, InputRequiredResult, TextResourceContents,
 )
 from pydantic import Field, ValidationError as ResponseValidationError
-from referencing import Registry
-from referencing.exceptions import Unresolvable
 
-from replux.mcp_schema import input_validator_class
+from replux.mcp_schema import compile_input_validator, parse_schema_arguments
 from replux.tools.base import (
     FILE_OPERATION_TIMEOUT_SECONDS, OUTPUT_LIMIT_BYTES, PreparedToolCall, RegisteredTool, Tool, ToolCategory,
     ToolDefinition, ToolParams, ToolResult, ToolScope, error_result, run_file_operation,
@@ -122,8 +119,7 @@ class MCPToolWrapper(RegisteredTool):
         self.response_closed = response_closed
         self.timeout_seconds = timeout_seconds
         self.redact = redact
-        validator = input_validator_class(tool.input_schema)
-        self.validator = validator(tool.input_schema, registry=Registry())
+        self.validator = compile_input_validator(tool.input_schema)
 
     def definition(self) -> ToolDefinition:
         return self._definition
@@ -135,17 +131,11 @@ class MCPToolWrapper(RegisteredTool):
     async def prepare(self, arguments: str, *, scope: ToolScope) -> PreparedToolCall | ToolResult:
         if scope == "plan" and not self.plan_allowed:
             return self.plan_denied()
-        try:
-            params = json.loads(arguments)
-            self.validator.validate(params)
-        except json.JSONDecodeError as error:
-            return error_result("invalid_arguments", f"Invalid JSON for {self.name}: {error.msg}.")
-        except ValidationError as error:
-            return error_result("invalid_arguments", f"Invalid arguments at {error.json_path}: {error.message}.")
-        except Unresolvable:
-            return error_result("invalid_arguments", f"Unresolved inputSchema reference for {self.name}.")
+        parsed = parse_schema_arguments(self.name, arguments, self.validator)
+        if isinstance(parsed, str):
+            return error_result("invalid_arguments", parsed)
         return PreparedToolCall(
-            self.name, params, self.category, partial(self.execute, params), mcp_selection=self.selection,
+            self.name, parsed, self.category, partial(self.execute, parsed), mcp_selection=self.selection,
         )
 
     def _redact_data(self, value: object) -> object:

@@ -6,6 +6,7 @@ a command can exit while a child that ignored the first signal is still running.
 
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -75,22 +76,25 @@ async def run_process_group(
     timeout_seconds: float,
     grace_seconds: float = PROCESS_TERMINATION_GRACE_SECONDS,
     env: dict[str, str] | None = None,
+    stdin_data: bytes | None = None,
 ) -> ProcessOutcome:
-    """Run argv in its own session. stdin is closed. stdout and stderr are merged.
+    """Run argv in its own session. stdout and stderr are merged.
 
-    on_output receives each chunk and returns False when capture must stop.
-    Timeout, cancellation, and a False return all finish the process group before
-    this coroutine returns. Cancellation is reported on the outcome; it is not re-raised.
+    When stdin_data is None, stdin is closed. When bytes are provided, they are written to
+    stdin and closed concurrently with reading output. on_output receives each chunk and
+    returns False when capture must stop. Timeout, cancellation, and a False return all
+    finish the process group before this coroutine returns. Cancellation is reported on
+    the outcome; it is not re-raised.
     """
     creating = asyncio.create_task(asyncio.create_subprocess_exec(
         *argv,
         cwd=os.fspath(cwd),
         env=env,
-        stdin=subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         start_new_session=True,
-        preexec_fn=_close_stdin,
+        preexec_fn=None if stdin_data is not None else _close_stdin,
     ))
     cancel_requested = False
     # A child can already be running while subprocess setup is still awaited.
@@ -111,6 +115,13 @@ async def run_process_group(
         process.kill()
         await process.wait()
         raise RuntimeError(f"Command process {pid} stayed in process group {pgid}.")
+    writer: asyncio.Task[None] | None = None
+    if stdin_data is not None:
+        if cancel_requested:
+            assert process.stdin is not None
+            process.stdin.close()
+        else:
+            writer = asyncio.create_task(_write_stdin(process, stdin_data))
     reader = asyncio.create_task(_read_output(process, on_output))
     timed_out = False
     deadline = time.monotonic() + timeout_seconds
@@ -139,6 +150,11 @@ async def run_process_group(
             remaining=deadline - time.monotonic(),
             parent=parent,
         ))
+        if writer is not None:
+            if not writer.done():
+                writer.cancel()
+            with suppress(asyncio.CancelledError):
+                await _shield(writer)
         if forced_timeout:
             timed_out = True
         if saw_cancel:
@@ -165,6 +181,20 @@ async def run_process_group(
 
 def _close_stdin() -> None:
     os.close(0)
+
+
+async def _write_stdin(process: asyncio.subprocess.Process, data: bytes) -> None:
+    assert process.stdin is not None
+    try:
+        if data:
+            process.stdin.write(data)
+            await process.stdin.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass
+    finally:
+        process.stdin.close()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            await process.stdin.wait_closed()
 
 
 async def _read_output(process: asyncio.subprocess.Process, on_output: Callable[[bytes], bool]) -> str:

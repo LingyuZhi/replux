@@ -1,10 +1,11 @@
 """Check MCP input schemas against their declared JSON Schema dialect."""
 
 from dataclasses import dataclass
+import json
 from typing import Any, TYPE_CHECKING
 
 from anyio.abc import ObjectReceiveStream, ObjectSendStream
-from jsonschema import SchemaError  # type: ignore[import-untyped]
+from jsonschema import SchemaError, ValidationError as JSONSchemaValidationError  # type: ignore[import-untyped]
 from jsonschema.validators import validator_for  # type: ignore[import-untyped]
 from mcp import JSONRPCError, JSONRPCRequest, JSONRPCResponse, Tool
 from mcp.shared.message import SessionMessage
@@ -76,6 +77,29 @@ def input_validator_class(schema: dict[str, Any]) -> Any:
     return validator_for({"$schema": dialect}, default=None)
 
 
+def compile_input_validator(schema: dict[str, Any]) -> Any:
+    validator = input_validator_class(schema)
+    assert validator is not None
+    return validator(schema, registry=Registry())
+
+
+def parse_schema_arguments(
+    tool_name: str, arguments: str, validator: Any, *, field: str = "inputSchema",
+) -> dict[str, Any] | str:
+    """Parse JSON arguments and validate them against a compiled JSON Schema validator."""
+    try:
+        params = json.loads(arguments)
+        validator.validate(params)
+    except json.JSONDecodeError as error:
+        return f"Invalid JSON for {tool_name}: {error.msg}."
+    except JSONSchemaValidationError as error:
+        return f"Invalid arguments at {error.json_path}: {error.message}."
+    except Unresolvable:
+        return f"Unresolved {field} reference for {tool_name}."
+    assert isinstance(params, dict)
+    return params
+
+
 def filter_tool_page(tools: list[Any]) -> list[str]:
     """Remove unusable entries before SDK page validation and report them individually."""
     valid = []
@@ -92,7 +116,7 @@ def filter_tool_page(tools: list[Any]) -> list[str]:
             continue
         if not tool.name:
             errors.append("Missing tool name.")
-        elif problem := _input_schema_error(tool.input_schema):
+        elif problem := input_schema_error(tool.input_schema):
             errors.append(f"{tool.name}: {problem}")
         else:
             valid.append(entry)
@@ -100,16 +124,16 @@ def filter_tool_page(tools: list[Any]) -> list[str]:
     return errors
 
 
-def _input_schema_error(schema: dict[str, Any]) -> str | None:
+def input_schema_error(schema: dict[str, Any], *, field: str = "inputSchema") -> str | None:
     if schema.get("type") != "object":
-        return "inputSchema must describe an object."
+        return f"{field} must describe an object."
     validator = input_validator_class(schema)
     if validator is None:
-        return "unsupported inputSchema dialect."
+        return f"unsupported {field} dialect."
     try:
         validator.check_schema(schema)
     except SchemaError as error:
-        return f"invalid inputSchema at {error.json_path} ({error.validator})."
+        return f"invalid {field} at {error.json_path} ({error.validator})."
 
     # Walk schema positions, not example/default data that happens to contain "$ref".
     root = specification_with(schema.get("$schema", DEFAULT_DIALECT)).create_resource(schema)
@@ -124,8 +148,8 @@ def _input_schema_error(schema: dict[str, Any]) -> str | None:
                 try:
                     target = resolver.lookup(resource.contents[key])
                 except (Unresolvable, ValueError):
-                    return f"unresolved inputSchema reference ({key})."
+                    return f"unresolved {field} reference ({key})."
                 if not isinstance(target.contents, (dict, bool)):
-                    return f"inputSchema reference ({key}) must point to a schema."
+                    return f"{field} reference ({key}) must point to a schema."
         pending.extend((child, resolver.in_subresource(child)) for child in resource.subresources())
     return None
