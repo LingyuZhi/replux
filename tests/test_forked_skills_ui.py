@@ -11,9 +11,9 @@ from replux.agent import create_agent
 from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import RecordingTransport, provider_config, request_messages
-from tests.test_load_skill_ui import skill_call
+from tests.test_load_skill_ui import assert_tool_pairs, skill_call
 from tests.test_mcp_discovery import config_file, server
-from tests.test_mcp_tool_calls import load, native_calls
+from tests.test_mcp_tool_calls import load
 from tests.test_mcp_ui import wait_for_approval
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_project_instructions import main_checkout as main_checkout
@@ -148,16 +148,13 @@ async def test_recent_fork_replays_whole_turns_and_excludes_the_loading_turn(wor
     for excluded in (b"Early question.", b"Early reply.", b"Parent SOP.", b"Unfinished Turn contents.", b"delegate",
                      b"tool-signature", b"opaque-offline-data"):
         assert excluded not in child.content
-    assert [c[0] for c in native_calls(json.loads(child.content))] == [k for k, _ in result_pairs(protocol, child)] == [
-        "proof",
-    ]
+    assert_tool_pairs(protocol, child, ["proof"])
     for request in (*parents, resumed, after):
         assert json.loads(request.content)["model"] == "generalist" and b"Parent SOP." in request.content
     for request in (resumed, after):
         assert b"Early reply." in request.content and b"Unfinished Turn contents." in request.content
         assert b"Findings." in request.content and b"Inspect <the notes>." not in request.content
-        calls = [c[0] for c in native_calls(json.loads(request.content))]
-        assert calls == [key for key, _ in result_pairs(protocol, request)] == ["proof", "pending-turn", "delegate"]
+        assert_tool_pairs(protocol, request, ["proof", "pending-turn", "delegate"])
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -183,6 +180,7 @@ async def test_summary_fork_keeps_original_messages_and_tools_in_the_parent(work
         await submit(app, pilot, "Recent task.")
         await submit(app, pilot, "Investigate and brief me.")
         assert "Reported." in screen_text(app) and "History synopsis." not in screen_text(app)
+        assert "History summary for brief · 11 input tokens · 5 output tokens" in screen_text(app)
         await submit(app, pilot, "What was the early answer?")
         assert all(not turn.damaged for turn in agent.session.read_turns())
     *parents, summary, child, resumed, after = transport.requests
@@ -191,22 +189,21 @@ async def test_summary_fork_keeps_original_messages_and_tools_in_the_parent(work
         assert request.url == child.url
     assert json.loads(summary.content)["tool_choice"] == ({"type": "none"} if protocol == "anthropic" else "none")
     assert "Summarize" in request_messages(protocol, summary)[-1]["content"]
-    assert [c[0] for c in native_calls(json.loads(summary.content))] == [k for k, _ in result_pairs(protocol, summary)] == [
-        "evidence",
-    ]
+    assert_tool_pairs(protocol, summary, ["evidence"])
     assert json.loads(child.content)["model"] == "child-model"
     messages = request_messages(protocol, child)
     assert f"Working directory: {Path.cwd()}" in messages[0]["content"] and messages[1]["content"] == "Project rules."
     assert messages[-1]["content"] == "Investigate and brief me."
     assert b"Private briefing instructions." in child.content and b"next steps" in child.content
-    assert b"History synopsis." in child.content and not native_calls(json.loads(child.content))
+    assert b"History synopsis." in child.content
+    assert_tool_pairs(protocol, child, [])
     for original in (b"Early task.", b"Early answer.", b"Recent task.", b"Recent answer.", b"Evidence from the current Turn."):
         assert original in summary.content and original not in child.content
         assert original in resumed.content and original in after.content
     for request in (resumed, after):
         assert b"History synopsis." not in request.content and b"Private briefing instructions." not in request.content
         assert b"Briefing ready." in request.content and b"delegate" in request.content
-        assert [k for k, _ in result_pairs(protocol, request)] == ["evidence", "delegate"]
+        assert_tool_pairs(protocol, request, ["evidence", "delegate"])
 
 
 async def test_fork_only_exposes_its_mcp_selection_inside_the_child(workspace: Path, tmp_path: Path) -> None:

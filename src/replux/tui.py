@@ -30,7 +30,7 @@ from replux.commands import (
 )
 from replux.context_budget import ContextBudget
 from replux.events import (
-    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, MCPWaitChanged,
+    AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, CompactionUsage, MCPWaitChanged,
     PermissionRequested, PlanCompleted, PlanDelta, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
     ToolStarted, TurnFinished, TurnReason, UserInputRequested,
 )
@@ -106,6 +106,17 @@ def _compaction_message(event: CompactionFinished) -> str:
     if event.reason == "cancelled":
         return "Compaction cancelled."
     return f"Compaction {event.reason}. {event.detail}"
+
+
+def _skill_summary_usage(event: CompactionUsage) -> str:
+    counts = (
+        (event.input_tokens, "input tokens"), (event.output_tokens, "output tokens"),
+        (event.cache_read_input_tokens, "cache read"), (event.cache_creation_input_tokens, "cache write"),
+    )
+    parts = [f"{count:,} {label}" for count, label in counts if count is not None]
+    if event.cost is not None:
+        parts.append(f"Cost {event.cost:.10g}")
+    return f"History summary for {event.skill} · " + (" · ".join(parts) or "Usage unavailable")
 
 
 async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Recovery) -> None:
@@ -535,7 +546,7 @@ class Composer(Vertical):
                 self._show_token_counts(self._budget)
 
     def update_budget(self, draft: str = "") -> None:
-        model = self._agent.skill_model or self._model
+        model = self._agent.skill_model(self._model)
         label = self.query_one("#current-model", Static)
         if label.content != model:
             label.update(model)
@@ -1165,6 +1176,8 @@ class RepluxApp(App[None]):
                 thinking, thinking_text, thinking_control = None, "", None
             if isinstance(event, MCPWaitChanged):
                 self._show_activity("Waiting for MCP…" if event.waiting else "Working…")
+            elif isinstance(event, CompactionUsage) and event.skill is not None:
+                await transcript.mount(Static(_skill_summary_usage(event), classes="turn-outcome", markup=False))
             elif isinstance(event, (TextDelta, ReplyCompleted)):
                 if isinstance(event, TextDelta):
                     text += event.text

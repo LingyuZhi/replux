@@ -53,7 +53,7 @@ from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
 from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.skills import (
-    ActivateSkill, SkillEntry, SkillToolSpec, allowed_tools, check_skill_entry, check_skill_tools, discover_skills,
+    ActivateSkill, Skill, SkillEntry, SkillToolSpec, allowed_tools, check_skill_entry, check_skill_tools, discover_skills,
     reload_skill,
 )
 
@@ -474,16 +474,18 @@ class Agent(LLMClient, Generic[ContextItem]):
     def active_skills(self) -> Mapping[str, ActivateSkill]:
         return MappingProxyType(self._chat.skills)
 
-    @property
-    def skill_model(self) -> str | None:
+    def skill_model(self, default: str, skill: Skill | None = None) -> str:
+        if skill is not None and skill.model != "inherit":
+            return skill.model
+        replacing = skill.name if skill is not None and skill.mode == "inline" else None
         # Within a Conversation all explicit selections agree. A fork can override its parent.
         for item in reversed(self._chat.active_chain):
-            if item.skill.model != "inherit":
+            if item.skill.name != replacing and item.skill.model != "inherit":
                 return item.skill.model
-        return None
+        return default
 
     def _sync_active_skills(self) -> None:
-        model = self.skill_model or self._base_adapter.model
+        model = self.skill_model(self._base_adapter.model)
         if model != self._adapter.model:
             self._adapter = self._adapter.for_model(model)
             self._chat.change_model(self._adapter)
@@ -993,7 +995,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         history = self._chat.messages.copy()
         if pending is not None:
             for _, items in pending.steps[:-1]:
-                history.extend(items)
+                # The summary omits the active Skill instructions that preceded these Steps.
+                history.extend(self._adapter.after_prefix_change(items))
         if len(history) == len(self._prefix):
             return ""
         prompt = self._adapter.user_message(
@@ -1042,8 +1045,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return
             if summary:
                 child.messages.append(adapter.user_message(f"Conversation summary (background only):\n{summary}"))
+        self._adapter = adapter.for_model(self.skill_model(self._base_adapter.model, skill.skill))
         self._chat = child
-        self._adapter = adapter.for_model(adapter.model if skill.skill.model == "inherit" else skill.skill.model)
         try:
             with self._mcp.fork_selection() if self._mcp is not None else nullcontext():
                 await self._run_steps(turn, run, scope, skill, delegated=pending is not None)

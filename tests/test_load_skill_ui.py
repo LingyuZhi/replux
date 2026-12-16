@@ -8,6 +8,7 @@ from pathlib import Path
 import signal
 import sys
 
+import httpx2 as httpx
 import pytest
 from textual.widgets import TextArea
 
@@ -31,6 +32,11 @@ from tests.tui_support import screen_text
 
 def skill_call(call_id: str, name: str, **params: object) -> ToolRequest:
     return call_id, "load_skill", (json.dumps({"name": name, **params}),)
+
+
+def assert_tool_pairs(protocol: str, request: httpx.Request, expected: list[str]) -> None:
+    assert [call_id for call_id, _, _ in native_calls(json.loads(request.content))] == expected
+    assert [call_id for call_id, _ in result_pairs(protocol, request)] == expected
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -418,10 +424,7 @@ async def test_inline_model_conflicts_preserve_active_instructions_and_tool_pair
     assert b"Audit instructions." in manual.content and b"Audit instructions." not in after.content
     for request in (manual, after):
         assert signature not in request.content and b"Recorded evidence." in request.content
-        calls = [c[0] for c in native_calls(json.loads(request.content))]
-        assert calls == [key for key, _ in result_pairs(protocol, request)] == [
-            "first", "second", "conflict", "later", "read",
-        ]
+        assert_tool_pairs(protocol, request, ["first", "second", "conflict", "later", "read"])
 
 
 async def test_changing_tools_without_mcp_only_replays_thinking_signed_for_the_same_tools(workspace: Path) -> None:

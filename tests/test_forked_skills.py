@@ -13,7 +13,7 @@ from replux.events import (
 )
 from replux.skills import ActivateSkill
 from tests.support import EXPECTED_STEP_LIMIT, ControlledSSE, RecordingTransport, provider_config, reply_events
-from tests.test_load_skill_ui import skill_call
+from tests.test_load_skill_ui import assert_tool_pairs, skill_call
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_results import LOOKUP, result_config
 from tests.test_mcp_tool_calls import call, load
@@ -219,7 +219,7 @@ async def test_forks_after_recovery_use_only_visible_history_and_whole_recent_tu
     assert b"Private synopsis." in brief.content and b"Retained final Step." not in brief.content
     assert b"Public brief." in recent.content and b"/brief details" in recent.content
     assert b"Whole Turn evidence." in recent.content and b"Whole Turn reply." in recent.content
-    assert [key for key, _ in result_pairs(protocol, recent)] == ["whole"]
+    assert_tool_pairs(protocol, recent, ["whole"])
     for excluded in (b"Interrupted task.", b"Read old details.", b"Retained final Step.", b"Primary Request and Intent"):
         assert excluded not in recent.content
 
@@ -265,6 +265,30 @@ async def test_interrupted_summary_belongs_to_the_loading_step_and_never_starts_
         assert second["error_code"] == "fork_failed" and "summary" in second["output"]
     else:
         assert second["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_summary_drops_thinking_signed_for_an_inline_skill_on_pending_steps(protocol: str) -> None:
+    local = Path(".replux/skills")
+    model = "claude-opus-5-5" if protocol == "anthropic" else "reasoner"
+    install(local / "guide.md", f"name: guide\ndescription: Guide.\nmodel: {model}", "Private guide.")
+    install(local / "brief.md", "name: brief\ndescription: Brief.\nmode: fork\nhistory: summary")
+    transport = RecordingTransport([
+        tool_response(protocol, skill_call("mixed", "brief"), read_call("read", "notes")),
+        tool_response(protocol, skill_call("load", "brief")), text_response(protocol, "Previous progress."),
+        text_response(protocol, "Brief."), text_response(protocol, "Done."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        command = ActivateSkill(agent.skills["guide"][0], "")
+        events = [e async for e in agent.stream_reply("/guide", skill=command)]
+    assert events[-1] == TurnFinished("completed", turn_id=1, step=4)
+    _, retry, summary, child, after = transport.requests
+    signature = b"tool-signature" if protocol == "anthropic" else b"opaque-offline-data"
+    assert signature in retry.content and b"Private guide." in retry.content
+    assert signature not in summary.content and b"Private guide." not in summary.content
+    assert_tool_pairs(protocol, summary, ["mixed", "read"])
+    assert b"Previous progress." in child.content and b"Private guide." not in child.content
+    assert b"Private guide." in after.content and signature in after.content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

@@ -295,6 +295,26 @@ async def test_skill_info_shows_fork_history_and_model_and_isolates_bad_turn_cou
         assert b"zero: Examine files." not in transport.requests[0].content
 
 
+async def test_skill_info_resolves_inheritance_after_replacing_the_active_version(workspace: Path) -> None:
+    guide = workspace / ".replux/skills/guide.md"
+    fields = "name: guide\ndescription: Guide.\nscope: session"
+    install(guide, fields + "\nmodel: fast", "Old guide.")
+    config = provider_config()
+    transport = RecordingTransport([text_response("anthropic", "Ready."), text_response("anthropic", "Replaced.")])
+    app = RepluxApp(create_agent(config, transport=transport), model=config.model)
+    async with app.run_test(size=(140, 40)) as pilot:
+        await submit(app, pilot, "/guide")
+        install(guide, fields, "New guide.")
+        await submit(app, pilot, "/skill reload")
+        await submit(app, pilot, "/skill info guide")
+        catalog, active = screen_text(app).split("active version:")
+        assert f"model: inherit ({config.model})" in catalog and "model: fast" in active
+        await submit(app, pilot, "/guide")
+    first, second = transport.requests
+    assert json.loads(first.content)["model"] == "fast" and b"Old guide." in first.content
+    assert json.loads(second.content)["model"] == config.model and b"New guide." in second.content
+
+
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 @pytest.mark.parametrize("ending", ["failed", "cancelled"])
 @pytest.mark.parametrize("mode", ["inline", "fork"])

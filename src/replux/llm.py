@@ -37,7 +37,7 @@ if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
     from replux.memories import ExtractionResult
     from replux.sessions import SavedTurn, Session
-    from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
+    from replux.skills import ActivateSkill, Skill, SkillCatalog, SkillEntry
 
 
 StreamEvent = AgentEvent
@@ -250,10 +250,9 @@ class LLMClient(ABC):
         """Skills currently active in this open Conversation."""
         return {}
 
-    @property
-    def skill_model(self) -> str | None:
-        """The active Skill override, or None to use the startup model."""
-        return None
+    def skill_model(self, default: str, skill: "Skill | None" = None) -> str:
+        """Apply active model choices and an optional new Skill to the startup model."""
+        return default
 
     def resolve_skill(self, name: str) -> "SkillEntry | None":
         """Re-read the owning Skill definition from disk before invoking it."""

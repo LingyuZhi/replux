@@ -230,7 +230,7 @@ async def _status(context: CommandContext) -> CommandResult:
     branch = await asyncio.to_thread(current_git_branch, meta.cwd)
     budget = agent.context_budget()
     lines = (
-        f"Model: {agent.skill_model or context.ui.model}",
+        f"Model: {agent.skill_model(context.ui.model)}",
         f"Mode: {agent.mode.title()} Mode",
         f"Permissions: {agent.permission_mode}",
         f"Context: ~{budget.input_tokens} / {budget.context_window} tokens",
@@ -349,7 +349,7 @@ def _skill_candidates(context: CommandContext) -> ArgumentCandidates:
     return ArgumentCandidates("", ())
 
 
-def _append_skill_metadata(lines: list[str], entry: SkillEntry, inherited_model: str | None) -> None:
+def _append_skill_metadata(lines: list[str], entry: SkillEntry, detail: CommandContext | None) -> None:
     skill = entry.skill
     if skill is None:
         return
@@ -359,8 +359,10 @@ def _append_skill_metadata(lines: list[str], entry: SkillEntry, inherited_model:
     )
     if not entry.allow_implicit_invocation:
         lines.append("  agents/openai.yaml policy.allow_implicit_invocation: false")
-    if inherited_model is not None:
-        model = f"inherit ({inherited_model})" if skill.model == "inherit" else skill.model
+    if detail is not None:
+        model = detail.agent.skill_model(detail.ui.model, skill)
+        if skill.model == "inherit":
+            model = f"inherit ({model})"
         history: str = skill.history
         if skill.history == "recent":
             history = f"recent · recentTurns: {skill.recent_turns}"
@@ -409,7 +411,7 @@ def _skill(context: CommandContext) -> CommandResult:
             return CommandResult(f"Unknown Skill: {names[0]}", keep_draft=True)
     else:
         raise InvalidArguments
-    inherited_model = (context.agent.skill_model or context.ui.model) if parts[0] == "info" else None
+    detail = context if parts[0] == "info" else None
     lines: list[str] = []
     for name in names:
         active_item = active.get(name)
@@ -417,7 +419,7 @@ def _skill(context: CommandContext) -> CommandResult:
         if not entries and active_item is not None:
             entry = active_item.entry
             lines.append(f"{name} · active ({active_item.skill.scope}, removed) · {entry.source} · {entry.path}")
-            _append_skill_metadata(lines, entry, inherited_model)
+            _append_skill_metadata(lines, entry, detail)
             continue
         for index, entry in enumerate(entries):
             skill = entry.skill
@@ -438,13 +440,13 @@ def _skill(context: CommandContext) -> CommandResult:
                     tag = f"active ({active_item.skill.scope})"
                     status = tag if status == "available" else f"{tag} · {status}"
             lines.append(f"{name} · {status} · {entry.source} · {entry.path}")
-            _append_skill_metadata(lines, entry, inherited_model)
+            _append_skill_metadata(lines, entry, detail)
             if differs:
                 assert active_item is not None
-                if inherited_model is not None or active_item.entry.path != entry.path:
+                if detail is not None or active_item.entry.path != entry.path:
                     lines.append(f"  active version: {active_item.entry.source} · {active_item.entry.path}")
-                if inherited_model is not None:
-                    _append_skill_metadata(lines, active_item.entry, inherited_model)
+                if detail is not None:
+                    _append_skill_metadata(lines, active_item.entry, detail)
     return CommandResult("\n".join(lines) or "No Skills found.")
 
 
