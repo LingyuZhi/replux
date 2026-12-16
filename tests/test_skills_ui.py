@@ -268,7 +268,7 @@ async def test_user_files_override_shared_and_built_in_packages(
 
 @pytest.mark.parametrize(("setting", "expected"), [
     ("context: fork\nhistory: summary", "mode: fork"),
-    ("mode: fork", "mode: fork"),
+    ("mode: fork\nhistory: recent", "mode: fork"),
     ("model: custom", "model: custom"),
 ])
 async def test_declared_execution_settings_are_visible_and_never_silently_ignored(

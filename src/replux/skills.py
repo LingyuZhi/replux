@@ -39,8 +39,8 @@ class Skill(BaseModel):
 
     @property
     def execution_restriction(self) -> str:
-        if self.mode == "fork":
-            return "fork execution is unavailable"
+        if self.mode == "fork" and self.history != "none":
+            return f"history: {self.history} is unavailable"
         if "model" in self.model_fields_set:
             return "model selection is unavailable"
         return ""

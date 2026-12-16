@@ -2,11 +2,12 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+import json
 
 from pydantic import Field
 
 from replux.skills import ActivateSkill, SkillCatalog, SkillEntry
-from replux.tools.base import Tool, ToolParams, ToolResult, error_result
+from replux.tools.base import Tool, ToolParams, ToolResult, error_result, summarize_arguments
 
 
 class LoadSkillParams(ToolParams):
@@ -17,6 +18,31 @@ class LoadSkillParams(ToolParams):
 @dataclass(frozen=True, kw_only=True)
 class SkillLoaded(ToolResult):
     activation: ActivateSkill
+
+
+def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: bool) -> str:
+    """Report effects and failures without replaying file contents, input text or script output."""
+    if isinstance(result, SkillLoaded) or (name == "compact_context" and result.status == "success"):
+        return f"{name} · {result.output}" if at_limit else ""
+    status = result.error_code or result.status
+    if result.log is not None:
+        summary = summarize_arguments(arguments) if name == "run_command" else "Skill script"
+        return f"{summary} · {result.output[:result.log.preview_start].strip()} Log: {result.log.path}"
+    if name == "load_skill":
+        return f"{status} · {result.output}"
+    if result.error_code == "unknown_tool":
+        return f"{name} · {status}"
+    if name.startswith("mcp__") or name == "request_user_input":
+        return f"{name} · {result.to_json(text_only=True)}"
+    if result.error_code == "permission_denied" and name in {"read_file", "write_file", "edit_file"}:
+        return f"{name} · {json.loads(arguments)['path']} · {status} · {result.output}"
+    if name in {"write_file", "edit_file"} or result.status != "success":
+        return f"{name} · {status} · {result.output}"
+    if name == "request_plan_approval":
+        return ""
+    if name in {"read_file", "search_content", "find_files"}:
+        return f"{name} · {status} · {summarize_arguments(arguments)}"
+    return f"{name} · {status}"
 
 
 class LoadSkillTool(Tool[LoadSkillParams]):
@@ -34,7 +60,8 @@ class LoadSkillTool(Tool[LoadSkillParams]):
         self.loaded = bool(summaries)
         self.description = (
             "Load a matching Skill for this Turn. Use this when instructions refer to the Skill tool. "
-            "Call once per Skill, separately from other tools. Follow the instructions in the next Step.\n"
+            "Call once per Skill, separately from other tools. Follow inline instructions in the next Step. "
+            "A fork runs separately and returns its result here.\n"
             + "\n".join(summaries)
         )
 

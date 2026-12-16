@@ -2,8 +2,8 @@
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable
-from contextlib import AsyncExitStack, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AsyncExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -274,6 +274,17 @@ class MCPManager:
         if self._allowed_tools != allowed:
             self._allowed_tools = allowed
             self._refresh(notify=False)
+
+    @contextmanager
+    def fork_selection(self) -> Iterator[None]:
+        """Only restore selections on tools that survived any reconnect."""
+        loaded = {tool for client in self._clients.values() for tool in client.tools if tool.loaded}
+        try:
+            yield
+        finally:
+            for client in self._clients.values():
+                for tool in client.tools:
+                    tool.loaded = tool in loaded
 
     def _refresh(self, *, notify: bool = True) -> None:
         if self._loader.tools:

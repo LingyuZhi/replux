@@ -121,6 +121,8 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
         await content.mount(UserMessage(turn.user_input))
         await show_notes(turn.turn_id, 0)
         for step in turn.steps:
+            if step.fork_result:
+                await content.mount(Static(step.fork_result, classes="turn-status", markup=False))
             if step.thinking.strip():
                 await content.mount(ThinkingView(
                     Static(step.thinking, classes="thinking-content", markup=False),
@@ -848,7 +850,8 @@ class RepluxApp(App[None]):
         else:
             panel.choices.focus()
             heading = next(h for h in self.query(PlanHeading) if h.turn_id == panel.plan.turn_id)
-            heading.scroll_visible(animate=False, top=True)
+            # The review panel reduces the height available to the Transcript.
+            self.call_after_refresh(heading.scroll_visible, animate=False, top=True, immediate=True)
             self._show_activity("Ready")
 
     def _dismiss_panel(self) -> None:

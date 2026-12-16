@@ -2,8 +2,7 @@
 
 import asyncio
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
 
 from replux.events import AgentEvent
@@ -28,10 +27,7 @@ class TurnEvents:
     after the task stops, then observes any error raised by the task.
     """
 
-    def __init__(
-        self, source: AsyncGenerator[AgentEvent, None], *, final_events: deque[AgentEvent] | None = None,
-    ) -> None:
-        self._source = source
+    def __init__(self, produce: Callable[["TurnEvents"], Awaitable[None]]) -> None:
         self._queue: asyncio.Queue[AgentEvent] = asyncio.Queue(EVENT_QUEUE_CAPACITY)
         self._ready = asyncio.Event()
         self._closed = False
@@ -40,10 +36,10 @@ class TurnEvents:
         self._cancel_requested = False
         self._signalled = False
         self._error_reported = False
-        self._final: deque[AgentEvent] = deque() if final_events is None else final_events
+        self.final: deque[AgentEvent] = deque()
         self.follow_up: TurnEvents | None = None
         self._reading_follow_up = False
-        self._task = asyncio.create_task(self._run(), name="agent-turn")
+        self._task = asyncio.create_task(self._run(produce), name="agent-turn")
         self._task.add_done_callback(lambda _: self._ready.set())
 
     @property
@@ -63,32 +59,25 @@ class TurnEvents:
             self._signalled = True
             self._task.cancel()
 
-    async def _run(self) -> None:
+    async def _run(self, produce: Callable[["TurnEvents"], Awaitable[None]]) -> None:
         self._started = True
-        stop_paused = False
-        async with aclosing(self._source) as source:
-            while True:
-                try:
-                    event = await source.athrow(asyncio.CancelledError()) if stop_paused else await anext(source)
-                except StopAsyncIteration:
-                    return
-                stop_paused = False
-                if self._cancel_requested:
-                    self._final.append(event)
-                    # A task cancelled before its first entry still needs to
-                    # enter the producer before asking it to clean up.
-                    if not self._signalled:
-                        self._signalled = True
-                        stop_paused = True
-                    continue
-                try:
-                    await self._queue.put(event)
-                    self._ready.set()
-                except asyncio.CancelledError:
-                    # The yielded event was not queued. Preserve it and resume
-                    # the producer's own cancellation and result-commit path.
-                    self._final.append(event)
-                    stop_paused = True
+        await produce(self)
+
+    async def emit(self, event: AgentEvent) -> None:
+        """Apply the same backpressure to every decision, including nested Skills."""
+        if self._cancel_requested:
+            self.final.append(event)
+            if not self._signalled:
+                # Enter the producer before signalling a pre-start cancellation.
+                self._signalled = True
+                raise asyncio.CancelledError
+            return
+        try:
+            await self._queue.put(event)
+            self._ready.set()
+        except asyncio.CancelledError:
+            self.final.append(event)
+            raise
 
     def __aiter__(self) -> "TurnEvents":
         return self
@@ -103,8 +92,8 @@ class TurnEvents:
                 if not self._queue.empty():
                     return self._queue.get_nowait()
                 if self.done:
-                    if self._final:
-                        return self._final.popleft()
+                    if self.final:
+                        return self.final.popleft()
                     self._result()
                     if self.follow_up is not None:
                         self._reading_follow_up = True
@@ -157,9 +146,9 @@ class TurnEvents:
             await self.wait()
             # A consumer that stops at TurnFinished has finished its Turn.
             # Continuing past it attaches the consumer to the independent request.
-            if self.follow_up is not None and (self._final or self._reading_follow_up):
+            if self.follow_up is not None and (self.final or self._reading_follow_up):
                 await self.follow_up.aclose()
         finally:
-            self._final.clear()
+            self.final.clear()
             while not self._queue.empty():
                 self._queue.get_nowait()

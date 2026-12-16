@@ -53,6 +53,7 @@ class SavedStep:
     plan: PlanDelivery = field(default_factory=PlanDelivery)
     plan_drafts: dict[str, str] = field(default_factory=dict)
     review_context: str | None = None
+    fork_result: str = ""
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -132,7 +133,7 @@ class SavedTurn:
         if not self.committed:
             return
         for step in self.steps:
-            if step.calls or (self.reason == "completed" and not self.damaged):
+            if step.calls or step.fork_result or (self.reason == "completed" and not self.damaged):
                 yield step
 
 
@@ -214,6 +215,8 @@ def _assistant(row: dict[str, Any], protocol: str) -> SavedStep:
     step.plan_drafts = drafts
     if "review_context" in row:
         step.review_context = _text(row, "review_context")
+    if "fork_result" in row:
+        step.fork_result = _text(row, "fork_result")
     if not step.native:
         _require(not calls and not step.feedback)
         return step
@@ -268,7 +271,7 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
             # Only archives written before tool delivery used inline tags.
             plan = parse_legacy_plan(last.text)
     elif reason == "step_limit":
-        _require(last is not None and bool(last.calls) and last.step == step)
+        _require(last is not None and bool(last.calls or last.fork_result) and last.step == step)
     elif last is not None and not last.calls:
         _require(not last.native and last.step == step)
     else:
