@@ -261,7 +261,7 @@ async def test_cancellation_disables_queued_compaction_without_reopening_dismiss
             await asyncio.wait_for(stream.blocked.wait(), 3)
             await pilot.press("/", "c", "o", "m", "ctrl+c")
             await asyncio.wait_for(stream.closing.wait(), 3)
-            assert "Wait for cleanup" in screen_lines(app)[-5]
+            assert "/compact" in screen_lines(app)[-6] and "Wait for cleanup" in screen_lines(app)[-6]
             await pilot.press("tab", "left", "escape")
             assert prompt.text == "/com" and prompt.cursor_location == (0, 3)
         finally:

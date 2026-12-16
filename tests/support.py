@@ -3,7 +3,7 @@
 import asyncio
 from abc import abstractmethod
 from collections import deque
-from collections.abc import AsyncGenerator, AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import aclosing
 from dataclasses import replace
 import json
@@ -26,7 +26,7 @@ from replux.skills import ActivateSkill
 EXPECTED_STEP_LIMIT = 60
 EXPECTED_PLAN_TOOLS = frozenset({
     "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
-    "request_plan_approval",
+    "request_plan_approval", "load_skill",
 })
 SESSION_ENVIRONMENT: dict[str, Any] = {"role": "user", "content": ANY}
 CONTEXT_BUDGET: dict[str, Any] = {"role": "user", "content": ANY}
@@ -498,15 +498,23 @@ class ControlledSSE(httpx.AsyncByteStream):
             raise self.close_error
 
 
+TransportResponse = ControlledSSE | httpx.Response | Callable[[httpx.Request], ControlledSSE | httpx.Response]
+
+
 class RecordingTransport(httpx.MockTransport):
-    def __init__(self, stream: ControlledSSE | Sequence[ControlledSSE | httpx.Response], status_code: int = 200) -> None:
+    def __init__(
+        self, stream: TransportResponse | Sequence[TransportResponse], status_code: int = 200,
+    ) -> None:
         self.requests: list[httpx.Request] = []
         self.closed = False
-        self._streams = deque([stream] if isinstance(stream, ControlledSSE) else stream)
+        self._streams: deque[TransportResponse] = deque(
+            stream if isinstance(stream, Sequence) else [stream],
+        )
 
         def respond(request: httpx.Request) -> httpx.Response:
             self.requests.append(request)
-            response = self._streams.popleft()
+            entry = self._streams.popleft()
+            response = entry(request) if callable(entry) else entry
             if isinstance(response, httpx.Response):
                 return response
             return httpx.Response(
@@ -517,7 +525,7 @@ class RecordingTransport(httpx.MockTransport):
 
         super().__init__(respond)
 
-    def enqueue(self, *streams: ControlledSSE | httpx.Response) -> None:
+    def enqueue(self, *streams: TransportResponse) -> None:
         """Script later responses once an earlier Turn has produced its results."""
         self._streams.extend(streams)
 

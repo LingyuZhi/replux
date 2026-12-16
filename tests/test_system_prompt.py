@@ -66,6 +66,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
         "run_command": {"command", "cwd", "purpose", "timeout_seconds", "tail_lines"},
         "compact_context": {"focus"},
         "request_user_input": {"questions"},
+        "load_skill": {"name", "arguments"},
     }
     descriptions = {tool["name"]: tool["description"].lower() for tool in tools}
     assert "glob" in descriptions["find_files"] and "search_content" in descriptions["find_files"]

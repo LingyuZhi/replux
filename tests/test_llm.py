@@ -12,10 +12,10 @@ import httpx2 as httpx
 import openai
 
 from replux.llm import LLMClient, LLMError, ReplyCompleted, TextDelta, create_client
-from replux.tools import create_default_registry
 from tests.support import (
     SESSION_ENVIRONMENT, reply_content, ControlledSSE, RecordingTransport, provider_config, reply_events, turn_input,
 )
+from tests.test_tool_turn import anthropic_tools, responses_tools
 
 
 @pytest.mark.parametrize(
@@ -122,10 +122,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
         assert body == {
             "model": "custom-model-20261001", "max_tokens": 128000,
             "messages": [SESSION_ENVIRONMENT, *turn_input("  你好，Replux  ")], "stream": True,
-            "tools": [
-                {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
-                for tool in create_default_registry(Path.cwd()).definitions()
-            ],
+            "tools": anthropic_tools(Path.cwd()),
         }
     else:
         assert str(request.url) == "https://gateway.example/anthropic/v2/responses"
@@ -134,13 +131,7 @@ async def test_text_arrives_before_completion_and_completion_waits_for_cleanup(
             "model": "custom-model-20261001",
             "input": [SESSION_ENVIRONMENT, *turn_input("  你好，Replux  ")],
             "stream": True, "store": False,
-            "tools": [
-                {
-                    "type": "function", "name": tool.name, "description": tool.description,
-                    "parameters": tool.input_schema, "strict": False,
-                }
-                for tool in create_default_registry(Path.cwd()).definitions()
-            ],
+            "tools": responses_tools(Path.cwd()),
         }
     assert request.extensions["timeout"] == {
         "connect": 5, "read": 600, "write": 600, "pool": 600

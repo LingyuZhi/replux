@@ -239,7 +239,7 @@ async def test_command_candidates_expand_above_the_prompt_without_moving_it(widt
 async def test_help_lists_current_commands_usage_and_argument_hints(query: str) -> None:
     transport = RecordingTransport(ControlledSSE())
     app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
-    async with app.run_test(size=(100, 55)) as pilot:
+    async with app.run_test(size=(100, 68)) as pilot:
         await pilot.press(*query, "enter")
         screen = screen_text(app)
         usages = [

@@ -10,17 +10,27 @@ from replux.llm import (
     AnthropicAdapter, IncompleteReplyError, ReplyCompleted, StreamEvent, TextDelta, ThinkingDelta,
     ToolFinished, ToolStarted,
 )
-from replux.tools import Tool, ToolParams, ToolRegistry, ToolResult, create_default_registry
+from replux.skills import discover_skills
+from replux.tools import Tool, ToolDefinition, ToolParams, ToolRegistry, ToolResult, create_default_registry
+from replux.tools.load_skill import LoadSkillTool
 from tests.support import (
     CONTEXT_BUDGET, SESSION_ENVIRONMENT, ControlledSSE, RecordingTransport, function_call_events, native_reply, native_tool_use,
     provider_config, reply_content, reply_events, tool_use_events, turn_input,
 )
 
 
+def _default_work_definitions(root: Path) -> list[ToolDefinition]:
+    registry = create_default_registry(root)
+    catalog, _ = discover_skills(root, root)
+    if catalog:
+        registry.register(LoadSkillTool(catalog, lambda entry: entry))
+    return registry.definitions()
+
+
 def anthropic_tools(root: Path) -> list[dict[str, Any]]:
     return [
         {"name": tool.name, "description": tool.description, "input_schema": tool.input_schema}
-        for tool in create_default_registry(root).definitions()
+        for tool in _default_work_definitions(root)
     ]
 
 
@@ -36,7 +46,7 @@ def responses_tools(root: Path) -> list[dict[str, Any]]:
             "type": "function", "name": tool.name, "description": tool.description,
             "parameters": tool.input_schema, "strict": False,
         }
-        for tool in create_default_registry(root).definitions()
+        for tool in _default_work_definitions(root)
     ]
 
 
