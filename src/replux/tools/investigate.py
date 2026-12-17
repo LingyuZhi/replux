@@ -19,10 +19,10 @@ class Investigation(ToolResult):
 class InvestigateTool(Tool[InvestigateParams]):
     name = "investigate"
     description = (
-        "Dispatch a read-only sub-agent with a fresh context to check a project fact. "
-        "Include the relevant paths or symbols. It cannot see the conversation or make decisions for the user. "
-        "While these investigations run, ask independent questions with request_user_input in a separate Step. "
-        "Wait for the evidence before asking dependent questions."
+        "Dispatch a read-only sub-agent with a fresh context. When a Skill delegates fact-finding, "
+        "call investigate before looking up those facts yourself. Include relevant paths or symbols. "
+        "In interviews, start investigations first. Call request_user_input alone in a separate Step for "
+        "each round. Ask independent questions while investigations run and dependent ones after results arrive."
     )
     params_model = InvestigateParams
     category = "read"

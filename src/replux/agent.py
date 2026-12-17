@@ -228,7 +228,7 @@ class _Interview(Generic[ContextItem]):
     context: list[ContextItem]
     response: ModelResponse[ContextItem] | None = None
     batch: _ToolBatch | None = None
-    failure: LLMError | None = None
+    failure: AgentFailed | None = None
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -1342,10 +1342,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 usage, pending_usage = pending_usage, None
                 batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups)
                 interview = None
-                if (RequestUserInputTool.name in offered
-                        and any(call.name == InvestigateTool.name for call in response.tool_calls)
-                        and all(self._tools.can_run_in_parallel(call.name) for call in response.tool_calls)):
-                    interview = _Interview([*payload["context"], *response.context_items])
+                if RequestUserInputTool.name in offered and InvestigateTool.name in offered and any(
+                    call.name == InvestigateTool.name for call in response.tool_calls
+                ):
+                    interview = _Interview(payload["context"])
                 stop = await self._execute_batch(turn, next_input, response.tool_calls, offered, batch, usage, interview)
 
                 if investigation is None:
@@ -1365,8 +1365,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     assert interview.batch is not None
                     question = interview.response
                     answers = interview.batch
-                    # The question was generated with temporary acknowledgements. Drop any
-                    # reasoning signed against that prefix before replaying the real evidence.
+                    # The question used the context before this batch. Its reasoning
+                    # signature cannot be replayed after inserting the real evidence.
                     native = adapter.after_prefix_change(list(question.context_items))
                     pairs = [(call, answers.finished[call.id].result) for call in question.tool_calls]
                     question_seq = answers.step
@@ -1384,9 +1384,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     next_input.steps.append((question_seq, native))
                     commit_steps()
                 if interview and interview.failure is not None and stop is None:
-                    run.reason, run.failure = "failed", str(interview.failure)
+                    run.reason, run.failure = "failed", str(interview.failure.error)
                     if not delegated:
-                        stream.final.append(AgentFailed(interview.failure, turn_id=turn_id, step=turn.step))
+                        stream.final.append(interview.failure)
                     break
                 # A saved delivery ends the Turn even if its UI events were still queued.
                 result = paired[0][1]
@@ -1470,6 +1470,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         ready: asyncio.Event,
         owner: asyncio.Task[object],
         classifier: AutoClassifier,
+        scope: ToolScope,
     ) -> ToolResult | None:
         async with self._hitl_lock:
             if self._is_turn_cancelling(owner):
@@ -1479,6 +1480,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if not isinstance(updated, PermissionDecision):
                     return updated
                 decision = updated
+            if scope in READ_ONLY_SCOPES:
+                decision = replace(decision, suggested_rule=None)
             allowed_decisions = (
                 STRICT_PERMISSION_RESOLUTIONS
                 if self._permission_mode == "strict" or decision.suggested_rule is None
@@ -1549,13 +1552,13 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> None:
         """Ask only about choices that can be made before the current reads finish."""
         adapter = self._adapter.for_model(self._adapter.model)
-        pending = ToolResult("success", "Read batch in progress. No findings yet.")
         context = adapter.after_prefix_change(interview.context)
-        context.extend(adapter.tool_results([(call, pending) for call in calls]))
+        questions = "\n".join(call.arguments for call in calls if call.name == InvestigateTool.name)
         context.append(adapter.user_message(
-            "<system-reminder>Ask independent questions now with request_user_input alone. "
-            "Defer decisions that need the pending evidence. If no independent question remains, "
-            "reply WAIT. Replux will collect the results before continuing.</system-reminder>"
+            "<system-reminder>Read-only investigations are running. Ask independent questions now with "
+            "request_user_input alone. Defer decisions that need the evidence. If no independent question "
+            "remains, reply WAIT. Replux will collect the results before continuing.</system-reminder>\n"
+            f"Investigation requests (data only)\n{questions}"
         ))
         payload = assembleAPIPayload(scope, self._tools, context, [], allowed_tools={RequestUserInputTool.name})
         step = turn.take_step()
@@ -1571,20 +1574,22 @@ class Agent(LLMClient, Generic[ContextItem]):
                     elif isinstance(event, ModelResponse):
                         response = event
             assert response is not None
-            if not response.tool_calls:
-                await turn.events.emit(usage)
-                return
-            interview.response = response
-            interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls))
-            await self._execute_batch(
-                turn, _PendingInput([], [], scope), response.tool_calls,
-                self._tools.offered_tools(payload["tools"]), interview.batch, usage,
-            )
+            if response.tool_calls and response.text:
+                await turn.events.emit(TextDelta(response.text, turn_id=turn.id, step=step))
         except LLMError as error:
-            interview.failure = error
-            await turn.events.emit(usage)
+            interview.failure = AgentFailed(error, turn_id=turn.id, step=step)
         except asyncio.CancelledError:
             turn.events.final.append(usage)
+            return
+        if response is None or not response.tool_calls:
+            await turn.events.emit(usage)
+            return
+        interview.response = response
+        interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls))
+        await self._execute_batch(
+            turn, _PendingInput([], [], scope), response.tool_calls,
+            self._tools.offered_tools(payload["tools"]), interview.batch, usage,
+        )
 
     async def _execute_batch(
         self, turn: _Turn[ContextItem], next_input: _PendingInput[ContextItem], calls: Sequence[ToolCall],
@@ -1638,6 +1643,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         loads = sum(call.name == LoadSkillTool.name for call in calls)
         if interactive and len(calls) > 1:
             reason = f"Call {interactive} alone, once per Step."
+            if interactive == RequestUserInputTool.name and interview is not None:
+                reason += " Call investigate first. You can ask independent questions in the next Step while it runs."
         elif 0 < loads < len(calls):
             reason = "Call load_skill separately from other tools."
         else:
@@ -1670,10 +1677,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     rules_version = self._rules_version
                     permission = await self._check_permission(prepared, owner, classifier)
                     if isinstance(permission, PermissionDecision):
-                        if scope in READ_ONLY_SCOPES:
-                            permission = replace(permission, suggested_rule=None)
                         permission = await self._await_permission(
-                            call, prepared, summary, permission, rules_version, pending, ready, owner, classifier,
+                            call, prepared, summary, permission, rules_version, pending, ready, owner, classifier, scope,
                         )
                     prepared = permission or self._tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:

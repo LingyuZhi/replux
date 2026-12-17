@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 
 from replux.agent import create_agent
-from replux.events import StepCacheUsage, ToolFinished, TurnFinished, UserInputRequested
+from replux.events import (
+    AgentFailed, PermissionRequested, StepCacheUsage, TextDelta, ToolFinished, TurnFinished, UserInputRequested,
+)
 from replux.tools.request_user_input import Answer
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events
 from tests.test_load_skill_ui import assert_tool_pairs, skill_call
@@ -84,6 +86,7 @@ async def test_only_independent_questions_run_before_the_evidence_arrives(protoc
             events.append(event)
             if isinstance(event, UserInputRequested):
                 question = event.request
+                assert any(isinstance(e, TextDelta) and e.step == event.step and e.text for e in events)
                 assert evidence.blocked.is_set() and not evidence.closed
                 if first == "answer":
                     question.submit([Answer("JSON")])
@@ -103,7 +106,8 @@ async def test_only_independent_questions_run_before_the_evidence_arrives(protoc
         assert turn.committed and not turn.damaged
         await complete_turn(agent, "Which formats?")
     _, _, asking, decision, restored = transport.requests
-    assert b"CSV is the default." not in asking.content
+    assert_tool_pairs(protocol, asking, [])
+    assert b"Which export format" in asking.content and b"CSV is the default." not in asking.content
     assert {t["name"] for t in json.loads(asking.content)["tools"]} == {"request_user_input"}
     for request in (decision, restored):
         assert_tool_pairs(protocol, request, ["inspect", "format"])
@@ -256,6 +260,7 @@ async def test_investigation_cannot_share_the_question_batch_or_approve_an_opera
         await complete_turn(agent, "Check the default and ask about exports.")
     rejected = dict(result_pairs("anthropic", transport.requests[1]))
     assert [r["error_code"] for r in rejected.values()] == ["exclusive_tool_batch", "exclusive_tool_batch"]
+    assert "investigate first" in rejected["ask"]["output"]
     assert dict(result_pairs("anthropic", transport.requests[-1]))["illegal"]["status"] == "error"
     assert not Path("out").exists()
 
@@ -283,3 +288,70 @@ async def test_fork_waits_for_its_investigation_before_returning_to_the_parent()
     [(key, report)] = result_pairs("anthropic", parent)
     assert key == "fork" and "Check complete." in report["output"]
     assert "Confirmed TSV." in report["output"] and "defaults.txt" in report["output"]
+
+
+async def test_rechecking_a_queued_investigation_read_cannot_offer_persistent_permission() -> None:
+    Path(".replux").mkdir()
+    Path(".replux/permissions.yaml").write_text("ask: [read_file(parent), read_file(child)]\n")
+    for name in ("parent", "child", "public"):
+        Path(name).write_text(name)
+    transport = RecordingTransport([
+        tool_response("anthropic", read_call("parent", "parent"), FACT),
+        tool_response("anthropic", read_call("child", "child"), read_call("public", "public")),
+        text_response("anthropic", "WAIT"), text_response("anthropic", "Public information."),
+        text_response("anthropic", "Finished."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        parent = None
+        child = None
+        async for event in agent.stream_reply("Check both."):
+            if isinstance(event, PermissionRequested):
+                if event.call_id == "parent":
+                    parent = event
+                else:
+                    child = event
+                    agent.resolve_permission(event.request_id, "deny")
+            if isinstance(event, ToolFinished) and event.call_id == "public":
+                # The sibling read is now waiting behind the parent approval.
+                assert parent is not None
+                agent.resolve_permission(parent.request_id, "allow_session")
+        assert child and child.call_id == "child"
+        assert child.allowed_decisions == ("allow_once", "deny") and child.suggested_rule is None
+        assert not Path(".replux/permissions.local.yaml").exists()
+
+
+async def test_checked_command_after_the_investigation_keeps_its_order_without_blocking_questions() -> None:
+    Path("defaults").write_text("TSV")
+    evidence = ControlledSSE(reply_events(text="TSV required."), gate_after=0)
+    transport = RecordingTransport([
+        tool_response("anthropic", FACT, command_call("check", "cat defaults")), evidence,
+        tool_response("anthropic", call("ask", "request_user_input", questions=[FORMAT])),
+        text_response("anthropic", "Ready."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        agent.switch_mode("plan")
+        order = []
+        async for event in agent.stream_reply("Check export formats and ask about display preferences."):
+            if isinstance(event, UserInputRequested):
+                assert evidence.blocked.is_set() and not evidence.closed
+                event.request.submit([Answer("JSON")])
+            if isinstance(event, ToolFinished):
+                order.append(event.call_id)
+                if event.call_id == "ask":
+                    evidence.release.set()
+        assert order == ["ask", "inspect", "check"]
+    assert_tool_pairs("anthropic", transport.requests[-1], ["inspect", "check", "ask"])
+
+
+async def test_interview_failure_keeps_its_step_when_the_investigation_continues() -> None:
+    Path("notes").write_text("TSV")
+    transport = RecordingTransport([
+        tool_response("anthropic", FACT), tool_response("anthropic", read_call("read", "notes")),
+        ControlledSSE(reply_events()[:-1]), text_response("anthropic", "TSV required."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        events = [e async for e in agent.stream_reply("Check formats.")]
+        assert [e.step for e in events if isinstance(e, AgentFailed)] == [3]
+        assert events[-1] == TurnFinished("failed", turn_id=1, step=4)
+        [turn] = agent.session.read_turns()
+        assert turn.committed and not turn.damaged
