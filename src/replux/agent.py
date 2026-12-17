@@ -44,10 +44,11 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.compact_context import CompactionRequest
-from replux.tools.base import RegisteredTool, ToolScope, error_result
+from replux.tools.base import READ_ONLY_SCOPES, RegisteredTool, ToolScope, error_result
+from replux.tools.investigate import InvestigateTool, Investigation
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
-from replux.tools.request_user_input import UserInput
+from replux.tools.request_user_input import RequestUserInputTool, UserInput
 from replux.tools.skill_tool import SkillScriptTool
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
@@ -92,7 +93,7 @@ class _StepStart:
 
 @dataclass
 class _Conversation(Generic[ContextItem]):
-    """Replay and compaction state for the main Conversation or one sequential fork."""
+    """Replay and compaction state for one Conversation, fork or investigation."""
 
     messages: list[ContextItem]
     skills: dict[str, ActivateSkill] = field(default_factory=dict)
@@ -166,6 +167,13 @@ class _Turn(Generic[ContextItem]):
     archive_step: int = 0
     delivery: tuple[ModelResponse[ContextItem], ToolFinished] | None = None
 
+    def take_step(self) -> int | None:
+        """Reserve a decision without yielding to another branch of this Turn."""
+        if self.step >= MAX_STEPS or self.events.cancel_requested:
+            return None
+        self.step += 1
+        return self.step
+
 
 @dataclass
 class _Run(Generic[ContextItem]):
@@ -211,6 +219,16 @@ class _ToolBatch:
         )
         self.finished[call.id] = event
         return event
+
+
+@dataclass
+class _Interview(Generic[ContextItem]):
+    """One independent question Step, saved after the preceding batch has its real results."""
+
+    context: list[ContextItem]
+    response: ModelResponse[ContextItem] | None = None
+    batch: _ToolBatch | None = None
+    failure: LLMError | None = None
 
 
 class Agent(LLMClient, Generic[ContextItem]):
@@ -886,34 +904,37 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
+        chat: _Conversation[ContextItem] | None = None, adapter: ProtocolAdapter[ContextItem] | None = None,
     ) -> tuple[APIPayload[ContextItem], ContextBudget]:
+        chat = chat or self._chat
+        adapter = adapter or self._adapter
         items = [item for _, step in pending.steps for item in step]
-        prefix = self._chat.messages if history is None else history
-        if self._chat.skills:
+        prefix = chat.messages if history is None else history
+        if chat.skills:
             if history is None and pending.skill_replay is not None:
                 prefix = pending.skill_replay
             else:
                 # Preserve the prefix used to sign each Step until replacement or compaction.
-                prefix = [*prefix, *(self._adapter.user_message(item.prompt()) for item in self._chat.skills.values())]
+                prefix = [*prefix, *(adapter.user_message(item.prompt()) for item in chat.skills.values())]
                 if history is None:
                     pending.skill_replay = prefix
         payload = assembleAPIPayload(
-            pending.scope, self._tools, prefix, items, allowed_tools=self._chat.limits,
+            pending.scope, self._tools, prefix, items, allowed_tools=chat.limits,
         )
         context = payload["context"]
-        if self._chat.resume_reminder is not None:
+        if chat.resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
-            context.append(self._adapter.user_message(
-                f"<system-reminder>Last active {self._chat.resume_reminder} ago. "
+            context.append(adapter.user_message(
+                f"<system-reminder>Last active {chat.resume_reminder} ago. "
                 "Verify the files, dependencies and repository state before continuing. "
                 "They may have changed.</system-reminder>"
             ))
         feedback_at = len(context)
         context.extend(pending.messages)
-        budget = self._adapter.context_budget(
+        budget = adapter.context_budget(
             payload["system_prompt"], context, payload["tools"], calibrate=history is None,
         )
-        context.insert(feedback_at, self._adapter.user_message(budget.feedback))
+        context.insert(feedback_at, adapter.user_message(budget.feedback))
         return payload, budget
 
     def context_budget(self, draft: str = "") -> ContextBudget:
@@ -1069,7 +1090,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             return error_result("step_limit", f"No Steps left to fork Skill '{skill.name}'.")
         child = _Run[ContextItem]()
         await self._fork(turn, child, activation, pending.scope, pending=pending)
-        report = [f"Forked Skill {skill.name} · {child.reason}"]
+        return self._child_result(f"Forked Skill {skill.name}", child)
+
+    def _child_result(self, title: str, child: _Run[ContextItem]) -> ToolResult:
+        report = [f"{title} · {child.reason}"]
         if child.reply is not None:
             report.append(child.reply.text)
         if child.failure:
@@ -1117,26 +1141,38 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _run_steps(
         self, turn: _Turn[ContextItem], run: _Run[ContextItem], scope: ToolScope, skill: ActivateSkill | None,
-        *, delegated: bool = False,
+        *, delegated: bool = False, investigation: Investigation | None = None,
     ) -> None:
         user_input, turn_id, classifier = turn.user_input, turn.id, turn.classifier
         stream = turn.events
-        chat = self._chat
-        archive = None if chat.chain else self.session
+        chat, adapter = self._chat, self._adapter
+        if investigation is not None:
+            user_input = investigation.question
+            chat = _Conversation(self._prefix.copy(), outer=chat.active_chain)
+            adapter = adapter.for_model(adapter.model)
+        archive = None if chat.chain or investigation else self.session
         step = turn.step
         recovery_step: int | None = None
         pending_usage: StepCacheUsage | None = None
         thinking: list[str] = []
         text: list[str] = []
         drafts: dict[str, str] = {}
-        messages = self._request_messages(user_input, self._mode, review=scope == "review")
+        if investigation is not None:
+            messages = [adapter.user_message(
+                "<system-reminder>Read-only investigation. Check the specific project fact below. "
+                "Report concise evidence with file locations and any gaps. Do not run tests, change files "
+                "or decide for the user.</system-reminder>"
+            ), adapter.user_message(user_input)]
+        else:
+            messages = self._request_messages(user_input, self._mode, review=scope == "review")
         next_input = _PendingInput([], messages.copy(), scope)
         if skill is not None:
             self._activate_skill(next_input, skill)
+            adapter = self._adapter
         try:
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             if scope == "review":
-                next_input.messages.insert(0, self._adapter.user_message(await self._review_context(classifier)))
+                next_input.messages.insert(0, adapter.user_message(await self._review_context(classifier)))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
 
@@ -1149,15 +1185,34 @@ class Agent(LLMClient, Generic[ContextItem]):
                 for seq, items in next_input.steps:
                     if next_input.skill_replay is not None:
                         next_input.skill_replay.extend(items)
-                        items = self._adapter.after_prefix_change(items)
+                        items = adapter.after_prefix_change(items)
                     chat.commit(seq, items)
                 next_input.steps.clear()
+
+            def prepare_results(
+                batch: _ToolBatch, pairs: list[tuple[ToolCall, ToolResult]], decision: int,
+            ) -> list[ContextItem]:
+                selected = budget_tool_results(
+                    adapter, chat.messages, pairs, self._tools.session, adapter.context_window,
+                )
+                if archive is not None:
+                    archive.tool_previews(turn_id, turn.archive_step, {
+                        call.id: result for call, result in selected if result is not batch.finished[call.id].result
+                    })
+                else:
+                    for call, outcome in selected:
+                        if outcome.log is not None:
+                            outcome = batch.finished[call.id].result
+                        if operation := fork_operation(call.name, call.arguments, outcome, at_limit=decision == MAX_STEPS):
+                            run.operations.append(operation)
+                pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=decision))
+                return adapter.tool_results(selected)
 
             while turn.step < MAX_STEPS:
                 response: ModelResponse[ContextItem] | None = None
                 reply_or_plan_started = False
                 try:
-                    payload, chat.budget = self._step_input(next_input)
+                    payload, chat.budget = self._step_input(next_input, chat=chat, adapter=adapter)
                     source: CompactionSource | None = None
                     if chat.resuming and chat.budget.input_tokens >= chat.budget.context_window:
                         recovery_step = step
@@ -1167,7 +1222,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         source = "manual"
                     elif model_focus:
                         source = "model"
-                    elif chat.budget.should_compact:
+                    elif investigation is None and chat.budget.should_compact:
                         source = "auto"
                     if source is not None:
                         position = step if archive is None else turn.archive_step
@@ -1179,7 +1234,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 await stream.emit(replace(progress, step=step or None))
                         model_focus = ""
                         if chat.budget is None:
-                            payload, chat.budget = self._step_input(next_input)
+                            payload, chat.budget = self._step_input(next_input, chat=chat, adapter=adapter)
                     if chat.budget.input_tokens >= chat.budget.context_window:
                         if source == "recovery":
                             raise LLMError(
@@ -1192,15 +1247,17 @@ class Agent(LLMClient, Generic[ContextItem]):
                             f"({chat.budget.input_tokens} / {chat.budget.context_window} tokens). "
                             "Send a shorter request or reduce the conversation with /compact."
                         )
-                    turn.step += 1
-                    step = turn.step
+                    reserved = turn.take_step()
+                    if reserved is None:
+                        break
+                    step = reserved
                     if archive is not None:
                         turn.archive_step += 1
                     thinking.clear()
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
                     offered = self._tools.offered_tools(payload["tools"])
-                    request = self._adapter.stream_response(**payload)
+                    request = adapter.stream_response(**payload)
                     chat.resuming = False
                     reminded = chat.resume_reminder is not None
                     chat.resume_reminder = None
@@ -1234,7 +1291,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 "The input still exceeds the context window after compaction. Send a shorter request.",
                                 status_code=error.status_code,
                             )
-                        elif not reply_or_plan_started and not self._compaction_paused and step < MAX_STEPS:
+                        elif (investigation is None and not reply_or_plan_started
+                              and not self._compaction_paused and step < MAX_STEPS):
                             assert pending_usage is not None
                             recovery_step = step
                             usage, pending_usage = pending_usage, None
@@ -1255,8 +1313,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 next_input.messages.clear()
                 if reminded:
                     # The next request omits the reminder that preceded this response.
-                    current.extend(self._adapter.after_prefix_change(list(response.context_items)))
-                    self._adapter.reset_replay()
+                    current.extend(adapter.after_prefix_change(list(response.context_items)))
+                    adapter.reset_replay()
                 else:
                     current.extend(response.context_items)
                 groups = self._execution_groups(response.tool_calls)
@@ -1283,60 +1341,53 @@ class Agent(LLMClient, Generic[ContextItem]):
                 thinking.clear()
                 usage, pending_usage = pending_usage, None
                 batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups)
-                pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
-                shown: set[str] = set()
-                stop: asyncio.CancelledError | None = None
-                try:
-                    await stream.emit(usage)
-                    execution = self._run_batch(response.tool_calls, offered, batch, pending, turn, next_input)
-                    async with aclosing(execution) as tool_events:
-                        async for tool_event in tool_events:
-                            if isinstance(tool_event, ToolFinished):
-                                shown.add(tool_event.call_id)
-                            await stream.emit(replace(tool_event, turn_id=turn_id, step=step))
-                except asyncio.CancelledError as interruption:
-                    stop = interruption
-                    for call in response.tool_calls:
-                        if call.id not in batch.finished:
-                            batch.record(call, ToolResult("skipped", "Not run because the user cancelled the Turn."))
+                interview = None
+                if (RequestUserInputTool.name in offered
+                        and any(call.name == InvestigateTool.name for call in response.tool_calls)
+                        and all(self._tools.can_run_in_parallel(call.name) for call in response.tool_calls)):
+                    interview = _Interview([*payload["context"], *response.context_items])
+                stop = await self._execute_batch(turn, next_input, response.tool_calls, offered, batch, usage, interview)
 
+                if investigation is None:
+                    # A load_skill batch may have selected a new model.
+                    adapter = self._adapter
                 paired = [(call, batch.finished[call.id].result) for call in response.tool_calls]
-                selected = budget_tool_results(
-                    self._adapter, chat.messages, paired, self._tools.session, chat.budget.context_window,
-                )
-                if archive is not None:
-                    archive.tool_previews(turn_id, turn.archive_step, {
-                        call.id: result for call, result in selected if result is not batch.finished[call.id].result
-                    })
-                else:
-                    for call, outcome in selected:
-                        if outcome.log is not None:
-                            outcome = batch.finished[call.id].result
-                        if operation := fork_operation(call.name, call.arguments, outcome, at_limit=step == MAX_STEPS):
-                            run.operations.append(operation)
-                results = self._adapter.tool_results(selected)
+                results = prepare_results(batch, paired, step)
                 current.extend(results)
-                pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=step))
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
                 executed = any(event.duration_seconds is not None for event in batch.finished.values())
                 if run.committed or executed or (stop is None and turn.step == MAX_STEPS):
                     commit_steps()
                     if any(result.has_images for _, result in paired):
-                        self._adapter.trim_images(chat.messages)
-                if stop is not None:
-                    # Concurrent operations may have entered or finished while
-                    # delivery was blocked. Preserve those events after joining them.
-                    while pending:
-                        tool_event = pending.popleft()
-                        if isinstance(tool_event, (PermissionRequested, UserInputRequested)):
-                            continue
-                        if isinstance(tool_event, ToolFinished):
-                            shown.add(tool_event.call_id)
-                        await stream.emit(replace(tool_event, turn_id=turn_id, step=step))
-                    for call_id, finished in batch.finished.items():
-                        if call_id not in shown:
-                            await stream.emit(replace(finished, step=step))
+                        adapter.trim_images(chat.messages)
+                if interview and interview.response is not None:
+                    assert interview.batch is not None
+                    question = interview.response
+                    answers = interview.batch
+                    # The question was generated with temporary acknowledgements. Drop any
+                    # reasoning signed against that prefix before replaying the real evidence.
+                    native = adapter.after_prefix_change(list(question.context_items))
+                    pairs = [(call, answers.finished[call.id].result) for call in question.tool_calls]
+                    question_seq = answers.step
+                    if archive is not None:
+                        turn.archive_step += 1
+                        question_seq = archive.reply(
+                            turn_id, turn.archive_step, question.text, "", tuple(native),
+                            calls=question.tool_calls, groups=answers.groups,
+                        )
+                        for answer in answers.finished.values():
+                            archive.tool_result(
+                                turn_id, turn.archive_step, answer.call_id, answer.result, answer.duration_seconds,
+                            )
+                    native.extend(prepare_results(answers, pairs, answers.step))
+                    next_input.steps.append((question_seq, native))
+                    commit_steps()
+                if interview and interview.failure is not None and stop is None:
+                    run.reason, run.failure = "failed", str(interview.failure)
+                    if not delegated:
+                        stream.final.append(AgentFailed(interview.failure, turn_id=turn_id, step=turn.step))
+                    break
                 # A saved delivery ends the Turn even if its UI events were still queued.
                 result = paired[0][1]
                 if isinstance(result, PlanSubmission):
@@ -1344,7 +1395,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     turn.delivery = response, batch.finished[response.tool_calls[0].id]
                     if archive is not None:
                         chat.pinned_plan = _PinnedMessages(
-                            seq, self._adapter.after_prefix_change([*response.context_items, *results]),
+                            seq, adapter.after_prefix_change([*response.context_items, *results]),
                         )
                     self._pending_plan = PlanCompleted(
                         response.stop_reason, response.input_tokens, response.output_tokens,
@@ -1493,6 +1544,83 @@ class Agent(LLMClient, Generic[ContextItem]):
             offset = end
         return tuple(groups)
 
+    async def _ask_independent(
+        self, turn: _Turn[ContextItem], scope: ToolScope, calls: Sequence[ToolCall], interview: _Interview[ContextItem],
+    ) -> None:
+        """Ask only about choices that can be made before the current reads finish."""
+        adapter = self._adapter.for_model(self._adapter.model)
+        pending = ToolResult("success", "Read batch in progress. No findings yet.")
+        context = adapter.after_prefix_change(interview.context)
+        context.extend(adapter.tool_results([(call, pending) for call in calls]))
+        context.append(adapter.user_message(
+            "<system-reminder>Ask independent questions now with request_user_input alone. "
+            "Defer decisions that need the pending evidence. If no independent question remains, "
+            "reply WAIT. Replux will collect the results before continuing.</system-reminder>"
+        ))
+        payload = assembleAPIPayload(scope, self._tools, context, [], allowed_tools={RequestUserInputTool.name})
+        step = turn.take_step()
+        if step is None:
+            return
+        usage = StepCacheUsage(None, turn_id=turn.id, step=step)
+        try:
+            response = None
+            async with aclosing(adapter.stream_response(**payload)) as events:
+                async for event in events:
+                    if isinstance(event, StepCacheUsage):
+                        usage = replace(event, turn_id=turn.id, step=step)
+                    elif isinstance(event, ModelResponse):
+                        response = event
+            assert response is not None
+            if not response.tool_calls:
+                await turn.events.emit(usage)
+                return
+            interview.response = response
+            interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls))
+            await self._execute_batch(
+                turn, _PendingInput([], [], scope), response.tool_calls,
+                self._tools.offered_tools(payload["tools"]), interview.batch, usage,
+            )
+        except LLMError as error:
+            interview.failure = error
+            await turn.events.emit(usage)
+        except asyncio.CancelledError:
+            turn.events.final.append(usage)
+
+    async def _execute_batch(
+        self, turn: _Turn[ContextItem], next_input: _PendingInput[ContextItem], calls: Sequence[ToolCall],
+        offered: dict[str, RegisteredTool], batch: _ToolBatch, usage: StepCacheUsage,
+        interview: _Interview[ContextItem] | None = None,
+    ) -> asyncio.CancelledError | None:
+        step = usage.step
+        assert step is not None
+        next_input.batch_step = step
+        pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
+        shown: set[str] = set()
+        try:
+            await turn.events.emit(usage)
+            execution = self._run_batch(calls, offered, batch, pending, turn, next_input, interview)
+            async with aclosing(execution) as tool_events:
+                async for event in tool_events:
+                    if isinstance(event, ToolFinished):
+                        shown.add(event.call_id)
+                    await turn.events.emit(replace(event, turn_id=turn.id, step=step))
+        except asyncio.CancelledError as interruption:
+            # Concurrent operations may have entered or finished while delivery was blocked.
+            for call in calls:
+                if call.id not in batch.finished:
+                    batch.record(call, ToolResult("skipped", "Not run because the user cancelled the Turn."))
+            for event in pending:
+                if isinstance(event, (PermissionRequested, UserInputRequested)):
+                    continue
+                if isinstance(event, ToolFinished):
+                    shown.add(event.call_id)
+                await turn.events.emit(replace(event, turn_id=turn.id, step=step))
+            for call_id, finished in batch.finished.items():
+                if call_id not in shown:
+                    await turn.events.emit(replace(finished, step=step))
+            return interruption
+        return None
+
     async def _run_batch(
         self,
         calls: Sequence[ToolCall],
@@ -1501,10 +1629,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         turn: _Turn[ContextItem],
         next_input: _PendingInput[ContextItem],
+        interview: _Interview[ContextItem] | None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
-        scope, classifier, step = next_input.scope, turn.classifier, turn.step
-        next_input.batch_step = step
+        scope, classifier, step = next_input.scope, turn.classifier, next_input.batch_step
+        assert step is not None
         interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
         loads = sum(call.name == LoadSkillTool.name for call in calls)
         if interactive and len(calls) > 1:
@@ -1525,6 +1654,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         assert owner is not None
 
         async def run(call: ToolCall) -> None:
+            nonlocal interview
             # A sibling can complete and request cancellation before this
             # scheduled task enters. Such calls have not started executing.
             if self._is_turn_cancelling(owner):
@@ -1540,7 +1670,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     rules_version = self._rules_version
                     permission = await self._check_permission(prepared, owner, classifier)
                     if isinstance(permission, PermissionDecision):
-                        if scope == "review":
+                        if scope in READ_ONLY_SCOPES:
                             permission = replace(permission, suggested_rule=None)
                         permission = await self._await_permission(
                             call, prepared, summary, permission, rules_version, pending, ready, owner, classifier,
@@ -1559,18 +1689,31 @@ class Agent(LLMClient, Generic[ContextItem]):
             else:
                 started = time.monotonic()
                 try:
-                    if call.name == LoadSkillTool.name:
-                        await turn.events.emit(ToolStarted(
-                            call.id, call.name, summary, call.arguments, turn_id=turn.id, step=step,
-                        ))
-                    elif isinstance(prepared.execute, UserInput):
-                        pending.append(UserInputRequested(call.id, call.name, summary, call.arguments, prepared.execute))
+                    if isinstance(prepared.execute, UserInput):
+                        async with self._hitl_lock:
+                            pending.append(UserInputRequested(call.id, call.name, summary, call.arguments, prepared.execute))
+                            ready.set()
+                            result = await prepared.execute()
                     else:
-                        pending.append(ToolStarted(call.id, call.name, summary, call.arguments))
-                    ready.set()
-                    result = await prepared.execute()
+                        started_event = ToolStarted(call.id, call.name, summary, call.arguments)
+                        if call.name in {LoadSkillTool.name, InvestigateTool.name}:
+                            # A child can publish events before this batch gets to drain its queue.
+                            await turn.events.emit(replace(started_event, turn_id=turn.id, step=step))
+                        else:
+                            pending.append(started_event)
+                            ready.set()
+                        result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(turn, next_input, result)
+                    elif isinstance(result, Investigation):
+                        if interview is not None:
+                            question_task = asyncio.create_task(self._ask_independent(turn, scope, calls, interview))
+                            question_task.add_done_callback(lambda _: ready.set())
+                            running.add(question_task)
+                            interview = None
+                        child = _Run[ContextItem]()
+                        await self._run_steps(turn, child, "investigation", None, delegated=True, investigation=result)
+                        result = self._child_result("Investigation", child)
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started

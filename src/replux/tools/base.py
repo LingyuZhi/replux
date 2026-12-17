@@ -18,7 +18,7 @@ from replux.tools.session import SessionDirectory
 
 
 ToolCategory = Literal["read", "write", "execute", "interactive"]
-ToolScope = Literal["work", "plan", "review"]
+ToolScope = Literal["work", "plan", "review", "investigation"]
 ToolStatus = Literal["success", "error", "cancelled", "skipped", "unknown"]
 
 FILE_OPERATION_TIMEOUT_SECONDS = 10.0
@@ -26,7 +26,8 @@ OUTPUT_LIMIT_BYTES = 50 * 1024
 IMAGE_INPUT_DISABLED = "Images not sent. Image input is disabled."
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
-_REVIEW_TOOLS = frozenset({"read_file", "find_files", "search_content", "run_command"})
+READ_ONLY_SCOPES = frozenset({"review", "investigation"})
+_READ_ONLY_TOOLS = frozenset({"read_file", "find_files", "search_content", "run_command"})
 
 
 @dataclass(frozen=True)
@@ -162,7 +163,7 @@ class RegisteredTool(ABC):
     loaded: bool = True
     load_hint: str = ""
     plan_description: str | None = None
-    review_description: str | None = None
+    read_only_description: str | None = None
 
     @abstractmethod
     def definition(self) -> ToolDefinition:
@@ -288,11 +289,11 @@ class ToolRegistry:
             tool = self._tools[item.name]
             if not tool.loaded or (tool.plan_only and scope != "plan"):
                 continue
-            if scope == "review":
-                if item.name not in _REVIEW_TOOLS:
+            if scope in READ_ONLY_SCOPES:
+                if item.name not in _READ_ONLY_TOOLS:
                     continue
-                if tool.review_description is not None:
-                    item = replace(item, description=tool.review_description)
+                if tool.read_only_description is not None:
+                    item = replace(item, description=tool.read_only_description)
             elif scope == "plan":
                 if not tool.plan_allowed:
                     continue
@@ -314,8 +315,8 @@ class ToolRegistry:
     def unavailable(
         self, name: str, offered: dict[str, RegisteredTool], *, scope: ToolScope,
     ) -> ToolResult | None:
-        if scope == "review" and name not in _REVIEW_TOOLS:
-            return error_result("review_denied", f"{name} is unavailable during a read-only review.")
+        if scope in READ_ONLY_SCOPES and name not in _READ_ONLY_TOOLS:
+            return error_result(f"{scope}_denied", f"{name} is unavailable during a read-only {scope}.")
         tool = self._tools.get(name)
         if tool is None:
             available = ", ".join(offered) or "none"
@@ -338,8 +339,8 @@ class ToolRegistry:
         if rejection := self.unavailable(name, offered, scope=scope):
             return rejection
         prepared = await self.get(name).prepare(arguments, scope=scope)
-        if scope == "review" and isinstance(prepared, PreparedToolCall) and prepared.category != "read":
-            return error_result("review_denied", "Only read-only tools can run during a review.")
+        if scope in READ_ONLY_SCOPES and isinstance(prepared, PreparedToolCall) and prepared.category != "read":
+            return error_result(f"{scope}_denied", f"Only read-only tools can run during this {scope}.")
         return prepared
 
     async def execute(self, name: str, arguments: str) -> ToolResult:

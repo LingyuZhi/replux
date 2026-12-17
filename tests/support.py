@@ -26,7 +26,7 @@ from replux.skills import ActivateSkill
 EXPECTED_STEP_LIMIT = 60
 EXPECTED_PLAN_TOOLS = frozenset({
     "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
-    "request_plan_approval", "load_skill",
+    "request_plan_approval", "load_skill", "investigate",
 })
 SESSION_ENVIRONMENT: dict[str, Any] = {"role": "user", "content": ANY}
 CONTEXT_BUDGET: dict[str, Any] = {"role": "user", "content": ANY}

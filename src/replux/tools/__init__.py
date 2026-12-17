@@ -10,6 +10,7 @@ from replux.tools.compact_context import CompactContextTool
 from replux.tools.edit_file import EditFileTool
 from replux.tools.find_files import FindFilesTool
 from replux.tools.image import ToolImage
+from replux.tools.investigate import InvestigateTool
 from replux.tools.read_file import ReadFileTool
 from replux.tools.request_plan_approval import RequestPlanApprovalTool
 from replux.tools.request_user_input import RequestUserInputTool
@@ -37,6 +38,7 @@ def create_default_registry(
     registry.register(RunCommandTool(root, session, bash=bash))
     registry.register(FindFilesTool(root, ripgrep=ripgrep))
     registry.register(SearchContentTool(root, ripgrep=ripgrep))
+    registry.register(InvestigateTool())
     registry.register(CompactContextTool())
     registry.register(RequestUserInputTool())
     registry.register(RequestPlanApprovalTool())

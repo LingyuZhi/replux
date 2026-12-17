@@ -65,6 +65,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
         "write_file": {"path", "content"},
         "run_command": {"command", "cwd", "purpose", "timeout_seconds", "tail_lines"},
         "compact_context": {"focus"},
+        "investigate": {"question"},
         "request_user_input": {"questions"},
         "load_skill": {"name", "arguments"},
     }

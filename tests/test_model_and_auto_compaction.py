@@ -221,7 +221,8 @@ async def test_summary_makes_room_for_focus_and_output_by_retaining_complete_ste
 ) -> None:
     middle = "Second phase. " * (900 if fits else 1)
     focus = "focus " * (1500 if fits else 3600)
-    config = replace(provider_config(protocol), context_window=16_000, max_output_tokens=3000)
+    # Leave room for the full tool catalog in both protocols before testing summary retention.
+    config = replace(provider_config(protocol), context_window=16_400, max_output_tokens=3000)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY), text_response(protocol, middle),
         tool_response(protocol, call("request", "compact_context", focus=focus)),

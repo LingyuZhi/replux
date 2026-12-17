@@ -67,6 +67,7 @@ _TOOL_ACTIONS = {
     "read_file": ("Read", "Reading…"), "write_file": ("Write", "Writing…"),
     "edit_file": ("Edit", "Editing…"), "find_files": ("Find", "Finding…"),
     "search_content": ("Search", "Searching…"), "run_command": ("Run", "Running…"),
+    "investigate": ("Investigate", "Investigating…"),
     "compact_context": ("Request compaction", "Requesting compaction…"),
     "request_user_input": ("Questions", "Waiting for answers…"),
 }
@@ -389,7 +390,9 @@ def _tool_title(name: str, arguments: str, result: ToolResult | None = None, *, 
         return action
     if not isinstance(values, dict):
         return action
-    key = "command" if name == "run_command" else "pattern" if name in {"find_files", "search_content"} else "path"
+    key = {
+        "run_command": "command", "find_files": "pattern", "search_content": "pattern", "investigate": "question",
+    }.get(name, "path")
     target = values.get(key)
     title = f"{action} {target}" if isinstance(target, str) else action
     scope_key = "cwd" if name == "run_command" else "path"
@@ -424,7 +427,9 @@ def _tool_summary(name: str, result: ToolResult) -> str:
             summary = f"{reason} · {summary}"
     details = result.details
     if result.status == "success":
-        if name == "read_file":
+        if name == "investigate":
+            summary = next((line.strip() for line in result.output.splitlines()[1:] if line.strip()), summary)
+        elif name == "read_file":
             start, end = details.get("start_line"), details.get("end_line")
             if type(start) is int and type(end) is int:
                 summary = f"Lines {start}–{end}"
@@ -1129,6 +1134,7 @@ class RepluxApp(App[None]):
         thinking_control: Collapsible | None = None
         thinking_controls: list[Collapsible] = []
         current_step: int | None = None
+        question_key: tuple[int | None, str] | None = None
         running_tools: dict[tuple[int | None, int | None, str], ToolCallView] = {}
         outcome: TurnReason | None = None
         terminal_reason: TurnReason | None = None
@@ -1169,6 +1175,7 @@ class RepluxApp(App[None]):
 
         async def show_event(event: AgentEvent) -> None:
             nonlocal reply, text, thinking, thinking_text, thinking_control, current_step, outcome, terminal_reason
+            nonlocal question_key
             self._follow_transcript()
             if event.step is not None and event.step != current_step:
                 current_step = event.step
@@ -1222,6 +1229,7 @@ class RepluxApp(App[None]):
                         panel.choices.focus()
             elif isinstance(event, UserInputRequested):
                 if not self._cancelling:
+                    question_key = event.step, event.call_id
                     await self._offer_panel(QuestionPanel(event.request))
             elif isinstance(event, ToolStarted):
                 if event.name == RequestPlanApprovalTool.name:
@@ -1238,8 +1246,9 @@ class RepluxApp(App[None]):
                         await transcript.mount(_plan_failure(event.result))
                         self._show_activity("Working…")
                     return
-                if isinstance(self._panel, QuestionPanel):
+                if isinstance(self._panel, QuestionPanel) and question_key == (event.step, event.call_id):
                     self._dismiss_panel()
+                    question_key = None
                 key = (event.turn_id, event.step, event.call_id)
                 finished = running_tools.pop(key, None)
                 if finished is None:
