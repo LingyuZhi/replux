@@ -44,7 +44,7 @@ def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: b
         return f"{name} · {result.to_json(text_only=True)}"
     if result.error_code == "permission_denied" and name in {"read_file", "write_file", "edit_file"}:
         return f"{name} · {json.loads(arguments)['path']} · {status} · {result.output}"
-    if subagent and name == "run_command" and result.status != "success":
+    if subagent and name in {"run_command", "search_content", "find_files"} and result.status != "success":
         return f"{name} · {summarize_arguments(arguments)} · {status} · {result.output}"
     if name in {"write_file", "edit_file"} or result.status != "success":
         return f"{name} · {status} · {result.output}"

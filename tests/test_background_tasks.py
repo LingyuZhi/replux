@@ -12,8 +12,10 @@ from replux.events import AgentNotification, PermissionRequested, TaskNotificati
 from replux.tasks import TaskReport
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages
-from tests.test_load_skill_ui import assert_tool_pairs
+from tests.test_compaction_recovery import overflow
 from tests.test_investigations import _tool_response_with_text
+from tests.test_load_skill_ui import assert_tool_pairs
+from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_run_command import command_call
@@ -26,6 +28,21 @@ from tests.tui_support import screen_text
 
 def background(name: str, role: str = "Explore") -> ToolRequest:
     return call(name, "agent", subagent_type=role, prompt=f"Inspect {name}.", run_in_background=True)
+
+
+def start_pair(
+    protocol: str, explore: ControlledSSE, plan: ControlledSSE, parent: ControlledSSE,
+) -> RecordingTransport:
+    def respond(request: httpx.Request) -> ControlledSSE:
+        if b"Read-only investigation." in request.content:
+            return explore
+        if b"Read-only planning." in request.content:
+            return plan
+        return parent
+
+    return RecordingTransport([
+        tool_response(protocol, background("formats"), background("options", "Plan")), respond, respond, respond,
+    ])
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -54,16 +71,7 @@ async def test_wait_collects_each_terminal_result_once_without_polling(protocol:
         ControlledSSE(reply_events(protocol, text="CSV is supported."), gate_after=0),
         ControlledSSE(reply_events(protocol, text="Use commas."), gate_after=0),
     ]
-    def respond(request: httpx.Request) -> ControlledSSE:
-        if b"Read-only investigation." in request.content:
-            return workers[0]
-        if b"Read-only planning." in request.content:
-            return workers[1]
-        return text_response(protocol, "Started both.")
-
-    transport = RecordingTransport([
-        tool_response(protocol, background("formats"), background("options", "Plan")), respond, respond, respond,
-    ])
+    transport = start_pair(protocol, workers[0], workers[1], text_response(protocol, "Started both."))
     async with create_agent(provider_config(protocol), transport=transport) as agent, asyncio.timeout(5):
         events = await complete_turn(agent, "Inspect the importer.")
         ids = [e.result.details["task_id"] for e in events if isinstance(e, ToolFinished)]
@@ -112,11 +120,18 @@ async def test_cancelled_background_work_is_queryable_without_a_notification_or_
     assert b"Incomplete evidence." not in final.content and b"<task-notification>" not in final.content
 
 
-async def test_background_read_needing_approval_returns_the_blocked_operation_without_a_prompt() -> None:
+@pytest.mark.parametrize(("tool", "arguments"), [
+    ("read_file", {"path": "private"}),
+    ("search_content", {"pattern": "export", "path": "private"}),
+    ("find_files", {"pattern": "*.csv", "path": "private"}),
+])
+async def test_background_read_needing_approval_returns_the_blocked_operation_without_a_prompt(
+    tool: str, arguments: dict[str, str],
+) -> None:
     Path(".replux").mkdir()
-    Path(".replux/permissions.yaml").write_text("ask: [read_file(private)]\n")
+    Path(".replux/permissions.yaml").write_text(f"ask: [{tool}(private)]\n")
     Path("private").write_text("hidden contents")
-    read = ControlledSSE(batch_events("anthropic", (read_call("read", "private"),)), gate_after=0)
+    read = ControlledSSE(batch_events("anthropic", (call("read", tool, **arguments),)), gate_after=0)
     transport = RecordingTransport([
         tool_response("anthropic", background("formats")), read, text_response("anthropic", "Started."),
     ])
@@ -135,8 +150,31 @@ async def test_background_read_needing_approval_returns_the_blocked_operation_wi
     assert dict(result_pairs("anthropic", child))["read"]["error_code"] == "permission_denied"
     report = dict(result_pairs("anthropic", parent))["join"]
     assert report["details"]["tasks"][0]["status"] == "completed"
-    assert "private" in report["output"] and "permission_denied" in report["output"]
+    assert all(value in report["output"] for value in arguments.values()) and "permission_denied" in report["output"]
     assert "hidden contents" not in report["output"]
+
+
+async def test_approving_wait_does_not_offer_a_rule_that_grants_spawn() -> None:
+    Path(".replux").mkdir()
+    Path(".replux/permissions.yaml").write_text("ask: [agent]\ndeny: [agent(general-purpose)]\n")
+    transport = RecordingTransport([
+        tool_response("anthropic", call("inspect", "agent", subagent_type="Explore", prompt="Check.")),
+        text_response("anthropic", "Checked."), text_response("anthropic", "WAIT"),
+        text_response("anthropic", "Done."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent:
+        events = await complete_turn(agent, "Check formats.", inspect="allow_once")
+        [task_id] = [e.result.details["task_id"] for e in events if isinstance(e, ToolFinished)]
+        transport.enqueue(
+            tool_response("anthropic", call("join", "agent", action="wait", task_ids=[task_id])),
+            tool_response("anthropic", call("write", "agent", subagent_type="general-purpose", prompt="Update.")),
+            text_response("anthropic", "Not allowed."),
+        )
+        events = await complete_turn(agent, "Check status.", join="allow_once")
+    [approval] = [e for e in events if isinstance(e, PermissionRequested)]
+    assert approval.suggested_rule is None and approval.allowed_decisions == ("allow_once", "deny")
+    results = dict(result_pairs("anthropic", transport.requests[-1]))
+    assert not results["join"]["output"] and results["write"]["error_code"] == "permission_denied"
 
 
 async def test_clear_while_an_investigation_runs_keeps_the_conversation_and_explains_why() -> None:
@@ -152,6 +190,37 @@ async def test_clear_while_an_investigation_runs_keeps_the_conversation_and_expl
         assert "background tasks" in screen_text(app) and not worker.closed
         await submit(app, pilot, "Any news?")
         assert_tool_pairs("anthropic", transport.requests[-1], ["formats"])
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_notification_survives_retry_and_uncommitted_approval_without_a_second_event(protocol: str) -> None:
+    Path(".replux").mkdir()
+    Path(".replux/permissions.yaml").write_text("ask: [read_file(private)]\n")
+    worker = ControlledSSE(reply_events(protocol, text="Only one report."), gate_after=0)
+    parent = ControlledSSE(reply_events(protocol, text="Started."), gate_after=0)
+    transport = RecordingTransport([
+        text_response(protocol, OLD_REPLY), tool_response(protocol, background("job")), worker, parent,
+        overflow(protocol), text_response(protocol, RESPONSE), tool_response(protocol, read_call("read", "private")),
+        text_response(protocol, "Checked."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent, asyncio.timeout(6):
+        await complete_turn(agent, "Earlier discussion.")
+        stream = agent.stream_reply("Investigate.")
+        await parent.blocked.wait()
+        worker.release.set()
+        await worker.closing.wait()
+        parent.release.set()
+        _ = [event async for event in stream]
+        events = []
+        async for event in agent.stream_reply("Check the result."):
+            events.append(event)
+            if isinstance(event, PermissionRequested):
+                agent.cancel()
+        assert isinstance(events[-1], TurnFinished) and events[-1].reason == "cancelled"
+        events.extend(await complete_turn(agent, "What did we learn?"))
+    assert len([e for e in events if isinstance(e, TaskNotification)]) == 1
+    assert transport.requests[-1].content.count(b"Only one report.") == 1
+    assert b"Check the result." not in transport.requests[-1].content
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -256,16 +325,7 @@ async def test_background_defect_stops_the_main_request_and_joins_siblings_befor
     sibling = ControlledSSE(gate_after=0)
     parent = ControlledSSE(gate_after=0)
 
-    def respond(request: httpx.Request) -> ControlledSSE:
-        if b"Read-only investigation." in request.content:
-            return broken
-        if b"Read-only planning." in request.content:
-            return sibling
-        return parent
-
-    transport = RecordingTransport([
-        tool_response("anthropic", background("formats"), background("options", "Plan")), respond, respond, respond,
-    ])
+    transport = start_pair("anthropic", broken, sibling, parent)
     async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
         stream = agent.stream_reply("Check the importers.")
         await parent.blocked.wait()
@@ -274,6 +334,24 @@ async def test_background_defect_stops_the_main_request_and_joins_siblings_befor
         with pytest.raises(TypeError, match="invalid report"):
             _ = [e async for e in stream]
         assert sibling.closed and parent.closed and broken.closed
+
+
+async def test_idle_background_defect_cancels_siblings_and_waits_for_network_cleanup() -> None:
+    broken = ControlledSSE(gate_after=0, close_error=TypeError("invalid report"))
+    sibling = ControlledSSE(gate_after=0)
+    transport = start_pair("anthropic", broken, sibling, text_response("anthropic", "Started both."))
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        await complete_turn(agent, "Check both.")
+        sibling.release_close.clear()
+        broken.release.set()
+        try:
+            await sibling.closing.wait()
+            assert not agent.is_idle and not sibling.closed
+        finally:
+            sibling.release_close.set()
+        with pytest.raises(TypeError, match="invalid report"):
+            await agent.wait_idle()
+        assert sibling.closed and sibling.cancelled.is_set() and broken.closed
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -385,17 +463,8 @@ async def test_idle_results_merge_at_the_next_decision_and_old_ids_expire_on_ses
     second = ControlledSSE(reply_events(protocol, text="Second finding."), gate_after=0)
     parent = ControlledSSE(reply_events(protocol, text="Other work."), gate_after=0)
 
-    def respond(request: httpx.Request) -> ControlledSSE:
-        if b"Read-only investigation." in request.content:
-            return first
-        if b"Read-only planning." in request.content:
-            return second
-        return parent
-
-    transport = RecordingTransport([
-        tool_response(protocol, background("formats"), background("options", "Plan")),
-        respond, respond, respond, text_response(protocol, "Both received."),
-    ])
+    transport = start_pair(protocol, first, second, parent)
+    transport.enqueue(text_response(protocol, "Both received."))
     async with create_agent(provider_config(protocol), transport=transport) as agent, asyncio.timeout(6):
         stream = agent.stream_reply("Start checking.")
         await parent.blocked.wait()

@@ -367,7 +367,8 @@ class RuleEngine:
             return None
         target = self._target_for(tool_name, params)
         if target is None:
-            return tool_name
+            # Waiting has no role target. A bare agent grant would also authorize every spawn.
+            return None if tool_name == "agent" else tool_name
         if not target or not target.strip() or "\x00" in target:
             return None
         return f"{tool_name}({escape_glob_literal(target)})"

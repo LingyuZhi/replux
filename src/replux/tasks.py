@@ -95,6 +95,14 @@ class TaskManager:
         if error is not None and self._failure is None:
             self._failure = error
             self._abort_turn()
+            # The parent Turn may already have finished. Stop detached siblings immediately.
+            for task in self.active:
+                if task.request.background:
+                    task.worker.cancel()
+
+    @property
+    def failed(self) -> bool:
+        return self._failure is not None
 
     def raise_if_failed(self) -> None:
         if self._failure is not None:
@@ -112,9 +120,8 @@ class TaskManager:
             if task.request.background and not task.delivered and task.worker.done() and task.result.status != "cancelled"
         ]
 
-    def delivered(self, notices: list[TaskNotification]) -> None:
-        for notice in notices:
-            self._tasks[notice.task_id].delivered = True
+    def mark_delivered(self, task_id: str) -> None:
+        self._tasks[task_id].delivered = True
 
     def capacity_error(self) -> ToolResult | None:
         if len(self.active) >= MAX_ACTIVE_TASKS:
@@ -156,7 +163,8 @@ class TaskManager:
             if turn_id is None or task.turn_id == turn_id or self._failure is not None
         ]
         for worker in workers:
-            worker.cancel()
+            if not worker.cancelling():
+                worker.cancel()
         if workers:
             await asyncio.wait(workers)
         self.raise_if_failed()

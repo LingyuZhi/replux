@@ -13,6 +13,7 @@ from replux.events import CompactionFinished, CompactionSource, TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.plan import PlanDelivery, parse_legacy_plan
 from replux.tools import ToolResult
+from replux.tools.agent import AgentTool
 from replux.tools.base import CommandLog
 
 
@@ -33,10 +34,15 @@ class SavedResult:
 
 @dataclass(frozen=True)
 class ExecutionGroup:
-    """Exclusive end in the Tool Batch and maximum simultaneous executions."""
+    """Exclusive end in the Tool Batch and maximum simultaneous ordinary tools."""
 
     end: int
     limit: int
+
+    @staticmethod
+    def uses_slot(call: ToolCall) -> bool:
+        # TaskManager admits delegations separately, including when all read slots are occupied.
+        return call.name != AgentTool.name
 
 
 @dataclass
@@ -77,8 +83,10 @@ class SavedStep:
             start = group.end
             missing = [c for c in calls if c.id not in self.results]
             failed = any(c.id in self.results and self.results[c.id].result.status != "success" for c in calls)
-            for index, call in enumerate(missing):
-                if interrupted and index >= group.limit and blocked is None:
+            occupied = 0
+            for call in missing:
+                occupied += group.uses_slot(call)
+                if interrupted and occupied > group.limit and blocked is None:
                     blocked = not_started
                 if blocked is None:
                     unknown += 1

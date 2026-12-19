@@ -14,6 +14,7 @@ from replux.agent import create_agent
 from replux.events import AgentFailed, CompactionFinished, PermissionRequested, TurnFinished
 from tests.support import RecordingTransport, provider_config
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
+from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_run_command import command_call
 from tests.test_sessions import records
@@ -94,6 +95,7 @@ async def test_failed_parallel_read_only_rules_out_later_groups() -> None:
 @pytest.mark.parametrize("lost_tail", [False, True])
 async def test_only_a_clean_interruption_proves_later_groups_did_not_start(lost_tail: bool) -> None:
     calls = [read_call(f"read{i}", "notes") for i in range(5)]
+    calls.append(call("delegate", "agent", subagent_type="Explore", prompt="Check notes."))
     calls.extend([write_call("write", "out", "text"), read_call("after", "out")])
     config = provider_config()
     transport = RecordingTransport(tool_response("anthropic", *calls))
@@ -116,7 +118,7 @@ async def test_only_a_clean_interruption_proves_later_groups_did_not_start(lost_
     later = "unknown" if lost_tail else "skipped"
     assert [(key, r["status"]) for key, r in result_pairs("anthropic", transport.requests[-1])] == [
         ("read0", "unknown"), ("read1", "unknown"), ("read2", "unknown"), ("read3", "unknown"),
-        ("read4", later), ("write", later), ("after", later),
+        ("read4", later), ("delegate", later), ("write", later), ("after", later),
     ]
 
 

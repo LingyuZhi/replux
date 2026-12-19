@@ -119,6 +119,7 @@ class _Conversation(Generic[ContextItem]):
     resuming: bool = False
     resume_reminder: str | None = None
     budget: ContextBudget | None = None
+    uncommitted_notifications: list[str] = field(default_factory=list)
 
     @property
     def compaction_paused(self) -> bool:
@@ -619,7 +620,11 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     @property
     def is_idle(self) -> bool:
-        return not self._closed and (self._active_stream is None or self._active_stream.done)
+        if self._closed:
+            return False
+        if self._active_stream is None:
+            return True
+        return self._active_stream.done and not (self.tasks.failed and self.tasks.active)
 
     @property
     def mcp_servers(self) -> dict[str, "MCPServerStatus"]:
@@ -1099,6 +1104,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             await stream.wait()
             if stream.follow_up is not None:
                 await stream.follow_up.wait()
+        if self.tasks.failed:
+            await self.tasks.cancel()
 
     async def _reply(
         self, user_input: str, turn_id: int, events: TurnEvents, *, skill: ActivateSkill | None,
@@ -1418,7 +1425,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 next_input.messages.insert(0, adapter.user_message(await self._review_context(state)))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
-            notices: list[TaskNotification] = []
+            # A retry or cancellation may discard a decision after its notifications were shown.
+            notice_contexts = chat.uncommitted_notifications.copy()
+            next_input.messages[:0] = [adapter.task_notification(context) for context in notice_contexts]
+            notices: deque[TaskNotification] = deque()
 
             def collect_notifications() -> bool:
                 if archive is None:
@@ -1435,13 +1445,15 @@ class Agent(LLMClient, Generic[ContextItem]):
                 pending_entries.extend(result_index_entries(previews, turn_id=turn_id, step=turn.archive_step + 1))
                 for task, (_, preview) in zip(tasks, previews, strict=True):
                     notice = task.notification(preview)
-                    next_input.messages.insert(len(notices), adapter.task_notification(notice.context))
+                    next_input.messages.insert(len(notice_contexts), adapter.task_notification(notice.context))
+                    notice_contexts.append(notice.context)
                     notices.append(notice)
                 return True
 
             def commit_steps() -> None:
                 state.session.append_results(pending_entries)
                 pending_entries.clear()
+                chat.uncommitted_notifications.clear()
                 if not run.committed:
                     chat.latest_request = _PinnedMessages(next_input.steps[0][0], messages, user_input)
                     run.committed = True
@@ -1529,7 +1541,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                     step = reserved
                     if archive is not None:
                         turn.archive_step += 1
-                        for notice in notices:
+                        while notices:
+                            notice = notices.popleft()
+                            chat.uncommitted_notifications.append(notice.context)
+                            self.tasks.mark_delivered(notice.task_id)
                             await stream.emit(replace(notice, turn_id=turn_id, step=step))
                     thinking.clear()
                     text.clear()
@@ -1600,10 +1615,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 seq = step if archive is None else archive.reply(
                     turn_id, turn.archive_step, response.text, "".join(thinking), response.context_items,
                     chat.budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
-                    notifications=tuple(notice.context for notice in notices),
+                    notifications=tuple(notice_contexts),
                 )
-                self.tasks.delivered(notices)
-                notices.clear()
+                notice_contexts.clear()
                 drafts.clear()
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:
@@ -1834,8 +1848,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if parallel:
                 while end < len(calls) and parallel_read(calls[end]):
                     end += 1
-            delegations = sum(call.name == AgentTool.name for call in calls[offset:end])
-            groups.append(ExecutionGroup(end, MAX_PARALLEL_READS + delegations if parallel else 1))
+            groups.append(ExecutionGroup(end, MAX_PARALLEL_READS if parallel else 1))
             offset = end
         return tuple(groups)
 
@@ -2057,14 +2070,13 @@ class Agent(LLMClient, Generic[ContextItem]):
             try:
                 while running or next_call < end:
                     while next_call < end:
-                        # Delegation has its own admission limit. Never queue a fifth worker behind four reads.
-                        is_agent = calls[next_call].name == AgentTool.name
-                        if not is_agent and len(reads) >= MAX_PARALLEL_READS:
+                        uses_slot = group.uses_slot(calls[next_call])
+                        if uses_slot and len(reads) >= group.limit:
                             break
                         task = asyncio.create_task(run(calls[next_call]))
                         task.add_done_callback(lambda _: ready.set())
                         running.add(task)
-                        if not is_agent:
+                        if uses_slot:
                             reads.add(task)
                         next_call += 1
                     await ready.wait()
