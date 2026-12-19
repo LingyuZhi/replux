@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
 from replux.mcp_schema import input_schema_error
+from replux.tools.agent import AGENT_SELECTORS
 
 
 BUILTIN_SKILLS = Path(__file__).with_name("builtin_skills")
@@ -153,7 +154,18 @@ def allowed_tools(active: Iterable[ActivateSkill]) -> set[str] | None:
     limits = [set(item.skill.allowed_tools) for item in active if "allowed_tools" in item.skill.model_fields_set]
     if not limits:
         return None
-    return set.intersection(*limits) | {"load_skill", "compact_context", "request_user_input", "request_plan_approval"}
+    # Intersect roles, so a general grant cannot widen a narrower Skill.
+    for tools in limits:
+        if "agent" in tools:
+            tools.remove("agent")
+            tools.update(AGENT_SELECTORS)
+        if "investigate" in tools:
+            tools.remove("investigate")
+            tools.add("agent(Explore)")
+    allowed = set.intersection(*limits)
+    if allowed & AGENT_SELECTORS:
+        allowed.add("agent")
+    return allowed | {"load_skill", "compact_context", "request_user_input", "request_plan_approval"}
 
 
 def _frontmatter(text: str) -> dict[str, object]:
@@ -359,6 +371,8 @@ def check_skill_entry(
 ) -> SkillEntry:
     if entry.skill is None:
         return entry
+    if "agent" in registered:
+        registered |= AGENT_SELECTORS | {"investigate"}
     conflicts = [tool.name for tool in entry.tools if tool.name in registered]
     if conflicts:
         return replace(

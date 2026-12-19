@@ -401,7 +401,7 @@ def test_search_content_schema_is_read_and_keeps_the_production_limits() -> None
     assert isinstance(tool, SearchContentTool)
     definition = next(item for item in registry.definitions() if item.name == "search_content")
     assert [item.name for item in registry.definitions()] == [
-        "read_file", "write_file", "edit_file", "run_command", "find_files", "search_content", "investigate", "compact_context",
+        "read_file", "write_file", "edit_file", "run_command", "find_files", "search_content", "agent", "compact_context",
         "request_user_input",
     ]
     names = ("read_file", "write_file", "edit_file", "run_command", "find_files", "search_content")

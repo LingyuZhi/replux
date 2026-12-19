@@ -67,7 +67,7 @@ _TOOL_ACTIONS = {
     "read_file": ("Read", "Reading…"), "write_file": ("Write", "Writing…"),
     "edit_file": ("Edit", "Editing…"), "find_files": ("Find", "Finding…"),
     "search_content": ("Search", "Searching…"), "run_command": ("Run", "Running…"),
-    "investigate": ("Investigate", "Investigating…"),
+    "agent": ("Delegate", "Delegating…"),
     "compact_context": ("Request compaction", "Requesting compaction…"),
     "request_user_input": ("Questions", "Waiting for answers…"),
 }
@@ -390,8 +390,10 @@ def _tool_title(name: str, arguments: str, result: ToolResult | None = None, *, 
         return action
     if not isinstance(values, dict):
         return action
+    if name == "agent" and isinstance(values.get("subagent_type"), str):
+        action += f" {values['subagent_type']} ·"
     key = {
-        "run_command": "command", "find_files": "pattern", "search_content": "pattern", "investigate": "question",
+        "run_command": "command", "find_files": "pattern", "search_content": "pattern", "agent": "prompt",
     }.get(name, "path")
     target = values.get(key)
     title = f"{action} {target}" if isinstance(target, str) else action
@@ -427,7 +429,7 @@ def _tool_summary(name: str, result: ToolResult) -> str:
             summary = f"{reason} · {summary}"
     details = result.details
     if result.status == "success":
-        if name == "investigate":
+        if name == "agent":
             summary = next((line.strip() for line in result.output.splitlines()[1:] if line.strip()), summary)
         elif name == "read_file":
             start, end = details.get("start_line"), details.get("end_line")

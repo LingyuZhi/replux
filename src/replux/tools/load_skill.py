@@ -28,7 +28,7 @@ def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: b
     if result.log is not None:
         summary = summarize_arguments(arguments) if name == "run_command" else "Skill script"
         return f"{summary} · {result.output[:result.log.preview_start].strip()} Log: {result.log.path}"
-    if name in {"load_skill", "investigate"}:
+    if name in {"load_skill", "agent"}:
         return f"{status} · {result.output}"
     if result.error_code == "unknown_tool":
         return f"{name} · {status}"

@@ -45,6 +45,7 @@ class PermissionPanel(Vertical):
     DEFAULT_CSS = """
     PermissionPanel { height: auto; border-top: solid $warning; padding: 0 2; }
     PermissionPanel > VerticalScroll { height: 20vh; min-height: 1; max-height: 8; scrollbar-size: 1 1; }
+    PermissionPanel > .task-goal { height: auto; max-height: 3; }
     PermissionPanel > .verification-details { height: auto; max-height: 36vh; }
     PermissionPanel > .mcp-details { min-height: 4; max-height: 5; }
     PermissionPanel > .skill-details { height: auto; max-height: 8; }
@@ -58,13 +59,18 @@ class PermissionPanel(Vertical):
         self._arguments: dict[str, object] = json.loads(request.arguments)
         self._preview: str | None = None
         self._expanded = False
-        choices = (
-            f"{number}. {_LABELS[decision]}" for number, decision in enumerate(request.allowed_decisions, 1)
-        )
+        labels = _LABELS.copy()
+        if request.task is not None:
+            labels["allow_session"] = "Allow for task"
+        choices = (f"{number}. {labels[decision]}" for number, decision in enumerate(request.allowed_decisions, 1))
         self.choices = OptionList(*choices, compact=True)
 
     def compose(self) -> ComposeResult:
         request = self.request
+        if task := request.task:
+            yield Static(f"Task: {task.role.name} · {task.task_id}", markup=False)
+            with VerticalScroll(classes="task-goal"):
+                yield Static(f"Goal: {task.prompt}", markup=False)
         if verification := request.plan_verification:
             with VerticalScroll(classes="verification-details"):
                 yield Static(
@@ -109,7 +115,7 @@ class PermissionPanel(Vertical):
 
     def _hint(self) -> str:
         actions = "↑/↓ select · Enter confirm · Esc deny"
-        if self.request.plan_verification is not None:
+        if self.request.plan_verification is not None or self.request.task is not None:
             return f"{actions} · Shift+Tab scroll"
         if self._preview is None:
             return f"{actions} · PgUp/PgDn history"
@@ -132,7 +138,10 @@ class PermissionPanel(Vertical):
         arguments = self._arguments
         if request.tool_name in {"find_files", "search_content"}:
             arguments.setdefault("path", ".")
-        fields = (("command", "Command"), ("cwd", "Directory"), ("path", "Target"), ("pattern", "Pattern"))
+        fields = (
+            ("command", "Command"), ("cwd", "Directory"), ("path", "Target"), ("pattern", "Pattern"),
+            ("subagent_type", "Role"), ("prompt", "Goal"),
+        )
         targets = [f"{label}: {arguments[key]}" for key, label in fields if arguments.get(key) is not None]
         lines = [f"Tool: {request.tool_name}", *(targets or [request.summary]), f"Reason: {request.reason}"]
         if request.suggested_rule is not None and "allow_always" in request.allowed_decisions:

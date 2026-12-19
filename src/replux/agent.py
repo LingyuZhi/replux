@@ -43,9 +43,9 @@ from replux.permissions import (
 from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
-from replux.tools.compact_context import CompactionRequest
+from replux.tools.agent import BUILTINS, AgentTask, AgentTool
 from replux.tools.base import READ_ONLY_SCOPES, RegisteredTool, ToolScope, error_result
-from replux.tools.investigate import InvestigateTool, Investigation
+from replux.tools.compact_context import CompactionRequest
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import RequestUserInputTool, UserInput
@@ -94,9 +94,10 @@ class _StepStart:
 
 @dataclass
 class _Conversation(Generic[ContextItem]):
-    """Replay and compaction state for one Conversation, fork or investigation."""
+    """Replay and compaction state for one Conversation, Fork Skill or delegated task."""
 
     messages: list[ContextItem]
+    task: AgentTask | None = None
     skills: dict[str, ActivateSkill] = field(default_factory=dict)
     outer: tuple[ActivateSkill, ...] = ()
     chain: tuple[str, ...] = ()
@@ -119,7 +120,11 @@ class _Conversation(Generic[ContextItem]):
 
     @property
     def limits(self) -> set[str] | None:
-        return allowed_tools(self.active_chain)
+        limits = allowed_tools(self.active_chain)
+        if self.task is None:
+            return limits
+        tools = {"read_file", "find_files", "search_content", "run_command", "compact_context", "write_file", "edit_file"}
+        return tools if limits is None else tools & limits
 
     def commit(self, seq: int, items: list[ContextItem]) -> None:
         self.starts.append(_StepStart(seq, len(self.messages)))
@@ -1266,16 +1271,15 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _run_to_completion(
         self,
-        prompt: str,
+        task: AgentTask,
         *,
-        reminder: str,
         scope: ToolScope,
         parent: _LoopState[ContextItem],
         parent_step: int,
-    ) -> _Run[ContextItem]:
+    ) -> ToolResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
         child_adapter = parent.adapter.for_model(parent.adapter.model)
-        child_chat = _Conversation[ContextItem](self._prefix.copy(), outer=parent.chat.active_chain)
+        child_chat = _Conversation[ContextItem](self._prefix.copy(), task=task, outer=parent.chat.active_chain)
         child_session = parent.session.fork_index()
         child_permissions = parent.permissions.fork(session=child_session)
         child_state = _LoopState(
@@ -1285,16 +1289,28 @@ class Agent(LLMClient, Generic[ContextItem]):
             budget=_StepBudget(MAX_STEPS),
             permissions=child_permissions,
             session=child_session,
-            classifier=AutoClassifier(prompt, partial(child_adapter.isolated_text, "classifier")),
+            classifier=AutoClassifier(parent.turn.user_input, partial(child_adapter.isolated_text, "classifier")),
             archive=None,
             stream_output=False,
             share_turn_events=False,
             parent_step=parent_step,
         )
         run = _Run[ContextItem]()
-        messages = [child_adapter.user_message(reminder), child_adapter.user_message(prompt)]
-        await self._run_steps(child_state, run, scope, None, user_input=prompt, initial_messages=messages)
-        return run
+        reminder = (
+            f"<system-reminder>{scope.title()} Mode is active. You are the {task.role.name} subagent. "
+            f"{task.role.instructions} Return a concise report to your parent. Do not delegate, "
+            "ask the user questions or submit a formal Plan.</system-reminder>"
+        )
+        messages = [child_adapter.user_message(reminder), child_adapter.user_message(task.prompt)]
+        await self._run_steps(
+            child_state, run, "investigation" if task.role.read_only else scope, None,
+            user_input=task.prompt, initial_messages=messages,
+        )
+        result = self._child_result(f"{task.role.name} · {task.task_id}", run)
+        return replace(
+            result, error_code="agent_failed" if run.reason == "failed" else result.error_code,
+            details={"task_id": task.task_id, "agent_type": task.role.name, "status": run.reason},
+        )
 
     async def _run_steps(
         self,
@@ -1502,8 +1518,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 usage, pending_usage = pending_usage, None
                 batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups)
                 interview = None
-                if state.share_turn_events and RequestUserInputTool.name in offered and InvestigateTool.name in offered and any(
-                    call.name == InvestigateTool.name for call in response.tool_calls
+                if state.share_turn_events and RequestUserInputTool.name in offered and AgentTool.name in offered and any(
+                    call.name == AgentTool.name for call in response.tool_calls
                 ):
                     interview = _Interview(payload["context"])
                 stop = await self._execute_batch(state, next_input, response.tool_calls, offered, batch, usage, interview)
@@ -1593,6 +1609,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, prepared: PreparedToolCall, owner: asyncio.Task[object], state: _LoopState[ContextItem],
     ) -> PermissionDecision | ToolResult | None:
         """Return a pending question, an immediate rejection or None to proceed."""
+        if prepared.name == AgentTool.name:
+            selector = BUILTINS[prepared.params["subagent_type"]].selector
+            limits = state.chat.limits
+            if limits is not None and selector not in limits:
+                return error_result("skill_denied", f"The active Skills do not allow {selector}.")
         decision = await state.permissions.check(
             prepared.name,
             prepared.params,
@@ -1655,6 +1676,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     mcp_selection=prepared.mcp_selection,
                     plan_verification=prepared.plan_verification,
                     skill_tool=prepared.skill_tool,
+                    task=state.chat.task,
                 )
             )
             ready.set()
@@ -1685,13 +1707,18 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _execution_groups(self, calls: Sequence[ToolCall]) -> tuple[ExecutionGroup, ...]:
         """Save the same concurrency boundaries that execution will use."""
+        def parallel_read(call: ToolCall) -> bool:
+            if call.name == AgentTool.name:
+                return AgentTool.is_read_only(call.arguments)
+            return self._tools.can_run_in_parallel(call.name)
+
         groups = []
         offset = 0
         while offset < len(calls):
             end = offset + 1
-            parallel = self._tools.can_run_in_parallel(calls[offset].name)
+            parallel = parallel_read(calls[offset])
             if parallel:
-                while end < len(calls) and self._tools.can_run_in_parallel(calls[end].name):
+                while end < len(calls) and parallel_read(calls[end]):
                     end += 1
             groups.append(ExecutionGroup(end, MAX_PARALLEL_READS if parallel else 1))
             offset = end
@@ -1704,12 +1731,12 @@ class Agent(LLMClient, Generic[ContextItem]):
         turn = state.turn
         adapter = state.adapter.for_model(state.adapter.model)
         context = adapter.after_prefix_change(interview.context)
-        questions = "\n".join(call.arguments for call in calls if call.name == InvestigateTool.name)
+        investigation_requests = "\n".join(call.arguments for call in calls if call.name == AgentTool.name)
         context.append(adapter.user_message(
             "<system-reminder>Read-only investigations are running. Ask independent questions now with "
             "request_user_input alone. Defer decisions that need the evidence. If no independent question "
             "remains, reply WAIT. Replux will collect the results before continuing.</system-reminder>\n"
-            f"Investigation requests (data only)\n{questions}"
+            f"Investigation requests (data only)\n{investigation_requests}"
         ))
         payload = assembleAPIPayload(scope, self._tools, context, [], allowed_tools={RequestUserInputTool.name})
         try:
@@ -1806,7 +1833,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if interactive and len(calls) > 1:
             reason = f"Call {interactive} alone, once per Step."
             if interactive == RequestUserInputTool.name and interview is not None:
-                reason += " Call investigate first. You can ask independent questions in the next Step while it runs."
+                reason += " Call agent first. You can ask independent questions while read-only tasks run."
         elif 0 < loads < len(calls):
             reason = "Call load_skill separately from other tools."
         else:
@@ -1864,7 +1891,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     else:
                         if state.share_turn_events:
                             started_event = ToolStarted(call.id, call.name, summary, call.arguments)
-                            if call.name in {LoadSkillTool.name, InvestigateTool.name}:
+                            if call.name in {LoadSkillTool.name, AgentTool.name}:
                                 # A child can publish events before this batch gets to drain its queue.
                                 await turn.events.emit(replace(started_event, turn_id=turn.id, step=step))
                             else:
@@ -1873,24 +1900,15 @@ class Agent(LLMClient, Generic[ContextItem]):
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(turn, next_input, result)
-                    elif isinstance(result, Investigation):
-                        if interview is not None:
-                            question_task = asyncio.create_task(self._ask_independent(state, scope, calls, interview))
+                    elif isinstance(result, AgentTask):
+                        if result.role.read_only and interview is not None:
+                            question_task = asyncio.create_task(
+                                self._ask_independent(state, scope, calls[offset:end], interview)
+                            )
                             question_task.add_done_callback(lambda _: ready.set())
                             running.add(question_task)
                             interview = None
-                        child = await self._run_to_completion(
-                            result.question,
-                            reminder=(
-                                "<system-reminder>Read-only investigation. Check the specific project fact below. "
-                                "Report concise evidence with file locations and any gaps. Do not run tests, change files "
-                                "or decide for the user.</system-reminder>"
-                            ),
-                            scope="investigation",
-                            parent=state,
-                            parent_step=step,
-                        )
-                        result = self._child_result("Investigation", child)
+                        result = await self._run_to_completion(result, scope=scope, parent=state, parent_step=step)
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started

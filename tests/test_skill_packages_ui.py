@@ -271,6 +271,7 @@ async def test_tool_manifest_recognizes_own_dependencies_and_ignores_undeclared_
     ('[{"name": "dir_script", "description": "Dir.", "input_schema": {"type": "object"}, "script": "scripts"}]', "regular file"),
     ('[{"name": "no_exec", "description": "No exec.", "input_schema": {"type": "object"}, "script": "scripts/nonexec.py"}]', "executable"),
     ('[{"name": "read_file", "description": "Conflict.", "input_schema": {"type": "object"}, "script": "run.py"}]', "read_file"),
+    ('[{"name": "investigate", "description": "Conflict.", "input_schema": {"type": "object"}, "script": "run.py"}]', "investigate"),
     ('[{"name": "load_skill", "description": "Conflict.", "input_schema": {"type": "object"}, "script": "run.py"}]', "load_skill"),
 ])
 async def test_invalid_tool_manifest_diagnoses_error_and_blocks_lower_priority_fallback(

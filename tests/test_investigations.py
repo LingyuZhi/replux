@@ -26,7 +26,7 @@ from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_write_file import write_call
 
 
-FACT = call("inspect", "investigate", question="Which export format does the project use?")
+FACT = call("inspect", "agent", subagent_type="Explore", prompt="Which export format does the project use?")
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
@@ -133,13 +133,13 @@ async def test_parent_cannot_dispatch_an_unlisted_investigation(protocol: str) -
         agent.switch_mode("plan")
         events = await complete_turn(agent, "Delegate this question.")
     initial, restricted, after = transport.requests
-    assert "investigate" in {tool["name"] for tool in json.loads(initial.content)["tools"]}
-    assert "investigate" not in {tool["name"] for tool in json.loads(restricted.content)["tools"]}
+    assert "agent" in {tool["name"] for tool in json.loads(initial.content)["tools"]}
+    assert "agent" not in {tool["name"] for tool in json.loads(restricted.content)["tools"]}
     assert dict(result_pairs(protocol, after))["inspect"]["status"] == "error"
     assert events[-1] == TurnFinished("completed", turn_id=1, step=3)
 
 
-SECOND_FACT = call("second", "investigate", question="Which delimiter is supported?")
+SECOND_FACT = call("second", "agent", subagent_type="Explore", prompt="Which delimiter is supported?")
 
 
 def _tool_response_with_text(protocol: str, text: str, *calls: tuple[str, str, tuple[str, ...]]) -> ControlledSSE:
@@ -373,7 +373,7 @@ async def test_investigation_cannot_share_the_question_batch_or_approve_an_opera
         await complete_turn(agent, "Check the default and ask about exports.")
     rejected = dict(result_pairs("anthropic", transport.requests[1]))
     assert [r["error_code"] for r in rejected.values()] == ["exclusive_tool_batch", "exclusive_tool_batch"]
-    assert "investigate first" in rejected["ask"]["output"]
+    assert "agent first" in rejected["ask"]["output"]
     assert dict(result_pairs("anthropic", transport.requests[-1]))["illegal"]["status"] == "error"
     assert not Path("out").exists()
 

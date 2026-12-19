@@ -1,11 +1,12 @@
 """Assemble the instructions, native conversation input, and tools for each Step."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Generic, TypedDict
 
 from replux.llm import AgentMode, ContextItem
 from replux.tools import ToolDefinition, ToolRegistry
+from replux.tools.agent import agent_description
 from replux.tools.base import ToolScope
 
 
@@ -120,7 +121,10 @@ def assembleAPIPayload(
 ) -> APIPayload[ContextItem]:
     tools = registry.definitions(scope=scope)
     if allowed_tools is not None:
-        tools = [tool for tool in tools if tool.name in allowed_tools]
+        tools = [
+            replace(tool, description=agent_description(allowed_tools)) if tool.name == "agent" else tool
+            for tool in tools if tool.name in allowed_tools
+        ]
     return {
         "system_prompt": SYSTEM_PROMPT,
         "context": [*history, *pending],

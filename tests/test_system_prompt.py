@@ -65,7 +65,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
         "write_file": {"path", "content"},
         "run_command": {"command", "cwd", "purpose", "timeout_seconds", "tail_lines"},
         "compact_context": {"focus"},
-        "investigate": {"question"},
+        "agent": {"action", "prompt", "subagent_type", "run_in_background"},
         "request_user_input": {"questions"},
         "load_skill": {"name", "arguments"},
     }
@@ -77,9 +77,16 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
     assert "tail_lines" in descriptions["read_file"] and "tail_lines" in descriptions["run_command"]
     assert "read_file" in descriptions["edit_file"] and "local replacements" in descriptions["edit_file"]
     assert "read_file" in descriptions["write_file"] and "entire contents" in descriptions["write_file"]
-    investigation = descriptions["investigate"]
-    assert "read-only" in investigation and "fresh context" in investigation
-    assert "request_user_input" in investigation and "each round" in investigation
+    delegation = descriptions["agent"]
+    assert all(role in delegation for role in ("explore", "plan", "general-purpose"))
+    assert "read-only" in delegation and "fresh context" in delegation
+    assert "request_user_input" in delegation and "each round" in delegation
+    assert "simple reads" in delegation and "local edits" in delegation
+    assert "explicit" in delegation and "forbid" in delegation
+    schema = next(tool["input_schema"] for tool in tools if tool["name"] == "agent")
+    assert schema["properties"]["action"]["default"] == "spawn"
+    assert schema["properties"]["run_in_background"]["default"] is False
+    assert set(schema["required"]) == {"prompt", "subagent_type"}
     command = descriptions["run_command"]
     assert "work mode" in command and "unchanged" in command
     assert "plan mode" in command and "read-only" in command

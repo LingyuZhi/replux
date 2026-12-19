@@ -36,7 +36,8 @@ DEFAULT = {
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_grill_me_loads_grilling_and_preserves_the_draft_and_pending_choice(protocol: str) -> None:
+@pytest.mark.parametrize("first", ["evidence", "answer"])
+async def test_grill_me_loads_grilling_and_preserves_the_draft_and_pending_choice(protocol: str, first: str) -> None:
     for name in ("grill-me", "grilling"):
         shutil.copytree(UPSTREAM / name, Path.home() / ".agents/skills" / name)
     Path("consumer.py").write_text('assert fmt == "tsv"')
@@ -47,7 +48,7 @@ async def test_grill_me_loads_grilling_and_preserves_the_draft_and_pending_choic
         tool_response(protocol, skill_call("automatic", "grill-me")), text_response(protocol, "Manual only."),
         tool_response(protocol, skill_call("load", "grilling")),
         tool_response(protocol, call("list", "find_files", pattern="*.py"),
-                      call("fact", "investigate", question="What format does the importer accept?")),
+                      call("fact", "agent", subagent_type="Explore", prompt="What format does the importer accept?")),
         lookup, first_round, text_response(protocol, "consumer.py:1 requires TSV."),
         tool_response(protocol, call("default", "request_user_input", questions=[DEFAULT])),
         tool_response(protocol, write_call("write", "settings", "tsv")),
@@ -74,14 +75,21 @@ async def test_grill_me_loads_grilling_and_preserves_the_draft_and_pending_choic
         assert prompt.has_focus
         await pilot.press("tab", "down", "tab", *"reports")
         assert "Who uses the export screen?" in screen_text(app)
-        lookup.release.set()
-        while "consumer.py:1 requires TSV." not in screen_text(app):
-            await pilot.pause()
-        screen = screen_text(app)
-        assert "Who uses the export screen?" in screen and "reports" in screen
-        assert "Keep TSV for analysts" not in screen and len(transport.requests) == 7
-
-        await pilot.press("enter")
+        if first == "evidence":
+            lookup.release.set()
+            while "consumer.py:1 requires TSV." not in screen_text(app):
+                await pilot.pause()
+            screen = screen_text(app)
+            assert "Who uses the export screen?" in screen and "reports" in screen
+            assert "Keep TSV for analysts" not in screen and len(transport.requests) == 7
+            await pilot.press("enter")
+        else:
+            await pilot.press("enter")
+            while "Note: reports" not in screen_text(app):
+                await pilot.pause()
+            assert prompt.has_focus and prompt.text == "draft" and prompt.cursor_location == caret
+            assert "Keep TSV for analysts" not in screen_text(app) and len(transport.requests) == 6
+            lookup.release.set()
         while "Tab to answer" not in screen_text(app):
             await pilot.pause()
         await pilot.press("tab")
@@ -122,7 +130,7 @@ async def test_a_read_needing_confirmation_waits_for_the_question_panel() -> Non
     Path("defaults.txt").write_text("private contents")
     read = ControlledSSE(batch_events("anthropic", (read_call("read", "defaults.txt"),)), gate_after=0)
     transport = RecordingTransport([
-        tool_response("anthropic", call("fact", "investigate", question="What format is in defaults.txt?")),
+        tool_response("anthropic", call("fact", "agent", subagent_type="Explore", prompt="What format is in defaults.txt?")),
         read, tool_response("anthropic", call("ask", "request_user_input", questions=[AUDIENCE])),
         text_response("anthropic", "Read denied."), text_response("anthropic", "Unknown format."),
     ])
@@ -141,6 +149,7 @@ async def test_a_read_needing_confirmation_waits_for_the_question_panel() -> Non
         await pilot.press("down", "enter")
         while "Allow once" not in screen_text(app):
             await pilot.pause()
+        assert "Task: Explore" in screen_text(app) and "Goal: What format is in defaults.txt?" in screen_text(app)
         assert "Target: defaults.txt" in screen_text(app)
         assert "Enter submit" not in screen_text(app)
         await pilot.press("escape")

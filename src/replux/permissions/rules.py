@@ -158,6 +158,8 @@ def parse_rule(raw: str) -> ParsedRule:
         raise ValueError("Permission rule must be a non-empty string without NUL bytes.")
     if raw == "*":
         return ParsedRule(raw=raw, tool_name="*", pattern=None, _matcher=None)
+    if raw == "investigate":
+        return ParsedRule(raw, "agent", "Explore", _compile_string_glob("Explore"))
     open_index = raw.find("(")
     if open_index != -1:
         if not raw.endswith(")"):
@@ -171,7 +173,7 @@ def parse_rule(raw: str) -> ParsedRule:
         matcher: re.Pattern[str] | None = None
         if tool_name in _FILE_TOOLS:
             matcher = _compile_path_glob(pattern)
-        elif tool_name == "run_command":
+        elif tool_name in {"run_command", "agent"}:
             matcher = _compile_string_glob(pattern)
         return ParsedRule(raw=raw, tool_name=tool_name, pattern=pattern, _matcher=matcher)
     if not _TOOL_NAME.fullmatch(raw):
@@ -342,6 +344,11 @@ class RuleEngine:
             if not isinstance(command, str):
                 raise TypeError("run_command requires a string 'command' parameter.")
             return command.strip()
+        if tool_name == "agent":
+            role = params["subagent_type"]
+            if not isinstance(role, str):
+                raise TypeError("agent requires a string 'subagent_type' parameter.")
+            return role
         return None
 
     def exact_rule(self, tool_name: str, params: Mapping[str, Any]) -> str | None:
