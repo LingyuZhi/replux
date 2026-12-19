@@ -370,3 +370,12 @@ class RuleEngine:
             if match is not None and (not deny_only or match.effect == "deny"):
                 return match
         return None
+
+    def denies_tool(self, name: str) -> bool:
+        """A higher-priority exception keeps the tool available for per-call checks."""
+        for layer in self._layers:
+            if any(rule.matches(name, None) for rule in layer.deny):
+                return True
+            if any(rule.tool_name in (name, "*") for rule in (*layer.ask, *layer.allow)):
+                return False
+        return False

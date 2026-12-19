@@ -42,6 +42,10 @@ class PermissionChecker:
     def clear_session_rules(self) -> None:
         self._rules.clear_session_rules()
 
+    def filter_tools(self, names: set[str]) -> set[str]:
+        """Hide unconditional denials before asking a worker to choose a tool."""
+        return {name for name in names if not self._rules.denies_tool(name)}
+
     def set_read_only_roots(self, roots: Sequence[Path | str]) -> None:
         """Replace temporary read-only directories for active Skill packages."""
         self._sandbox.set_read_only_roots(roots)

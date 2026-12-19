@@ -50,18 +50,22 @@ class LoadSkillTool(Tool[LoadSkillParams]):
     category = "read"
     params_model = LoadSkillParams
 
-    def __init__(self, catalog: SkillCatalog, resolve: Callable[[SkillEntry], SkillEntry]) -> None:
+    def __init__(
+        self, catalog: SkillCatalog, resolve: Callable[[SkillEntry], SkillEntry], *, inline_only: bool = False,
+    ) -> None:
         self.catalog = catalog
         self._resolve = resolve
+        self._inline_only = inline_only
         summaries = [
             f"- {skill.name}: {skill.description}" for entries in catalog.values()
             if (skill := entries[0].skill) is not None and not entries[0].model_error
+            and (not inline_only or skill.mode == "inline")
         ]
         self.loaded = bool(summaries)
         self.description = (
             "Load a matching Skill for this Turn. Use this when instructions refer to the Skill tool. "
             "Call once per Skill, separately from other tools. Follow inline instructions in the next Step. "
-            "A fork runs separately and returns its result here.\n"
+            + ("Only inline Skills are available.\n" if inline_only else "A fork runs separately and returns its result here.\n")
             + "\n".join(summaries)
         )
 
@@ -74,6 +78,8 @@ class LoadSkillTool(Tool[LoadSkillParams]):
             return error_result("invalid_skill", entry.diagnostic)
         if reason := entry.model_error:
             return error_result("skill_denied", f"Cannot load {params.name} ({reason}).")
+        if self._inline_only and entry.skill.mode == "fork":
+            return error_result("skill_denied", f"Subagents cannot fork Skill '{params.name}'.")
         return SkillLoaded(
             "success", f"Loaded Skill: {params.name}.", activation=ActivateSkill(entry, params.arguments),
         )

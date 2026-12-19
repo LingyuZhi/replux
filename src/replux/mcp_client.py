@@ -4,6 +4,7 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AsyncExitStack, contextmanager, nullcontext
+from copy import copy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -229,6 +230,7 @@ class MCPManager:
         self._tasks: dict[str, asyncio.Task[None]] = {}
         self._loader = LoadMCPTools()
         self._allowed_tools: set[str] | None = None
+        self._task_catalogs: dict[ToolRegistry, Callable[[], None]] = {}
 
     def reconnect(self, name: str) -> None:
         if name not in self._servers:
@@ -269,11 +271,42 @@ class MCPManager:
         tools = {tool.name for client in self._clients.values() for tool in client.tools}
         return frozenset(tools | {self._loader.name}) if tools else frozenset()
 
-    def limit_tools(self, allowed: set[str] | None) -> None:
+    def limit_tools(self, registry: ToolRegistry, allowed: set[str] | None) -> None:
         """Keep the loader's catalog and selections within the active Turn's limits."""
-        if self._allowed_tools != allowed:
+        if registry is not self._registry:
+            self._task_catalogs[registry]()
+        elif self._allowed_tools != allowed:
             self._allowed_tools = allowed
             self._refresh(notify=False)
+
+    @contextmanager
+    def task_selection(
+        self, registry: ToolRegistry, restrict: Callable[[set[str]], set[str]],
+    ) -> Iterator[None]:
+        """Share connections, but keep each task's selections local across catalog refreshes."""
+        loader = LoadMCPTools()
+        local: dict[MCPToolWrapper, MCPToolWrapper] = {}
+
+        def refresh() -> None:
+            allowed = restrict(set(self.discovered_names))
+            servers = {}
+            for name, client in self._clients.items():
+                tools = []
+                for source in client.tools:
+                    if source.name not in allowed:
+                        continue
+                    if source not in local:
+                        local[source] = copy(source)
+                    tools.append(local[source])
+                servers[name] = (client.summary, tuple(tools))
+            self._register(registry, loader, servers)
+
+        refresh()
+        self._task_catalogs[registry] = refresh
+        try:
+            yield
+        finally:
+            del self._task_catalogs[registry]
 
     @contextmanager
     def fork_selection(self) -> Iterator[None]:
@@ -286,11 +319,21 @@ class MCPManager:
                 for tool in client.tools:
                     tool.loaded = tool in loaded
 
+    @staticmethod
+    def _register(
+        registry: ToolRegistry, loader: LoadMCPTools, servers: dict[str, tuple[str, tuple[MCPToolWrapper, ...]]],
+    ) -> None:
+        if loader.tools:
+            registry.unregister(loader.name)
+            for tool in loader.tools.values():
+                registry.unregister(tool.name)
+        loader.replace_catalog(servers)
+        if loader.tools:
+            registry.register(loader)
+            for tool in loader.tools.values():
+                registry.register(tool)
+
     def _refresh(self, *, notify: bool = True) -> None:
-        if self._loader.tools:
-            self._registry.unregister(self._loader.name)
-            for tool in self._loader.tools.values():
-                self._registry.unregister(tool.name)
         servers = {
             name: (client.summary, tools) for name, client in self._clients.items() if (tools := client.tools)
         }
@@ -299,11 +342,9 @@ class MCPManager:
                 name: (summary, tuple(tool for tool in tools if tool.name in self._allowed_tools))
                 for name, (summary, tools) in servers.items()
             }
-        self._loader.replace_catalog(servers)
-        if self._loader.tools:
-            self._registry.register(self._loader)
-            for tool in self._loader.tools.values():
-                self._registry.register(tool)
+        self._register(self._registry, self._loader, servers)
+        for refresh in self._task_catalogs.values():
+            refresh()
         if notify and all(client.state != "starting" for client in self._clients.values()):
             self._on_discovery()
 

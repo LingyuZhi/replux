@@ -265,6 +265,14 @@ class ToolRegistry:
     def register(self, tool: RegisteredTool) -> None:
         if error := self.name_error(tool.name):
             raise ValueError(error)
+        self._store(tool)
+
+    def replace(self, tool: RegisteredTool) -> None:
+        """Refresh a registered tool's catalog without changing its position."""
+        assert tool.name in self._tools
+        self._store(tool)
+
+    def _store(self, tool: RegisteredTool) -> None:
         definition = tool.definition()
         if not isinstance(definition.description, str) or not definition.description.strip():
             raise ValueError(f"Tool {tool.name} needs a description.")
@@ -276,6 +284,15 @@ class ToolRegistry:
     def unregister(self, name: str) -> None:
         del self._tools[name]
         del self._definitions[name]
+
+    def fork(self, names: Iterable[str]) -> "ToolRegistry":
+        """Share selected built-ins and schemas. New registrations stay in the task."""
+        child = ToolRegistry(self.session.fork_index(), root=self.root)
+        for name in names:
+            if name in self._tools:
+                child._tools[name] = self._tools[name]
+                child._definitions[name] = self._definitions[name]
+        return child
 
     def get(self, name: str) -> RegisteredTool:
         return self._tools[name]

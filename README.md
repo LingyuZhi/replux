@@ -144,7 +144,8 @@ Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向�
 工具呼吸时底部动画继续运行，直至 Turn 或取消清理实际结束。
 每轮实际结束后留下灰色耗时记录：`Finished in`、`Stopped after`、`Cancelled after` 或 `Failed after`。
 `Finished` 表示 Turn 流程完成，工具失败仍单独保留。
-每个 Turn 最多请求主模型 60 次，权限分类请求不占用此预算。第 60 次响应仍有工具调用时，Replux 完成该批工具、保留结果，并显示 `Step limit reached`。可另行提交后续任务。
+每个 Turn 和每个委派任务各有 100 个 Step 的默认预算。权限分类和上下文摘要请求不占用此预算。
+最后一步返回纯文本时正常完成。若仍有工具调用，Replux 执行该批工具并保留结果，随后停止。
 点击 Reply 中的 http(s) 链接可打开默认浏览器；本地路径仅显示，不提供文件跳转。
 停留在底部时跟随新内容；向上滚动查看旧记录时，Markdown 重排会保留正在阅读的内容位置，回到底部后恢复跟随。
 可用 `Tab` 切换焦点，在对话区用 `PageUp` / `PageDown` 翻页、`End` 回到底部。
@@ -159,7 +160,30 @@ Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向�
 认证、限流、网络或 API 错误会显示在当前轮次，保留草稿并恢复输入，不自动重试。
 启动配置错误和程序缺陷仍会报错退出。
 
-开发检查：
+## 自定义 Agent
+
+在项目的 `.replux/agents/` 下为每个角色创建一个 Markdown 文件。例如 `audit.md` 可以这样写。
+
+```markdown
+---
+name: audit
+description: Check callers of a changed interface.
+permissionMode: readOnly
+maxSteps: 20
+tools: [read_file, find_files, search_content]
+---
+List affected callers and cite the file and line for each finding.
+```
+
+启动后可以要求 Replux 将任务委派给 `audit`。同名角色从启动目录向上查到仓库根，较近者优先，
+随后查找 `~/.replux/agents/`、内置角色和插件。可在配置文件顶层设置 `plugin_roots: [./plugins/team]`。
+相对路径以配置文件所在目录为准，按列表顺序读取各插件的 `agents/`。同名定义出错时，修正后新建会话即可重新加载。
+
+`model` 默认继承父级当前模型，也可填写同一供应商的模型 ID。`maxSteps` 可设为任意正整数。
+`permissionMode` 默认是 `inherit`。设为 `readOnly` 可强制只读，`Explore` 和 `Plan` 始终只读。
+省略 `tools` 时继承允许的工具，`tools: []` 禁用所有工具。`disallowedTools` 中的禁止项优先。
+
+## 开发检查
 
 ```sh
 uv run python -m pytest -q

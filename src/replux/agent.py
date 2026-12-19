@@ -19,6 +19,7 @@ from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
+from replux.agent_definitions import DEFAULT_MAX_STEPS, agent_directories
 from replux.compaction import compaction_boundary, extract_summary, summary_prompt
 from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
 from replux.context_budget import ContextBudget, message_tokens
@@ -43,7 +44,7 @@ from replux.permissions import (
 from replux.permissions.classifier import AutoClassifier
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
-from replux.tools.agent import BUILTINS, AgentTask, AgentTool
+from replux.tools.agent import AgentTask, AgentTool
 from replux.tools.base import READ_ONLY_SCOPES, RegisteredTool, ToolScope, error_result
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
@@ -63,8 +64,11 @@ if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
 
 
-MAX_STEPS = 100
+MAX_STEPS = DEFAULT_MAX_STEPS
 MAX_PARALLEL_READS = 4
+TASK_TOOLS = (
+    "read_file", "write_file", "edit_file", "run_command", "find_files", "search_content", "compact_context",
+)
 NO_OLDER_STEPS = "No older Steps to compact."
 COMPACTION_PAUSED = "Auto-Compact and model-initiated compaction are paused. Use /compact to try again."
 
@@ -97,7 +101,11 @@ class _Conversation(Generic[ContextItem]):
     """Replay and compaction state for one Conversation, Fork Skill or delegated task."""
 
     messages: list[ContextItem]
+    tools: ToolRegistry
+    permissions: PermissionChecker
+    agent_selectors: frozenset[str] = frozenset()
     task: AgentTask | None = None
+    inherited_limits: set[str] | None = None
     skills: dict[str, ActivateSkill] = field(default_factory=dict)
     outer: tuple[ActivateSkill, ...] = ()
     chain: tuple[str, ...] = ()
@@ -120,11 +128,28 @@ class _Conversation(Generic[ContextItem]):
 
     @property
     def limits(self) -> set[str] | None:
-        limits = allowed_tools(self.active_chain)
         if self.task is None:
-            return limits
-        tools = {"read_file", "find_files", "search_content", "run_command", "compact_context", "write_file", "edit_file"}
-        return tools if limits is None else tools & limits
+            return allowed_tools(self.active_chain, self.agent_selectors)
+        return self.task_tools(set(self.tools.registered_names))
+
+    def task_tools(self, available: set[str]) -> set[str]:
+        assert self.task is not None
+        limits = allowed_tools(self.active_chain, self.agent_selectors)
+        if self.inherited_limits is not None:
+            available &= self.inherited_limits
+        if limits is not None:
+            available &= limits
+        return self.task.role.restrict_tools(self.permissions.filter_tools(available))
+
+    def skill_model(self, default: str, skill: Skill | None = None) -> str:
+        if skill is not None and skill.model != "inherit":
+            return skill.model
+        replacing = skill.name if skill is not None and skill.mode == "inline" else None
+        # Within a Conversation all explicit selections agree. A fork can override its parent.
+        for item in reversed(self.active_chain):
+            if item.skill.name != replacing and item.skill.model != "inherit":
+                return item.skill.model
+        return default
 
     def commit(self, seq: int, items: list[ContextItem]) -> None:
         self.starts.append(_StepStart(seq, len(self.messages)))
@@ -215,9 +240,8 @@ class _LoopState(Generic[ContextItem]):
     chat: _Conversation[ContextItem]
     adapter: ProtocolAdapter[ContextItem]
     budget: _StepBudget
-    permissions: PermissionChecker
-    session: SessionDirectory
     classifier: AutoClassifier
+    base_model: str
     archive: Session | None = None
     stream_output: bool = True
     share_turn_events: bool = True
@@ -226,6 +250,10 @@ class _LoopState(Generic[ContextItem]):
     @property
     def is_main(self) -> bool:
         return self.archive is not None
+
+    @property
+    def session(self) -> SessionDirectory:
+        return self.chat.tools.session
 
     @property
     def compaction_target(self) -> _CompactionTarget[ContextItem]:
@@ -315,11 +343,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         permission_mode: PermissionMode | None = None,
         permissions: PermissionChecker | Callable[[], tuple[PermissionMode, PermissionChecker]] | None = None,
         mcp_servers: dict[str, MCPServerConfig] | None = None,
+        plugin_roots: Sequence[Path] = (),
     ) -> None:
         self._base_adapter = self._adapter = adapter
         self.model_choices = adapter.model_choices
         self.reasoning_effort = adapter.reasoning_effort
         self._tools = tools
+        self._plugin_roots = plugin_roots
         self._active_stream: TurnEvents | None = None
         self._streams: WeakSet[TurnEvents] = WeakSet()
         self._closed = False
@@ -341,7 +371,6 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._hitl_lock = asyncio.Lock()
         self._pending_permissions: dict[str, _PendingPermission] = {}
         self._memory_updates: MemoryUpdates[ContextItem] | None = None
-        self._registered_skill_tools: dict[str, SkillScriptTool] = {}
         self.switch_session()
 
     def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
@@ -361,14 +390,20 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.session = session
         self._adapter = adapter
         instructions, self._session_warnings = load_instructions(root, project_root)
+        selectors: frozenset[str] = frozenset()
+        if AgentTool.name in self._tools.registered_names:
+            agents = AgentTool(agent_directories(root, project_root, self._plugin_roots))
+            self._tools.replace(agents)
+            self._session_warnings += agents.warnings
+            selectors = frozenset(role.selector for role in agents.roles.values())
         self._scanned_skills, self._skill_discovery_warnings = discover_skills(root, project_root)
         self._chat = _Conversation[ContextItem](
-            [], resuming=session_id is not None, resume_reminder=session.resume_gap,
+            [], self._tools, checker, agent_selectors=selectors,
+            resuming=session_id is not None, resume_reminder=session.resume_gap,
         )
         if self._active_stream is not None and not callable(self._permission_source):
             checker.clear_session_rules()
         self._active_stream = None
-        self._permissions = checker
         self._sync_active_skills()
         self._tools.session.bind(self.session.path)
         self._mode: AgentMode = "work"
@@ -585,40 +620,37 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._sync_active_skills()
 
     def skill_model(self, default: str, skill: Skill | None = None) -> str:
-        if skill is not None and skill.model != "inherit":
-            return skill.model
-        replacing = skill.name if skill is not None and skill.mode == "inline" else None
-        # Within a Conversation all explicit selections agree. A fork can override its parent.
-        for item in reversed(self._chat.active_chain):
-            if item.skill.name != replacing and item.skill.model != "inherit":
-                return item.skill.model
-        return default
+        return self._chat.skill_model(default, skill)
 
     def _sync_active_skills(self) -> None:
-        model = self.skill_model(self._base_adapter.model)
-        if model != self._adapter.model:
-            self._adapter = self._adapter.for_model(model)
-            self._chat.change_model(self._adapter)
+        self._adapter = self._sync_skills(self._chat, self._adapter, self._base_adapter.model)
+
+    def _sync_skills(
+        self, chat: _Conversation[ContextItem], adapter: ProtocolAdapter[ContextItem], base_model: str,
+    ) -> ProtocolAdapter[ContextItem]:
+        model = chat.skill_model(base_model)
+        if model != adapter.model:
+            adapter = adapter.for_model(model)
+            chat.change_model(adapter)
+        tools = chat.tools
         desired: dict[str, tuple[str, SkillToolSpec]] = {}
-        for item in self._chat.skills.values():
+        for item in chat.skills.values():
             for spec in item.entry.tools:
                 desired[spec.name] = (item.skill.name, spec)
-        for name, tool in list(self._registered_skill_tools.items()):
-            wanted = desired.get(name)
-            if wanted is None or wanted != (tool.skill_name, tool.spec):
-                self._tools.unregister(name)
-                del self._registered_skill_tools[name]
+        for name in tools.registered_names:
+            tool = tools.get(name)
+            if isinstance(tool, SkillScriptTool) and desired.get(name) != (tool.skill_name, tool.spec):
+                tools.unregister(name)
         for name, (skill_name, spec) in desired.items():
-            if name not in self._registered_skill_tools:
-                tool = SkillScriptTool(skill_name, spec, self._root, self._tools.session)
-                self._tools.register(tool)
-                self._registered_skill_tools[name] = tool
+            if name not in tools.registered_names:
+                tools.register(SkillScriptTool(skill_name, spec, self._root, tools.session))
         packages = [
-            package for item in self._chat.skills.values() if (package := item.entry.package_dir) is not None
+            package for item in chat.skills.values() if (package := item.entry.package_dir) is not None
         ]
-        self._permissions.set_read_only_roots(packages)
+        chat.permissions.set_read_only_roots(packages)
         if self._mcp is not None:
-            self._mcp.limit_tools(self._chat.limits)
+            self._mcp.limit_tools(tools, chat.limits)
+        return adapter
 
     def deactivate_skill(self, name: str) -> bool:
         self._require_idle("Cancel the active Turn and wait for cleanup before using /skill.")
@@ -635,7 +667,10 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     def _known_tool_names(self) -> frozenset[str]:
         mcp = self._mcp.discovered_names if self._mcp is not None else frozenset()
-        return (self._tools.registered_names - self._registered_skill_tools.keys()) | {LoadSkillTool.name} | mcp
+        names = frozenset(
+            name for name in self._tools.registered_names if not isinstance(self._tools.get(name), SkillScriptTool)
+        )
+        return names | {LoadSkillTool.name} | mcp | self._chat.agent_selectors
 
     def _reload_entry(self, entry: SkillEntry) -> SkillEntry:
         return reload_skill(
@@ -643,12 +678,12 @@ class Agent(LLMClient, Generic[ContextItem]):
             discovering_mcp=self._mcp is not None and self._mcp.discovering,
         )
 
-    def _check_active_conflicts(self, entry: SkillEntry) -> SkillEntry:
+    def _check_active_conflicts(self, entry: SkillEntry, chat: _Conversation[ContextItem]) -> SkillEntry:
         skill = entry.skill
         if skill is None:
             return entry
         if skill.mode == "inline" and skill.model != "inherit":
-            for name, item in self._chat.skills.items():
+            for name, item in chat.skills.items():
                 if name != skill.name and item.skill.model not in ("inherit", skill.model):
                     return replace(
                         entry, skill=None,
@@ -657,7 +692,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if not entry.tools:
             return entry
         owners = {
-            spec.name: active.skill.name for active in self._chat.active_chain
+            spec.name: active.skill.name for active in chat.active_chain
             if active.skill.name != skill.name for spec in active.entry.tools
         }
         for spec in entry.tools:
@@ -668,8 +703,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 )
         return entry
 
-    def _resolve_for_load(self, entry: SkillEntry) -> SkillEntry:
-        return self._check_active_conflicts(self._reload_entry(entry))
+    def _resolve_for_load(self, entry: SkillEntry, *, chat: _Conversation[ContextItem] | None = None) -> SkillEntry:
+        return self._check_active_conflicts(self._reload_entry(entry), chat or self._chat)
 
     def resolve_skill(self, name: str) -> SkillEntry | None:
         entries = self.skills.get(name.casefold())
@@ -896,7 +931,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     request = None
                 prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
                 payload = assembleAPIPayload(
-                    pending.scope, self._tools, chat.messages[:cut.offset], [adapter.user_message(prompt)],
+                    pending.scope, chat.tools, chat.messages[:cut.offset], [adapter.user_message(prompt)],
                     allowed_tools=chat.limits,
                 )
                 if adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
@@ -985,20 +1020,25 @@ class Agent(LLMClient, Generic[ContextItem]):
             f"{call.id}\n{result.to_json()}" for call, result in selected
         )
 
-    def _activate_skill(self, pending: _PendingInput[ContextItem], activation: ActivateSkill) -> None:
+    def _activate_skill(
+        self, state: _LoopState[ContextItem], pending: _PendingInput[ContextItem], activation: ActivateSkill,
+    ) -> None:
+        chat = state.chat
         name = activation.skill.name
-        replacing = name in self._chat.skills
-        model = self._adapter.model
-        self._chat.skills[name] = activation
-        self._sync_active_skills()
-        if model != self._adapter.model:
+        replacing = name in chat.skills
+        model = state.adapter.model
+        chat.skills[name] = activation
+        state.adapter = self._sync_skills(chat, state.adapter, state.base_model)
+        if chat.task is None:
+            self._adapter = state.adapter
+        if model != state.adapter.model:
             # The current batch will append its results to the same Step after activation.
             for _, items in pending.steps:
-                items[:] = self._adapter.after_prefix_change(items)
-        if replacing or model != self._adapter.model:
+                items[:] = state.adapter.after_prefix_change(items)
+        if replacing or model != state.adapter.model:
             pending.skill_replay = None
         elif pending.skill_replay is not None:
-            pending.skill_replay.append(self._adapter.user_message(activation.prompt()))
+            pending.skill_replay.append(state.adapter.user_message(activation.prompt()))
 
     def _step_input(
         self, pending: _PendingInput[ContextItem], *, history: Sequence[ContextItem] | None = None,
@@ -1017,7 +1057,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if history is None:
                     pending.skill_replay = prefix
         payload = assembleAPIPayload(
-            pending.scope, self._tools, prefix, items, allowed_tools=chat.limits,
+            pending.scope, chat.tools, prefix, items, allowed_tools=chat.limits,
         )
         context = payload["context"]
         if chat.resume_reminder is not None:
@@ -1068,7 +1108,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if skill is not None:
                 # A slash command can arrive before its MCP dependencies are known.
                 checked = self._check_active_conflicts(
-                    check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False),
+                    check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False), self._chat,
                 )
                 if checked.manual_error:
                     run.reason = "failed"
@@ -1153,7 +1193,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         if skill.skill.is_review:
             scope = "review"
         child = _Conversation(
-            self._prefix.copy(), outer=parent.active_chain, chain=(*parent.chain, skill.skill.name),
+            self._prefix.copy(), parent.tools, parent.permissions, agent_selectors=parent.agent_selectors,
+            outer=parent.active_chain, chain=(*parent.chain, skill.skill.name),
         )
         if skill.skill.history == "recent":
             assert skill.skill.recent_turns is not None
@@ -1177,9 +1218,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     turn=turn,
                     chat=child,
                     adapter=self._adapter,
+                    base_model=self._base_adapter.model,
                     budget=turn.budget,
-                    permissions=self._permissions,
-                    session=self._tools.session,
                     classifier=turn.classifier,
                     archive=None,
                     stream_output=pending is None,
@@ -1195,13 +1235,14 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._sync_active_skills()
 
     async def _load_skill(
-        self, turn: _Turn[ContextItem], pending: _PendingInput[ContextItem], loaded: SkillLoaded,
+        self, state: _LoopState[ContextItem], pending: _PendingInput[ContextItem], loaded: SkillLoaded,
     ) -> ToolResult:
         activation = loaded.activation
         skill = activation.skill
         if skill.mode == "inline":
-            self._activate_skill(pending, activation)
+            self._activate_skill(state, pending, activation)
             return loaded
+        turn = state.turn
         if skill.name in self._chat.chain:
             return error_result("recursive_fork", f"Cannot fork Skill '{skill.name}' again in the same call chain.")
         if turn.step >= MAX_STEPS:
@@ -1238,7 +1279,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         turn.archive_step += 1
         seq = self.session.reply(
             turn.id, turn.archive_step, response.text if response else "", "", tuple(native),
-            calls=calls, groups=self._execution_groups(calls), fork_result=report,
+            calls=calls, groups=self._execution_groups(calls, self._tools), fork_result=report,
         )
         if not run.committed:
             return
@@ -1262,9 +1303,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             turn=turn,
             chat=self._chat,
             adapter=self._adapter,
+            base_model=self._base_adapter.model,
             budget=turn.budget,
-            permissions=self._permissions,
-            session=self._tools.session,
             classifier=turn.classifier,
             archive=self.session,
         )
@@ -1278,17 +1318,21 @@ class Agent(LLMClient, Generic[ContextItem]):
         parent_step: int,
     ) -> ToolResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
-        child_adapter = parent.adapter.for_model(parent.adapter.model)
-        child_chat = _Conversation[ContextItem](self._prefix.copy(), task=task, outer=parent.chat.active_chain)
-        child_session = parent.session.fork_index()
-        child_permissions = parent.permissions.fork(session=child_session)
+        model = parent.adapter.model if task.role.model == "inherit" else task.role.model
+        child_adapter = parent.adapter.for_model(model)
+        tools = parent.chat.tools.fork(TASK_TOOLS)
+        child_chat = _Conversation[ContextItem](
+            self._prefix.copy(), tools, parent.chat.permissions.fork(session=tools.session),
+            task=task, inherited_limits=parent.chat.limits,
+        )
+        if self.skills and not task.role.read_only:
+            tools.register(LoadSkillTool(self.skills, partial(self._resolve_for_load, chat=child_chat), inline_only=True))
         child_state = _LoopState(
             turn=parent.turn,
             chat=child_chat,
             adapter=child_adapter,
-            budget=_StepBudget(MAX_STEPS),
-            permissions=child_permissions,
-            session=child_session,
+            base_model=model,
+            budget=_StepBudget(task.role.max_steps),
             classifier=AutoClassifier(parent.turn.user_input, partial(child_adapter.isolated_text, "classifier")),
             archive=None,
             stream_output=False,
@@ -1296,16 +1340,22 @@ class Agent(LLMClient, Generic[ContextItem]):
             parent_step=parent_step,
         )
         run = _Run[ContextItem]()
+        restriction = " This task is read-only. Do not run tests or change files." if task.role.read_only else ""
         reminder = (
-            f"<system-reminder>{scope.title()} Mode is active. You are the {task.role.name} subagent. "
-            f"{task.role.instructions} Return a concise report to your parent. Do not delegate, "
+            f"<system-reminder>{scope.title()} Mode is active. You are the {task.role.name} subagent.{restriction}\n"
+            f"{task.role.instructions}\nReturn a concise report to your parent. Do not delegate, "
             "ask the user questions or submit a formal Plan.</system-reminder>"
         )
         messages = [child_adapter.user_message(reminder), child_adapter.user_message(task.prompt)]
-        await self._run_steps(
-            child_state, run, "investigation" if task.role.read_only else scope, None,
-            user_input=task.prompt, initial_messages=messages,
+        selection = (
+            self._mcp.task_selection(tools, child_chat.task_tools)
+            if self._mcp is not None and not task.role.read_only else nullcontext()
         )
+        with selection:
+            await self._run_steps(
+                child_state, run, "investigation" if task.role.read_only else scope, None,
+                user_input=task.prompt, initial_messages=messages,
+            )
         result = self._child_result(f"{task.role.name} · {task.task_id}", run)
         return replace(
             result, error_code="agent_failed" if run.reason == "failed" else result.error_code,
@@ -1336,8 +1386,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         messages = initial_messages
         next_input = _PendingInput([], messages.copy(), scope)
         if skill is not None:
-            self._activate_skill(next_input, skill)
-            adapter = state.adapter = self._adapter
+            self._activate_skill(state, next_input, skill)
+            adapter = state.adapter
         try:
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             if scope == "review":
@@ -1372,6 +1422,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     for call, outcome in selected:
                         if outcome.log is not None:
                             outcome = batch.finished[call.id].result
+                        if chat.task is not None and call.name.startswith("mcp__") and outcome.status == "success":
+                            run.operations.append(f"{call.name} · success")
+                            continue
                         if operation := fork_operation(
                             call.name, call.arguments, outcome, at_limit=decision == state.budget.max_steps,
                         ):
@@ -1429,7 +1482,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     thinking.clear()
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
-                    offered = self._tools.offered_tools(payload["tools"])
+                    offered = chat.tools.offered_tools(payload["tools"])
                     request = adapter.stream_response(**payload)
                     chat.resuming = False
                     reminded = chat.resume_reminder is not None
@@ -1491,7 +1544,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     adapter.reset_replay()
                 else:
                     current.extend(response.context_items)
-                groups = self._execution_groups(response.tool_calls)
+                groups = self._execution_groups(response.tool_calls, chat.tools)
                 seq = step if archive is None else archive.reply(
                     turn_id, turn.archive_step, response.text, "".join(thinking), response.context_items,
                     chat.budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
@@ -1524,9 +1577,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     interview = _Interview(payload["context"])
                 stop = await self._execute_batch(state, next_input, response.tool_calls, offered, batch, usage, interview)
 
-                if state.share_turn_events:
-                    # A load_skill batch may have selected a new model.
-                    adapter = state.adapter = self._adapter
+                # A load_skill batch may have selected a new model.
+                adapter = state.adapter
                 paired = [(call, batch.finished[call.id].result) for call in response.tool_calls]
                 results = prepare_results(batch, paired, step)
                 current.extend(results)
@@ -1610,11 +1662,11 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> PermissionDecision | ToolResult | None:
         """Return a pending question, an immediate rejection or None to proceed."""
         if prepared.name == AgentTool.name:
-            selector = BUILTINS[prepared.params["subagent_type"]].selector
+            selector = f"agent({prepared.params['subagent_type']})"
             limits = state.chat.limits
             if limits is not None and selector not in limits:
                 return error_result("skill_denied", f"The active Skills do not allow {selector}.")
-        decision = await state.permissions.check(
+        decision = await state.chat.permissions.check(
             prepared.name,
             prepared.params,
             category=prepared.category,
@@ -1648,7 +1700,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         async with self._hitl_lock:
             if state.is_cancelling(owner):
                 raise asyncio.CancelledError
-            if state.permissions.rules_version != rules_version:
+            if state.chat.permissions.rules_version != rules_version:
                 updated = await self._check_permission(prepared, owner, state)
                 if not isinstance(updated, PermissionDecision):
                     return updated
@@ -1696,21 +1748,23 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return None
             assert decision.suggested_rule is not None
             if resolution == "allow_session":
-                state.permissions.allow_session(decision.suggested_rule)
+                state.chat.permissions.allow_session(decision.suggested_rule)
                 return None
             if resolution == "allow_always":
-                await state.permissions.allow_always(decision.suggested_rule)
+                await state.chat.permissions.allow_always(decision.suggested_rule)
                 if state.is_cancelling(owner):
                     raise asyncio.CancelledError
                 return None
             raise ValueError(f"Unsupported permission decision: {resolution!r}.")
 
-    def _execution_groups(self, calls: Sequence[ToolCall]) -> tuple[ExecutionGroup, ...]:
+    @staticmethod
+    def _execution_groups(calls: Sequence[ToolCall], tools: ToolRegistry) -> tuple[ExecutionGroup, ...]:
         """Save the same concurrency boundaries that execution will use."""
         def parallel_read(call: ToolCall) -> bool:
-            if call.name == AgentTool.name:
-                return AgentTool.is_read_only(call.arguments)
-            return self._tools.can_run_in_parallel(call.name)
+            if call.name == AgentTool.name and call.name in tools.registered_names:
+                tool = tools.get(call.name)
+                return isinstance(tool, AgentTool) and tool.is_read_only(call.arguments)
+            return tools.can_run_in_parallel(call.name)
 
         groups = []
         offset = 0
@@ -1766,7 +1820,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             await turn.events.emit(usage)
             return
         interview.response = response
-        interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls))
+        interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls, state.chat.tools))
         await self._execute_batch(
             state, _PendingInput([], [], scope), response.tool_calls,
             self._tools.offered_tools(payload["tools"]), interview.batch, usage,
@@ -1828,7 +1882,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         turn = state.turn
         scope, step = next_input.scope, next_input.batch_step
         assert step is not None
-        interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
+        tools = state.chat.tools
+        interactive = next((call.name for call in calls if tools.is_interactive(call.name)), None)
         loads = sum(call.name == LoadSkillTool.name for call in calls)
         if interactive and len(calls) > 1:
             reason = f"Call {interactive} alone, once per Step."
@@ -1858,18 +1913,18 @@ class Agent(LLMClient, Generic[ContextItem]):
             summary = summarize_arguments(call.arguments)
             awaiting_permission = False
             try:
-                prepared = await self._tools.prepare(call.name, call.arguments, scope=scope, offered=offered)
+                prepared = await tools.prepare(call.name, call.arguments, scope=scope, offered=offered)
                 if not isinstance(prepared, ToolResult) and state.is_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):
                     awaiting_permission = True
-                    rules_version = state.permissions.rules_version
+                    rules_version = state.chat.permissions.rules_version
                     permission = await self._check_permission(prepared, owner, state)
                     if isinstance(permission, PermissionDecision):
                         permission = await self._await_permission(
                             call, prepared, summary, permission, rules_version, pending, ready, owner, state, scope,
                         )
-                    prepared = permission or self._tools.unavailable(call.name, offered, scope=scope) or prepared
+                    prepared = permission or tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:
                 reason = (
                     "Not run because the user cancelled while waiting for permission."
@@ -1899,7 +1954,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 ready.set()
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
-                        result = await self._load_skill(turn, next_input, result)
+                        result = await self._load_skill(state, next_input, result)
                     elif isinstance(result, AgentTask):
                         if result.role.read_only and interview is not None:
                             question_task = asyncio.create_task(
@@ -2026,6 +2081,7 @@ def create_agent(
         return Agent(
             AnthropicAdapter(config, transport=transport),
             registry,
+            plugin_roots=config.plugin_roots,
             mcp_servers=config.mcp_servers,
             permission_mode=permission_mode,
             permissions=session_permissions,
@@ -2034,6 +2090,7 @@ def create_agent(
         return Agent(
             OpenAIAdapter(config, transport=transport),
             registry,
+            plugin_roots=config.plugin_roots,
             mcp_servers=config.mcp_servers,
             permission_mode=permission_mode,
             permissions=session_permissions,

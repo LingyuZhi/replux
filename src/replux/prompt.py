@@ -6,7 +6,7 @@ from typing import Generic, TypedDict
 
 from replux.llm import AgentMode, ContextItem
 from replux.tools import ToolDefinition, ToolRegistry
-from replux.tools.agent import agent_description
+from replux.tools.agent import AgentTool
 from replux.tools.base import ToolScope
 
 
@@ -121,10 +121,10 @@ def assembleAPIPayload(
 ) -> APIPayload[ContextItem]:
     tools = registry.definitions(scope=scope)
     if allowed_tools is not None:
-        tools = [
-            replace(tool, description=agent_description(allowed_tools)) if tool.name == "agent" else tool
-            for tool in tools if tool.name in allowed_tools
-        ]
+        tools = [tool for tool in tools if tool.name in allowed_tools]
+        for index, tool in enumerate(tools):
+            if isinstance(agent := registry.get(tool.name), AgentTool):
+                tools[index] = replace(tool, description=agent.describe(allowed_tools))
     return {
         "system_prompt": SYSTEM_PROMPT,
         "context": [*history, *pending],

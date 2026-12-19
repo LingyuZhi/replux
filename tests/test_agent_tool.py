@@ -242,7 +242,7 @@ async def test_general_purpose_cannot_bypass_plan_mode_or_replace_a_pending_plan
     child, parent = transport.requests[-2:]
     assert b"Plan Mode is active" in child.content
     assert {tool["name"] for tool in json.loads(child.content)["tools"]} == {
-        "read_file", "find_files", "search_content", "run_command", "compact_context",
+        "read_file", "find_files", "search_content", "run_command", "compact_context", "load_skill",
     }
     results = dict(result_pairs(protocol, child))
     assert results["write"]["error_code"] == "plan_mode_denied" and not Path("out").exists()
@@ -267,7 +267,7 @@ async def test_writable_task_respects_parent_skill_path_and_tool_rules() -> None
     async with create_agent(provider_config(), transport=transport, permission_mode="bypassPermissions") as agent:
         await complete_turn(agent, "Do a scoped update.")
     child = transport.requests[-2]
-    assert {tool["name"] for tool in json.loads(child.content)["tools"]} == {"write_file", "compact_context"}
+    assert {tool["name"] for tool in json.loads(child.content)["tools"]} == {"write_file", "compact_context", "load_skill"}
     results = dict(result_pairs("anthropic", child))
     assert results["outside"]["details"]["denied_by"] == "path_sandbox"
     assert results["locked"]["details"]["denied_by"] == "rule"

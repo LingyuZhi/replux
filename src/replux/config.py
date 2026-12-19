@@ -177,6 +177,7 @@ class ProviderConfig:
     context_window: int = DEFAULT_CONTEXT_WINDOW
     memory_model: str | None = None
     models: tuple[str, ...] = ()
+    plugin_roots: tuple[Path, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.context_window) is not int or self.context_window <= 0:
@@ -212,10 +213,14 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     if not isinstance(values, dict):
         raise ConfigError("Configuration must be a YAML mapping.")
     servers = _mcp_servers(values.pop("mcp_servers", {}))
+    roots = values.pop("plugin_roots", [])
+    if not isinstance(roots, list) or any(not isinstance(root, str) or not root.strip() for root in roots):
+        raise ConfigError("plugin_roots must be a list of non-empty paths.")
+    plugin_roots = tuple(selected.parent.absolute() / Path(root).expanduser() for root in roots)
     name = None
     if "providers" in values:
         if values.keys() != {"providers"}:
-            raise ConfigError("Only providers and mcp_servers are supported at the top level.")
+            raise ConfigError("Only providers, mcp_servers and plugin_roots are supported at the top level.")
         providers = values["providers"]
         if not isinstance(providers, list) or len(providers) != 1:
             raise ConfigError("Exactly one provider must be active. Comment out the unused providers.")
@@ -284,7 +289,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
         protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
         classifier_model=classifier_model, mcp_servers=servers, image_input=image_input,
         context_window=values.get("context_window", DEFAULT_CONTEXT_WINDOW), memory_model=memory_model,
-        models=tuple(models),
+        models=tuple(models), plugin_roots=plugin_roots,
     )
 
 

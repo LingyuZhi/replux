@@ -6,15 +6,14 @@ import errno
 import json
 import os
 from pathlib import Path
-import re
 import stat
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
+from replux.frontmatter import parse_fields, read_markdown
 from replux.mcp_schema import input_schema_error
-from replux.tools.agent import AGENT_SELECTORS
 
 
 BUILTIN_SKILLS = Path(__file__).with_name("builtin_skills")
@@ -149,7 +148,7 @@ class ActivateSkill:
         )
 
 
-def allowed_tools(active: Iterable[ActivateSkill]) -> set[str] | None:
+def allowed_tools(active: Iterable[ActivateSkill], agent_selectors: frozenset[str]) -> set[str] | None:
     """An omitted allowlist leaves the current scope intact. An empty one allows only system tools."""
     limits = [set(item.skill.allowed_tools) for item in active if "allowed_tools" in item.skill.model_fields_set]
     if not limits:
@@ -158,35 +157,14 @@ def allowed_tools(active: Iterable[ActivateSkill]) -> set[str] | None:
     for tools in limits:
         if "agent" in tools:
             tools.remove("agent")
-            tools.update(AGENT_SELECTORS)
+            tools.update(agent_selectors)
         if "investigate" in tools:
             tools.remove("investigate")
             tools.add("agent(Explore)")
     allowed = set.intersection(*limits)
-    if allowed & AGENT_SELECTORS:
+    if allowed & agent_selectors:
         allowed.add("agent")
     return allowed | {"load_skill", "compact_context", "request_user_input", "request_plan_approval"}
-
-
-def _frontmatter(text: str) -> dict[str, object]:
-    loader = yaml.SafeLoader(text)
-    try:
-        node = loader.get_single_node()
-        if not isinstance(node, yaml.MappingNode):
-            raise ValueError("Expected a frontmatter mapping.")
-        fields: dict[str, object] = {}
-        for key, value in node.value:
-            if not isinstance(key, yaml.ScalarNode):
-                raise ValueError("Expected a field name.")
-            if key.value in fields:
-                raise ValueError(f"Duplicate field: {key.value}.")
-            try:
-                fields[key.value] = loader.construct_object(value, deep=True)
-            except (KeyError, IndexError, ValueError) as error:
-                raise ValueError(f"{key.value}: invalid YAML value.") from error
-        return fields
-    finally:
-        loader.dispose()
 
 
 def _allows_implicit_invocation(path: Path) -> bool:
@@ -194,7 +172,7 @@ def _allows_implicit_invocation(path: Path) -> bool:
         return True
     metadata = path.parent / "agents/openai.yaml"
     try:
-        policy = _frontmatter(metadata.read_text(encoding="utf-8")).get("policy", {})
+        policy = parse_fields(metadata.read_text(encoding="utf-8")).get("policy", {})
     except FileNotFoundError:
         return True
     except (OSError, ValueError, yaml.YAMLError) as error:
@@ -284,11 +262,7 @@ def _read_package_tools(path: Path) -> tuple[SkillToolSpec, ...]:
 
 def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
     try:
-        text = path.read_text(encoding="utf-8")
-        header = re.match(r"---[ \t]*\n(.*?)^---[ \t]*(?:\n|$)", text, re.MULTILINE | re.DOTALL)
-        if header is None:
-            raise ValueError("Expected YAML frontmatter between --- lines.")
-        fields = _frontmatter(header[1])
+        fields, body = read_markdown(path)
         if "context" in fields:
             if fields["context"] != "fork":
                 raise ValueError("context must be 'fork'.")
@@ -306,7 +280,6 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
             raise ValueError("recentTurns requires history: recent.")
         if skill.mode != "fork" and skill.history != "none":
             raise ValueError(f"history: {skill.history} requires mode: fork.")
-        body = text[header.end():]
         if not body.strip():
             raise ValueError("Expected a Markdown body.")
         return SkillEntry(
@@ -372,7 +345,7 @@ def check_skill_entry(
     if entry.skill is None:
         return entry
     if "agent" in registered:
-        registered |= AGENT_SELECTORS | {"investigate"}
+        registered |= {"investigate"}
     conflicts = [tool.name for tool in entry.tools if tool.name in registered]
     if conflicts:
         return replace(
