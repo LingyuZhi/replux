@@ -15,9 +15,9 @@ from replux.tools.base import PreparedToolCall, Tool, ToolParams, ToolResult, To
 
 class AgentParams(ToolParams):
     action: Literal["spawn", "wait"] = "spawn"
-    subagent_type: str | None = Field(default=None, pattern=r"\S", description="Exact role name for spawn.")
-    prompt: str | None = Field(default=None, pattern=r"\S", description="Goal, context, scope and deliverable for spawn.")
-    run_in_background: bool = Field(default=False, description="Start a read-only task and return its ID immediately.")
+    subagent_type: str | None = Field(default=None, pattern=r"\S")
+    prompt: str | None = Field(default=None, pattern=r"\S", description="Goal, context, scope and deliverable.")
+    run_in_background: bool = False
     task_ids: list[Annotated[str, Field(pattern=r"\S")]] = Field(default_factory=list, min_length=1)
 
     @model_validator(mode="after")
@@ -55,14 +55,12 @@ class AgentTool(Tool[AgentParams]):
     def describe(self, limits: set[str] | None = None) -> str:
         roles = (role for role in self.roles.values() if limits is None or agent_selector(role.name) in limits)
         return (
-            "Honor explicit user instructions that require or forbid delegation. Otherwise handle simple reads "
-            "and local edits directly. Delegate larger tasks in a fresh context and wait for reports. "
-            "Batch independent read-only tasks for parallel work. Up to four tasks can run at once. "
-            "Use run_in_background to continue other work. Use action wait with task_ids to wait for all "
-            "listed tasks and receive any outstanding reports. Already delivered reports are not repeated. "
-            "In interviews, start research first. "
-            "Call request_user_input alone each round. Ask independent questions during research. "
-            "Wait for evidence and answers before deciding.\n"
+            "Follow explicit instructions requiring or forbidding delegation. Handle simple reads and local edits directly. "
+            "Spawn with subagent_type and prompt in a fresh context. Batch independent read-only tasks. "
+            "Run up to four tasks at once. For read-only work, run_in_background returns an ID immediately. "
+            "Wait with task_ids for all listed tasks and any undelivered reports. "
+            "Start research before interviews. Ask independent questions via request_user_input alone each round. "
+            "Decide after evidence and answers arrive.\n"
             + "\n".join(f"- {role.name}: {role.description}" for role in roles)
         )
 
