@@ -233,6 +233,16 @@ class LLMClient(ABC):
     startup_warnings: tuple[str, ...] = ()
     skills: "SkillCatalog" = {}
     session: "Session"
+    model_choices: tuple[str, ...] = ()
+    reasoning_effort: str = "auto"
+
+    @property
+    def base_model(self) -> str | None:
+        return None
+
+    def switch_model(self, model: str) -> None:
+        """Select a base model for this run without starting a new Conversation."""
+        raise NotImplementedError
 
     def switch_session(self, session_id: str | None = None) -> list["SavedTurn"]:
         """Start a new Conversation or resume one in the startup directory."""
@@ -251,7 +261,7 @@ class LLMClient(ABC):
         return {}
 
     def skill_model(self, default: str, skill: "Skill | None" = None) -> str:
-        """Apply active model choices and an optional new Skill to the startup model."""
+        """Apply active model choices and an optional new Skill to the base model."""
         return default
 
     def resolve_skill(self, name: str) -> "SkillEntry | None":
@@ -378,6 +388,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     @property
     def model(self) -> str:
         return self._config.model
+
+    @property
+    def model_choices(self) -> tuple[str, ...]:
+        return self._config.model_choices
+
+    @property
+    def reasoning_effort(self) -> str:
+        return self._config.thinking_effort or "auto"
 
     def for_model(self, model: str) -> Self:
         """Share the provider client, keeping replay and token estimates local to this model."""

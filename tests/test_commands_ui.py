@@ -221,17 +221,18 @@ async def test_command_candidates_expand_above_the_prompt_without_moving_it(widt
     app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
     async with app.run_test(size=(width, 24)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
+        y = prompt.region.y
         await pilot.press("/")
         lines = screen_lines(app)
-        assert "Ready" in lines[-11] and "/help" in lines[-10] and "/status" in lines[-9]
-        assert "─" in lines[-4] and "› /" in lines[-3] and "Work Mode" in lines[-1]
+        assert "Ready" in lines[y - 8] and "/help" in lines[y - 7] and "/status" in lines[y - 6]
+        assert not lines[y - 1].strip() and "› /" in lines[y] and "Work Mode" in lines[-1]
         assert prompt.has_focus
         await pilot.press("s", "t")
         lines = screen_lines(app)
-        assert "Ready" in lines[-6] and "/status" in lines[-5] and "› /st" in lines[-3]
+        assert "Ready" in lines[y - 3] and "/status" in lines[y - 2] and "› /st" in lines[y]
         await pilot.press("escape")
         lines = screen_lines(app)
-        assert "Ready" in lines[-5] and "› /st" in lines[-3]
+        assert "Ready" in lines[y - 2] and "› /st" in lines[y]
         assert prompt.has_focus and prompt.cursor_location == (0, 3) and not transport.requests
 
 
@@ -245,7 +246,7 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         usages = [
             "/help (/h)", "/status", "/plan [task]", "/work [task]", "/review [focus] · idle only",
             "/compact [focus] (/compress)",
-            "/session (/sessions)", "/memory",
+            "/session (/sessions)", "/memory", "/model [id] · idle only",
             "/permission [mode] (/permissions)", "/mcp",
             "/clear (/new) · idle only", "/exit (/quit) · idle only",
         ]
@@ -296,6 +297,7 @@ async def test_status_uses_the_current_model_and_workspace_after_resuming_a_sess
     ("/status extra", "Usage: /status"),
     ("/sessions new", "Usage: /session"),
     ("/memory extract", "Usage: /memory"),
+    ("/model first second", "Usage: /model"),
     ("/permissions strict extra", "Usage: /permission"),
     ("/mcp tools", "Usage: /mcp"),
     ("/mcp reconnect   ", "Usage: /mcp"),

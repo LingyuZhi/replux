@@ -69,7 +69,7 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
             await pilot.pause()
             assert app.query_one("#status", Static).content == "Working…"
             assert app.query_one("#activity-time", Static).content == "0.0s"
-            assert app.query_one("#activity-hint", Static).content == "Ctrl+C to cancel"
+            assert app.query_one("#activity-hint", Static).content == "Esc or Ctrl+C to cancel"
             assert not app.query(".thinking, .turn-outcome")
 
             for index, (action, elapsed) in enumerate([
@@ -111,7 +111,7 @@ async def test_activity_tracks_real_phases_and_total_local_time_until_cleanup_fi
 
 
 @pytest.mark.parametrize("size", [(56, 24), (80, 24), (120, 40), (160, 50)])
-async def test_input_grows_between_two_rules_above_the_statusline_and_preserves_paste(
+async def test_input_keeps_vertical_padding_above_the_statusline_and_preserves_paste(
     size: tuple[int, int],
 ) -> None:
     class ScriptedClient(ScriptedAgent):
@@ -136,8 +136,10 @@ async def test_input_grows_between_two_rules_above_the_statusline_and_preserves_
         assert marker.region.right == prompt.region.x
         assert marker.region.y == prompt.region.y
         lines = screen_lines(app)
-        assert "Ready" in lines[-5] and "›" in lines[-3]
-        assert lines[-4] == lines[-2] == "─" * size[0]
+        y = marker.region.y
+        assert "Ready" in lines[y - 2] and "›" in lines[y]
+        assert not lines[y - 1].strip() and not lines[y + 1].strip()
+        assert app.query_one("#statusline").region.y == y + 2
         assert "Work Mode" in lines[-1] and "Context ~" in lines[-1]
         await pilot.press("space", "ctrl+j", "space", "enter")
         assert client.inputs == []
@@ -149,8 +151,9 @@ async def test_input_grows_between_two_rules_above_the_statusline_and_preserves_
         expected = "中文问题\n    indented\n\tlast line\n\n  "
         assert prompt.text == expected
         lines = screen_lines(app)
-        assert "Ready" in lines[-9] and "› 中文问题" in lines[-7]
-        assert lines[-8] == lines[-2] == "─" * size[0]
+        assert marker.region.y == y - 4
+        assert "Ready" in lines[y - 6] and "› 中文问题" in lines[y - 4]
+        assert not lines[y - 5].strip() and not lines[y + 1].strip()
         assert "Work Mode" in lines[-1]
         assert app.focused is prompt
         await pilot.press("enter")
@@ -159,8 +162,11 @@ async def test_input_grows_between_two_rules_above_the_statusline_and_preserves_
         assert client.inputs == [expected]
         assert app.query_one(".user", Static).content == expected
         assert prompt.text == ""
-        assert "›" in screen_lines(app)[-3]
+        assert "›" in screen_lines(app)[y]
         assert app.focused is prompt
+        await pilot.resize_terminal(size[0], 15)
+        await pilot.pause()
+        assert app.query_one("#prompt-entry").region.height == 1
 
 
 @pytest.mark.parametrize("size", [(56, 24), (80, 24), (120, 40), (160, 50)])
@@ -209,13 +215,13 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
             await asyncio.wait_for(client.running.wait(), timeout=2)
             worker = next(iter(app.workers))
             now = 507.0
-            await pilot.press("ctrl+c")
+            await pilot.press("escape")
             await asyncio.wait_for(client.closing.wait(), timeout=2)
             await pilot.press(*"草稿", "ctrl+j")
             app.post_message(Paste("    keep indentation"))
             await pilot.pause()
             now = 511.0
-            await pilot.press("enter", "ctrl+c", "ctrl+c", "enter")
+            await pilot.press("enter", "escape", "ctrl+c", "enter")
             await pilot.pause(0.15)
             assert app.query_one("#status", Static).content == "Cancelling…"
             assert app.query_one("#activity-time", Static).content == "11.0s"
@@ -224,7 +230,7 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
             assert client.inputs == ["run"]
             assert prompt.text == "草稿\n    keep indentation"
             assert app.focused is prompt
-            activity = screen_lines(app)[-6]
+            activity = screen_lines(app)[app.query_one("#activity").region.y]
             assert "Cancelling…" in activity and "11.0s" in activity and "Ctrl+C to cancel" in activity
 
             now = 513.5
@@ -247,6 +253,8 @@ async def test_repeated_cancel_keeps_cleanup_busy_and_preserves_draft_for_the_ne
             ]
             assert prompt.text == ""
             assert app.focused is prompt
+            await pilot.press("escape")
+            assert app.is_running and app.focused is prompt
         finally:
             client.finish_cleanup.set()
 
@@ -393,11 +401,12 @@ async def test_six_tool_actions_use_raw_arguments_and_leave_time_and_cancel_hint
                 assert status.region.height == elapsed.region.height == hint.region.height == 1
                 assert status.region.right <= elapsed.region.x < elapsed.region.right <= hint.region.x
                 assert hint.region.right <= size[0]
-                activity = screen_lines(app)[-12]
+                row = app.query_one("#activity").region.y
+                activity = screen_lines(app)[row]
                 action = expected.split()[0]
                 assert action in activity and str(elapsed.content) in activity and "Ctrl+C to cancel" in activity
                 assert "decoy" not in activity
-                red, green, blue = text_color(app, action, row=-12)
+                red, green, blue = text_color(app, action, row=row)
                 assert red > green > blue
                 assert app.focused is prompt
                 client.release[index].set()

@@ -13,6 +13,11 @@ def screen_text(app: RepluxApp) -> str:
     return "\n".join(screen_lines(app))
 
 
+def widget_rows(app: RepluxApp, selector: str) -> list[str]:
+    region = app.query_one(selector).region
+    return screen_lines(app)[region.y:region.bottom]
+
+
 def text_position(app: RepluxApp, text: str) -> tuple[int, int]:
     for y, line in enumerate(screen_lines(app)):
         if text in line:

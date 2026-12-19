@@ -1,6 +1,7 @@
 """Command candidates above the prompt. The prompt keeps keyboard focus."""
 
 from dataclasses import dataclass
+from typing import Generic, TypeVar
 
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -97,7 +98,9 @@ class CommandMenu(Static):
             for value in choices.values if value.casefold().startswith(prefix)
         ]
         # Let the handler validate fully typed arguments, including their original case.
-        self.submit_draft = not prefix or any(value.casefold() == prefix for value in choices.values)
+        self.submit_draft = choices.allow_custom or not prefix or any(
+            value.casefold() == prefix for value in choices.values
+        )
 
     def _show_rows(self) -> None:
         visible = self.matches[self.first:self.first + self.VISIBLE_ROWS]
@@ -152,38 +155,52 @@ _MODE_DESCRIPTIONS: dict[PermissionMode, str] = {
 }
 
 
-class PermissionModeMenu(ModalScreen[PermissionMode | None]):
+Choice = TypeVar("Choice", bound=str)
+
+
+class ChoiceMenu(ModalScreen[Choice | None], Generic[Choice]):
     BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
     DEFAULT_CSS = """
-    PermissionModeMenu { align: center middle; }
-    PermissionModeMenu > Vertical {
+    ChoiceMenu { align: center middle; }
+    ChoiceMenu > Vertical {
         width: 96%; max-width: 72; height: auto;
         border: round #c6b8eb; background: $surface; padding: 0 1;
     }
-    PermissionModeMenu .heading { text-style: bold; color: #c6b8eb; }
-    PermissionModeMenu OptionList { height: auto; max-height: 70vh; margin: 1 0; }
-    PermissionModeMenu .hint { color: $text-muted; }
+    ChoiceMenu .heading { text-style: bold; color: #c6b8eb; }
+    ChoiceMenu OptionList { height: auto; max-height: 65vh; margin: 1 0; }
+    ChoiceMenu .hint { color: $text-muted; }
     """
 
-    def __init__(self, current: PermissionMode) -> None:
+    def __init__(
+        self, heading: str, current: Choice, choices: tuple[Choice, ...],
+        descriptions: dict[Choice, str] | None = None,
+    ) -> None:
         super().__init__()
+        self.heading = heading
         self.current = current
+        self.choices = choices
+        self.descriptions = descriptions
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Static(f"Permission mode: {self.current}", classes="heading")
-            rows = [
-                f"{'✓' if mode == self.current else ' '} {mode:<17}  {_MODE_DESCRIPTIONS[mode]}"
-                for mode in PERMISSION_MODES
-            ]
-            yield OptionList(*rows, compact=True)
+            yield Static(f"{self.heading}: {self.current}", classes="heading", markup=False)
+            rows = []
+            for choice in self.choices:
+                label = f"{choice:<17}  {self.descriptions[choice]}" if self.descriptions else choice
+                rows.append(f"{'✓' if choice == self.current else ' '} {label}")
+            yield OptionList(*rows, compact=True, markup=False)
             yield Static("↑/↓ select · Enter confirm · Esc cancel", classes="hint")
 
     def on_mount(self) -> None:
-        self.query_one(OptionList).highlighted = PERMISSION_MODES.index(self.current)
+        self.query_one(OptionList).highlighted = self.choices.index(self.current)
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(PERMISSION_MODES[event.option_index])
+        self.dismiss(self.choices[event.option_index])
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class PermissionModeMenu(ChoiceMenu[PermissionMode]):
+    def __init__(self, current: PermissionMode) -> None:
+        super().__init__("Permission mode", current, PERMISSION_MODES, _MODE_DESCRIPTIONS)

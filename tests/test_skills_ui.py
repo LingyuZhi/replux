@@ -222,7 +222,7 @@ async def test_inline_steps_budget_one_copy_and_classify_the_original_request(wo
 
 @pytest.mark.parametrize(("field", "value"), [
     ("name", "bad--name"), ("name", "mismatch"), ("name", "n" * 65),
-    ("description", "1"), ("description", "d" * 1025), ("user-invocable", '"false"'),
+    ("description", "1"), ("description", '""'), ("user-invocable", '"false"'),
     ("disable-model-invocation", "0"), ("mode", "background"), ("scope", "always"),
     ("model", '""'), ("model", "two models"), ("model", "{name: custom}"),
     ("history", "all"), ("history", "recent\nmode: fork"), ("allowedTools", "read_file"),

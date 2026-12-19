@@ -44,7 +44,8 @@ async def test_model_loads_the_same_instructions_and_arguments_as_the_slash_comm
     workspace: Path, protocol: str,
 ) -> None:
     package = workspace / ".agents/skills/draft"
-    install(package / "SKILL.md", "name: draft\ndescription: Assemble release notes.", "Review <$ARGUMENTS>.")
+    description = "Assemble release notes. " + "Include changes. " * 80 + "Exclude drafts."
+    install(package / "SKILL.md", f"name: draft\ndescription: >-\n  {description}", "Review <$ARGUMENTS>.")
     (package / "guide.md").write_text("Private reference.")
     helper = package / "helper.py"
     helper.write_text(f"#!{sys.executable}\nprint('ok')\n")
@@ -72,7 +73,7 @@ async def test_model_loads_the_same_instructions_and_arguments_as_the_slash_comm
         b"Review <", b"Private reference.", b"private_tool", str(package).encode(),
     ))
     loader, = [tool for tool in json.loads(first.content)["tools"] if tool["name"] == "load_skill"]
-    assert "Skill tool" in loader["description"]
+    assert "Skill tool" in loader["description"] and description in loader["description"]
     assert request_messages(protocol, first)[-1]["content"] == "Prepare a release."
     [(call_id, result)] = result_pairs(protocol, loaded)
     assert call_id == "select" and result["status"] == "success" and "Review <" not in str(result)

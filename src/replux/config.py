@@ -26,6 +26,12 @@ from replux.tools.commit import commit_file
 
 DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS = 128_000
 DEFAULT_CONTEXT_WINDOW = 128_000
+# Bailian's Anthropic endpoint serves Messages but has no model discovery API.
+# https://help.aliyun.com/zh/model-studio/anthropic-api-messages
+_BAILIAN_MODELS = (
+    "qwen4-max", "qwen3.8-max", "qwen3.8-flash", "deepseek-v4.1-flash",
+    "deepseek-v4-pro", "glm-5.3", "kimi-k3.1-pro",
+)
 ThinkingEffort = Literal["low", "medium", "high", "xhigh", "max"]
 _PERMISSIONS_FIELDS = frozenset({"mode", "allowed_paths", "allow", "ask", "deny"})
 
@@ -170,10 +176,24 @@ class ProviderConfig:
     image_input: bool = True
     context_window: int = DEFAULT_CONTEXT_WINDOW
     memory_model: str | None = None
+    models: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if type(self.context_window) is not int or self.context_window <= 0:
             raise ConfigError("context_window must be a positive integer.")
+
+    @property
+    def model_choices(self) -> tuple[str, ...]:
+        url = urlsplit(self.base_url)
+        host = url.hostname or ""
+        bailian = (
+            host in {"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "dashscope-us.aliyuncs.com"}
+            or (host.endswith(".maas.aliyuncs.com") and not host.startswith("token-plan."))
+        )
+        choices = (self.model, *self.models)
+        if self.protocol == "anthropic" and bailian and url.path.rstrip("/") == "/apps/anthropic":
+            choices += _BAILIAN_MODELS
+        return tuple(dict.fromkeys(choices))
 
 
 def load_config(path: Path | None = None) -> ProviderConfig:
@@ -204,7 +224,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
             raise ConfigError("Each provider must be a YAML mapping.")
         name = _required_string(values, "name")
     allowed = {
-        "protocol", "model", "classifier_model", "memory_model", "base_url", "api_key", "thinking",
+        "protocol", "model", "models", "classifier_model", "memory_model", "base_url", "api_key", "thinking",
         "image_input", "context_window",
     }
     allowed.update({"name"} if name is not None else {"max_output_tokens", "timeout_seconds"})
@@ -215,6 +235,11 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     if protocol not in {"anthropic", "openai"}:
         raise ConfigError("protocol must be anthropic or openai.")
     model = _required_string(values, "model")
+    models = values.get("models", [])
+    if not isinstance(models, list) or any(
+        not isinstance(item, str) or not re.fullmatch(r"\S+", item) for item in models
+    ):
+        raise ConfigError("models must be a list of model IDs without whitespace.")
     image_input = values.get("image_input", True)
     if not isinstance(image_input, bool):
         raise ConfigError("image_input must be a boolean.")
@@ -259,6 +284,7 @@ def load_config(path: Path | None = None) -> ProviderConfig:
         protocol, model, base_url, api_key, max_tokens, timeout, thinking, effort, name,
         classifier_model=classifier_model, mcp_servers=servers, image_input=image_input,
         context_window=values.get("context_window", DEFAULT_CONTEXT_WINDOW), memory_model=memory_model,
+        models=tuple(models),
     )
 
 

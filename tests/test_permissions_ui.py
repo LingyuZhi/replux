@@ -38,7 +38,7 @@ async def test_cli_permission_mode_configures_app_and_highlights_bypass_mode(
         assert perm_label.region.y == mode_label.region.y
         assert mode_label.region.right < perm_label.region.x
         color = text_color(app, mode)
-        model = text_color(app, "custom-model-20261001")
+        model = text_color(app, "custom-model-20261001", row=app.query_one("#current-model").region.y)
         assert max(model) - min(model) <= 10
         if mode == "bypassPermissions":
             assert perm_label.has_class("warning")

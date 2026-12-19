@@ -247,6 +247,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         mcp_servers: dict[str, MCPServerConfig] | None = None,
     ) -> None:
         self._base_adapter = self._adapter = adapter
+        self.model_choices = adapter.model_choices
+        self.reasoning_effort = adapter.reasoning_effort
         self._tools = tools
         self._active_stream: TurnEvents | None = None
         self._streams: WeakSet[TurnEvents] = WeakSet()
@@ -491,6 +493,21 @@ class Agent(LLMClient, Generic[ContextItem]):
     @property
     def active_skills(self) -> Mapping[str, ActivateSkill]:
         return MappingProxyType(self._chat.skills)
+
+    @property
+    def base_model(self) -> str:
+        return self._base_adapter.model
+
+    def switch_model(self, model: str) -> None:
+        self._require_idle("Wait for the active Turn to finish before switching models.")
+        if model == self._base_adapter.model:
+            return
+        self._base_adapter = self._base_adapter.for_model(model)
+        if model not in self.model_choices:
+            self.model_choices += (model,)
+        if self._memory_updates is not None:
+            self._memory_updates.adapter = self._base_adapter
+        self._sync_active_skills()
 
     def skill_model(self, default: str, skill: Skill | None = None) -> str:
         if skill is not None and skill.model != "inherit":

@@ -23,6 +23,7 @@ providers:
     base_url: https://api.anthropic.com
     api_key: your-api-key
     model: claude-opus-5-5
+    # models: [claude-haiku-4-5-20251001]
     classifier_model: claude-haiku-4-5-20251001
     context_window: 128000
     thinking: auto
@@ -40,6 +41,14 @@ providers:
 ```sh
 uv run replux
 ```
+
+空闲时输入 `/model`，用方向键选择模型，按 `Enter` 确认。也可输入 `/model <id>` 直接切换。
+新模型从下一轮接着当前对话。切换只影响本次运行，`/new` 和 `/session` 沿用选择，重启后使用配置中的 `model`。
+Skill 指定模型时优先使用该模型。底栏和 `/status` 显示当前使用的模型与配置的推理强度。
+
+在同一供应商下用可选的 `models` 列表添加常用 ID。使用[百炼按量计费的 Anthropic 兼容接口](https://help.aliyun.com/zh/model-studio/anthropic-api-messages)时，
+Replux 提供一组常用候选。列表不检查账号权限。列表外的 ID 也能直接输入，首次请求时由服务端校验。
+切换沿用当前接口、密钥、推理强度和上下文窗口。
 
 `thinking` 可选 `auto`、`low`、`medium`、`high`、`xhigh` 或 `max`。
 `auto`（也可省略）沿用服务端默认行为；其他值只设置推理强度，不指定 token 预算。
@@ -80,7 +89,7 @@ API 返回非空白的可展示思考内容后，在本轮输入下方显示一�
 标题改为 `Thoughts`。显示操作不改变请求、上下文或草稿；没有可展示内容时不出现控件。
 
 在 Plan Mode 和 Work Mode 中，Replux 可一次询问 1～3 个问题。有草稿时按 `Tab` 进入面板。
-用 `↑` / `↓` 选择，按 `Tab` 补充备注，或选 `Other…` 后按 `Enter` 自由作答。
+每题选项从 1 开始编号。用数字键或 `↑` / `↓` 选中答案，按 `Tab` 补充备注，或选 `Other…` 后按 `Enter` 自由作答。
 在选项上按 `←` 返回上一题。按 `Enter` 进入下一题，最后一题一次提交全部答案。
 `Esc` 跳过整组问题并继续，`Ctrl+C` 取消当前 Turn。回答不会授予执行权限。问答和备注保存在会话中。
 
@@ -127,7 +136,9 @@ uv run python -m replux --config /path/to/config.yaml
 压缩保留界面记录，不占用决策 Step。每个 Turn 可排队一次，Turn 取消或失败时丢弃排队请求。
 Plan 可先澄清需求，再交付 Markdown 计划供审阅。交付后仍保持 Plan Mode。
 Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向和环境变量展开，详见 [Plan Mode](PLAN_MODE.md)。
-输入区在两条横线之间随内容增高，最多显示 8 行。运行时，上方显示当前动作、耗时和取消提示。
+输入区随内容增高，最多显示 8 行。上下各留一行空白，终端不足 18 行时收起留白。
+底栏显示模型、推理强度、启动目录、模式、权限和上下文用量，宽度不足 128 列时分两行显示。
+运行时，输入区上方显示当前动作、耗时和取消提示。
 `Working…` 表示等待具体活动，`Thinking…` 表示收到思考内容，`Writing reply…` 表示生成正文；
 工具运行时显示 `Reading…`、`Writing…`、`Editing…`、`Finding…`、`Searching…` 或 `Running…` 及目标。
 工具呼吸时底部动画继续运行，直至 Turn 或取消清理实际结束。
@@ -137,7 +148,9 @@ Plan 中 Bash 支持受检查的引号参数、`&&`、管道、只读重定向�
 点击 Reply 中的 http(s) 链接可打开默认浏览器；本地路径仅显示，不提供文件跳转。
 停留在底部时跟随新内容；向上滚动查看旧记录时，Markdown 重排会保留正在阅读的内容位置，回到底部后恢复跟随。
 可用 `Tab` 切换焦点，在对话区用 `PageUp` / `PageDown` 翻页、`End` 回到底部。
-生成时按 `Ctrl+C` 取消当前 Turn，清理期间持续显示 `Cancelling…`，实际清理结束后可再次发送；
+生成回复或执行工具时，按 `Esc` 或 `Ctrl+C` 取消当前 Turn。
+打开菜单或面板时，`Esc` 优先关闭菜单、跳过问题、拒绝本次操作或收起计划。空闲时按 `Esc` 不退出。
+清理期间持续显示 `Cancelling…`，实际清理结束后可再次发送。
 空闲时可用 `/exit`、`/quit` 或 `Ctrl+C` 退出。生成期间可以编辑下一条草稿，但不能重复发送。
 清理期间也可编辑草稿；重复取消不会跳过清理。
 取消、失败或截断的轮次会保留在界面并标记。未开始执行工具时，问题和半截回复不进入后续上下文，

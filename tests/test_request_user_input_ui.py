@@ -39,12 +39,15 @@ async def test_empty_prompt_focuses_questions_but_an_answer_does_not_authorize_a
         await pilot.press("enter")
         await pilot.pause()
         screen = screen_text(app)
-        assert "Which format?" in screen and "Markdown (Recommended)" in screen
+        assert "Which format?" in screen and "1. Markdown (Recommended)" in screen
+        assert "2. JSON" in screen and "3. Other…" in screen
         assert "Easy to review." in screen and "Easy to parse." in screen
         assert "Allow once" not in screen and app.focused is not prompt
         assert len(transport.requests) == 1
 
-        await pilot.press("down", "enter")
+        await pilot.press("2")
+        assert len(transport.requests) == 1 and "Which format?" in screen_text(app)
+        await pilot.press("enter")
         await pilot.pause()
         assert "Allow once" in screen_text(app) and "Target: report" in screen_text(app)
         assert not Path("report").exists()
@@ -88,8 +91,8 @@ async def test_plan_keeps_the_draft_while_editing_a_group_of_answers(protocol: s
         assert "Use v2" in screen_text(app)
         await pilot.press("enter")
         assert "Question 2/2" in screen_text(app)
-        await pilot.press("down", "enter", *"src only")
-        assert "src only" in screen_text(app) and len(transport.requests) == 1
+        await pilot.press("2", "enter", *"src 12")
+        assert "src 12" in screen_text(app) and len(transport.requests) == 1
         await pilot.press("enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 5)
         await pilot.pause()
@@ -99,8 +102,28 @@ async def test_plan_keeps_the_draft_while_editing_a_group_of_answers(protocol: s
         [(_, result)] = result_pairs(protocol, transport.requests[1])
         assert result["details"]["data"]["answers"] == [
             {"question": "Which format?", "answer": "JSON", "note": "Use v2"},
-            {"question": "Which files?", "answer": "src only", "note": ""},
+            {"question": "Which files?", "answer": "src 12", "note": ""},
         ]
+
+
+async def test_number_keys_can_highlight_a_two_digit_choice_without_submitting() -> None:
+    question = {
+        "question": "Which file?",
+        "options": [{"label": f"File {i}", "description": "Preview."} for i in range(1, 12)],
+    }
+    transport = RecordingTransport([
+        tool_response("anthropic", call("ask", "request_user_input", questions=[question])),
+        text_response("anthropic", "Recorded."),
+    ])
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model=provider_config().model)
+    async with app.run_test(size=(72, 26)) as pilot:
+        await pilot.press("a", "enter", "1", "0")
+        assert "10. File 10" in screen_text(app) and len(transport.requests) == 1
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        [(_, result)] = result_pairs("anthropic", transport.requests[1])
+        assert result["details"]["data"]["answers"][0]["answer"] == "File 10"
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

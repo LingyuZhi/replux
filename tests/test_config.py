@@ -24,6 +24,23 @@ PROVIDERS_YAML = "providers:\n  - name: example\n" + "".join(
 )
 
 
+def test_model_choices_are_local_to_the_active_provider(tmp_path: Path) -> None:
+    path = tmp_path / "config.yaml"
+    document = PROVIDERS_YAML + "    models: [Custom-v2, custom-model-20261001, Custom-v2]\n"
+    path.write_text(document)
+    config = load_config(path)
+    assert config.model_choices == (config.model, "Custom-v2")
+    for host in ("dashscope.aliyuncs.com", "example.cn-beijing.maas.aliyuncs.com"):
+        path.write_text(document.replace(config.base_url, f"https://{host}/apps/anthropic/"))
+        choices = load_config(path).model_choices
+        assert choices[:2] == config.model_choices
+        assert "qwen4-max" in choices and "deepseek-v4-pro" in choices
+    for invalid in ("null", "one", "[1]", "['']", "['two words']"):
+        path.write_text(VALID_YAML + f"models: {invalid}\n")
+        with pytest.raises(ConfigError, match="models must be a list"):
+            load_config(path)
+
+
 @pytest.mark.parametrize(("document", "indent"), [(VALID_YAML, ""), (PROVIDERS_YAML, "    ")], ids=["flat", "providers"])
 def test_provider_context_window_is_independent_of_output_limit(tmp_path: Path, document: str, indent: str) -> None:
     path = tmp_path / "provider.yaml"

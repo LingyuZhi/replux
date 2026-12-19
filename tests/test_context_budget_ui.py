@@ -17,7 +17,7 @@ from tests.test_mcp_discovery import catalog, config_file, server, wait_blocked
 from tests.test_mcp_tool_calls import load
 from tests.test_permission_acceptance import tool_response
 from tests.test_tool_batch import batch_events, read_call
-from tests.tui_support import screen_lines, screen_text, text_color
+from tests.tui_support import screen_lines, screen_text, text_color, widget_rows
 
 
 def displayed_input_tokens(status: Static) -> float:
@@ -25,7 +25,7 @@ def displayed_input_tokens(status: Static) -> float:
     return float(count[:-1]) * 1000 if count.endswith("k") else float(count)
 
 
-@pytest.mark.parametrize("width", [56, 80, 120])
+@pytest.mark.parametrize("width", [56, 80, 120, 140])
 async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grows(
     width: int, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -37,9 +37,11 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
     async with app.run_test(size=(width, 24)) as pilot:
         line = screen_lines(app)[-1]
         assert "Work Mode" in line and "bypassPermissions" in line and " / 16k" in line
-        assert ("nova-code" in line) == (width >= 80)
+        status = widget_rows(app, "#statusline")
+        assert len(status) == (1 if width >= 128 else 2)
+        assert "nova-code · auto · ~/workspace" in status[0]
         assert ("/ commands" in line) == (width >= 80)
-        assert ("░" in line) == (width == 120)
+        assert ("░" in line) == (width >= 120)
         red, green, blue = text_color(app, "Work Mode")
         assert green > max(red, blue)
         normal = text_color(app, "Context")
@@ -53,7 +55,7 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
         assert blue > red > green
         warning = text_color(app, "High")
         assert warning != normal and warning == text_color(app, "bypassPermissions")
-        if width == 120:
+        if width >= 120:
             assert "██████████" in line
         prompt.text = "/status"
         await pilot.pause()
@@ -63,20 +65,42 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
 async def test_resizing_keeps_both_warnings_and_the_complete_context_window() -> None:
     events = reply_events()
     events[0]["message"]["usage"].update(input_tokens=105_000, cache_read_input_tokens=0, cache_creation_input_tokens=0)
-    config = replace(provider_config(), context_window=131_072, model="nova-code")
+    config = replace(provider_config(), context_window=131_072, model="deepseek-v4.1-flash-1017")
     agent = create_agent(config, transport=RecordingTransport(ControlledSSE(events)), permission_mode="bypassPermissions")
     app = RepluxApp(agent, model=config.model)
     async with app.run_test(size=(120, 24)) as pilot:
         await pilot.press("h", "i", "enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
-        for width in (56, 74, 80, 120):
+        for width in (56, 74, 80, 120, 128, 140):
             await pilot.resize_terminal(width, 24)
             await pilot.pause()
             line = screen_lines(app)[-1]
             for item in ("Work Mode", "bypassPermissions", "High", "~105.", "131.1k"):
                 assert item in line
-            if width != 56:
-                assert config.model in line and "/ commands" in line
+            model_row = widget_rows(app, "#statusline")[0]
+            assert config.model in model_row and "workspace" in model_row
+            assert ("/ commands" in line) == (width not in {56, 128})
+
+
+async def test_statusline_keeps_the_end_of_a_long_path_and_restores_it_after_resize(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = Path.cwd() / "projects" / "a-long-directory-name" / "工作区" / "replux"
+    path.mkdir(parents=True)
+    monkeypatch.chdir(path)
+    config = replace(provider_config(), model="deepseek-v4.1-flash-1017", thinking_effort="high")
+    agent = create_agent(config, transport=RecordingTransport(ControlledSSE()))
+    app = RepluxApp(agent, model=config.model)
+    async with app.run_test(size=(56, 24)) as pilot:
+        await pilot.pause()
+        top, bottom = widget_rows(app, "#statusline")
+        assert f"{config.model} · high · …/工作区/replux" in top
+        assert "Work Mode" in bottom and "Context ~" in bottom
+        await pilot.resize_terminal(180, 30)
+        await pilot.pause()
+        [row] = widget_rows(app, "#statusline")
+        assert f"{config.model} · high · ~/workspace/projects/a-long-directory-name/工作区/replux" in row
+        assert "Work Mode" in row and "Context ~" in row
 
 
 @pytest.mark.parametrize("protocol,width", [("anthropic", 80), ("openai", 120)])
@@ -114,7 +138,9 @@ async def test_statusline_tracks_drafts_steps_and_mode_switches(
             assert status.content == draft
             first.release.set()
             await asyncio.wait_for(second.blocked.wait(), 3)
-            await pilot.pause(0.15)
+            async with asyncio.timeout(2):
+                while status.content == draft:
+                    await pilot.pause()
             used, window = budgets(json.loads(transport.requests[-1].content))[-1]
             assert window == 64_000 and status.content != draft
             assert abs(displayed_input_tokens(status) - used) <= 50

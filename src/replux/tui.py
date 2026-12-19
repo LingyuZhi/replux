@@ -24,7 +24,7 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from replux.command_menu import CommandMenu, PermissionModeMenu
+from replux.command_menu import ChoiceMenu, CommandMenu, PermissionModeMenu
 from replux.commands import (
     CommandDispatcher, CommandParser, CommandRegistry, CommandResult, TaskKind, create_command_registry,
 )
@@ -493,15 +493,38 @@ def _token_count(tokens: int) -> str:
     return f"{tokens / 1000:.1f}".removesuffix(".0") + "k"
 
 
+def _display_directory() -> str:
+    directory, home = Path.cwd(), Path.home()
+    return str(Path("~") / directory.relative_to(home)) if directory.is_relative_to(home) else str(directory)
+
+
+class WorkingDirectory(Static):
+    """Keep the project name visible when the full path does not fit."""
+
+    def __init__(self) -> None:
+        self.path = _display_directory()
+        super().__init__(self.path, id="current-directory", markup=False)
+
+    def on_resize(self, event: Resize) -> None:
+        width = event.size.width
+        path = self.path
+        if Content(path).cell_length > width:
+            tail = Content(path[::-1]).truncate(width, ellipsis=True).plain[::-1]
+            _, slash, suffix = tail.partition("/")
+            path = f"…/{suffix}" if slash else tail
+        self.update(path)
+
+
 class Composer(Vertical):
     """Keep the Turn activity above the prompt and the statusline at the bottom."""
 
-    def __init__(self, commands: CommandDispatcher, model: str) -> None:
+    def __init__(self, commands: CommandDispatcher) -> None:
         super().__init__(id="composer")
         self._agent = commands.agent
-        self._model = model
+        self._ui = commands.ui
         self._budget: ContextBudget | None = None
         self.prompt = Prompt(commands)
+        self._can_escape = True
         self._started_at: float | None = None
         self._timer: Timer | None = None
         self._frame = 0
@@ -511,18 +534,23 @@ class Composer(Vertical):
             yield Static("", id="activity-dot", markup=False)
             yield Static("Ready", id="status", markup=False)
             yield Static("", id="activity-time", markup=False)
-            yield Static("Ctrl+C to cancel", id="activity-hint", markup=False)
+            yield Static("Esc or Ctrl+C to cancel", id="activity-hint", markup=False)
         yield self.prompt.menu
         with Horizontal(id="prompt-entry"):
             yield Static("›", id="prompt-marker", markup=False)
             yield self.prompt
-        with Horizontal(id="statusline"):
-            yield Static("", id="mode", markup=False)
-            yield Static("", id="permission-mode", markup=False)
-            yield Static(self._model, id="current-model", markup=False)
-            yield Static("", id="context-bar", markup=False)
-            yield Static("", id="context-budget", markup=False)
-            yield Static("/ commands", id="commands-hint", markup=False)
+        with Vertical(id="statusline"):
+            with Horizontal(id="model-info"):
+                yield Static(self._ui.model, id="current-model", markup=False)
+                yield Static(f" · {self._agent.reasoning_effort} · ", id="reasoning-effort", markup=False)
+                yield WorkingDirectory()
+            with Horizontal(id="session-info"):
+                yield Static("", id="mode", markup=False)
+                yield Static(" · ", id="mode-separator", markup=False)
+                yield Static("", id="permission-mode", markup=False)
+                yield Static("", id="context-bar", markup=False)
+                yield Static("", id="context-budget", markup=False)
+                yield Static("· / commands", id="commands-hint", markup=False)
 
     def update_modes(self) -> None:
         mode = self.query_one("#mode", Static)
@@ -542,8 +570,11 @@ class Composer(Vertical):
         self._set_width(event.size.width)
 
     def _set_width(self, width: int) -> None:
-        self.set_class(width < 72, "narrow")
+        single_line = width >= 128
+        # Reserve room for the model and directory when both warnings are visible.
+        self.set_class(width >= (140 if single_line else 72), "show-hint")
         self.set_class(width >= 108, "wide")
+        self.set_class(single_line, "single-line")
         compact = width < 88
         if compact != self.has_class("compact"):
             self.set_class(compact, "compact")
@@ -551,7 +582,7 @@ class Composer(Vertical):
                 self._show_token_counts(self._budget)
 
     def update_budget(self, draft: str = "") -> None:
-        model = self._agent.skill_model(self._model)
+        model = self._agent.skill_model(self._ui.model)
         label = self.query_one("#current-model", Static)
         if label.content != model:
             label.update(model)
@@ -587,7 +618,8 @@ class Composer(Vertical):
         self._tick()
         self._timer = self.set_interval(0.1, self._tick)
 
-    def show_action(self, action: str | ToolCallView) -> None:
+    def show_action(self, action: str | ToolCallView, *, can_escape: bool = True) -> None:
+        self._can_escape = can_escape
         self.query_one("#activity").set_class(isinstance(action, ToolCallView), "tool")
         self.query_one("#status", Static).update(action if isinstance(action, str) else action.ongoing_title)
 
@@ -598,12 +630,17 @@ class Composer(Vertical):
     async def show_permission_request(self, panel: PermissionPanel) -> None:
         self.prompt.menu.display = False
         self.query_one("#prompt-entry").display = False
-        self.show_action("Waiting for permission…")
+        self.show_action("Waiting for permission…", can_escape=False)
         await self.mount(panel, before="#statusline")
 
     def _tick(self) -> None:
         if not self._agent.is_idle:
             self.update_budget()
+        hint = self.query_one("#activity-hint", Static)
+        can_escape = self._can_escape and not self.prompt.menu.display
+        message = "Esc or Ctrl+C to cancel" if can_escape else "Ctrl+C to cancel"
+        if hint.content != message:
+            hint.update(message)
         self.query_one("#activity-dot", Static).update("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self._frame % 10])
         self._frame += 1
         self.query_one("#activity-time", Static).update(f"{self.elapsed:.1f}s")
@@ -621,6 +658,7 @@ class Composer(Vertical):
 
 class RepluxApp(App[None]):
     TITLE = "Replux"
+    VERTICAL_BREAKPOINTS = [(0, "-short"), (18, "-roomy")]
     BINDINGS = [Binding("ctrl+c", "cancel_or_quit", "Cancel / Quit", priority=True)]
     CSS = """
     #transcript, #prompt, ReplyHorizontal {
@@ -641,29 +679,39 @@ class RepluxApp(App[None]):
         display: none; height: auto; padding: 0 2; color: $text-muted;
         text-wrap: nowrap; text-overflow: ellipsis;
     }
-    #prompt-entry {
-        height: auto; padding: 0 2;
-        border-top: solid $foreground 20%; border-bottom: solid $foreground 20%;
+    #prompt-entry { height: auto; padding: 1 2; background: $foreground 7%; }
+    Screen.-short #prompt-entry { padding: 0 2; }
+    #prompt-marker { width: 2; height: 1; color: #c6b8eb; text-style: bold; }
+    #prompt {
+        width: 1fr; height: auto; min-height: 1; max-height: 8;
+        background: transparent; border: none; padding: 0;
     }
-    #prompt-marker { width: 2; height: 1; }
-    #prompt { width: 1fr; height: auto; min-height: 1; max-height: 8; border: none; padding: 0; }
+    #prompt .text-area--cursor-line { background: transparent; }
     #activity { height: 1; padding: 0 2; color: $text-muted; }
     #activity-dot { width: 2; color: #c6b8eb; }
     #activity.tool #activity-dot, #activity.tool #status { color: #d9a36f; }
     #status { width: 1fr; height: 1; text-wrap: nowrap; text-overflow: ellipsis; }
     #activity-time, #activity-hint { width: auto; margin-left: 2; height: 1; }
-    #statusline { height: 1; padding: 0 2; color: #a0a0a0; }
+    #statusline { height: auto; padding: 0 2; color: #a0a0a0; }
+    #model-info, #session-info { height: 1; }
     #statusline Static { width: auto; height: 1; text-wrap: nowrap; }
+    #statusline #current-model { max-width: 60%; text-overflow: ellipsis; text-style: bold; }
+    #reasoning-effort { color: #c6b8eb; }
+    #statusline #current-directory { width: 1fr; }
     #mode { color: #92cfaa; text-style: bold; }
     #mode.plan { color: #c6b8eb; }
-    #permission-mode, #current-model, #context-budget, #commands-hint { margin-left: 2; }
-    #statusline #current-model { width: 1fr; text-overflow: ellipsis; }
-    #context-bar { display: none; margin-left: 2; }
-    #composer.wide #context-bar { display: block; }
-    #composer.compact #statusline { padding: 0 1 0 0; }
-    #composer.compact #statusline Static { margin-left: 1; }
-    #composer.narrow #current-model, #composer.narrow #commands-hint { display: none; }
-    #composer.narrow #context-budget { width: 1fr; text-align: right; }
+    #context-bar, #context-budget, #commands-hint { margin-left: 2; }
+    #statusline #context-budget { width: 1fr; text-align: right; }
+    #context-bar { display: none; }
+    #composer.wide #context-bar { display: block; width: 1fr; text-align: right; }
+    #composer.wide #context-budget { width: auto; }
+    #composer.single-line #statusline { layout: horizontal; height: 1; }
+    #composer.single-line #model-info { width: 1fr; margin-right: 2; }
+    #composer.single-line #session-info, #composer.single-line #context-bar { width: auto; }
+    #composer.compact #statusline { padding: 0 1; }
+    #composer.compact #context-budget, #composer.compact #commands-hint { margin-left: 1; }
+    #commands-hint { display: none; }
+    #composer.show-hint #commands-hint { display: block; }
     #statusline .warning { color: $warning; text-style: bold; }
     #transcript { height: 1fr; padding: 0 2 1 2; }
     #transcript-content { height: auto; min-height: 100%; }
@@ -725,8 +773,8 @@ class RepluxApp(App[None]):
         self._agent = agent
         self._custom_registry = registry
         self._commands = CommandDispatcher(registry or create_command_registry(agent.skills), self, agent)
-        self.model = model
-        self._composer = Composer(self._commands, model)
+        self._startup_model = model
+        self._composer = Composer(self._commands)
         self._generating = False
         self._cancelling = False
         self._manual_compaction: Literal["queued", "running", "standalone", "finished"] | None = None
@@ -734,11 +782,12 @@ class RepluxApp(App[None]):
         self._activity_task: asyncio.Task[None] | None = None
         self._panel: PermissionPanel | QuestionPanel | PlanReview | None = None
 
+    @property
+    def model(self) -> str:
+        return self._agent.base_model or self._startup_model
+
     def compose(self) -> ComposeResult:
         yield self._composer
-        directory = Path.cwd()
-        home = Path.home()
-        display_directory = str(Path("~") / directory.relative_to(home)) if directory.is_relative_to(home) else str(directory)
         with TranscriptScroll(id="transcript"):
             with Vertical(id="transcript-content"):
                 with Horizontal(id="startup"):
@@ -746,7 +795,7 @@ class RepluxApp(App[None]):
                     with Vertical(id="startup-info"):
                         yield Static(f"[bold]Replux[/bold] [dim]v{version('replux')}[/dim]", id="startup-title")
                         yield Static(self.model, id="startup-model", markup=False)
-                        yield Static(display_directory, id="startup-directory", markup=False)
+                        yield Static(_display_directory(), id="startup-directory", markup=False)
                         yield Static("[bold]/help[/bold] commands  ·  [bold]/session[/bold] history", id="startup-guide")
                 for warning in self._agent.startup_warnings:
                     yield Static(warning, classes="startup-warning", markup=False)
@@ -790,9 +839,15 @@ class RepluxApp(App[None]):
 
     def on_key(self, event: Key) -> None:
         panel = self._panel
-        if self.screen is not self.default_screen or panel is None:
+        if self.screen is not self.default_screen:
             return
-        if event.key == "tab" and self.focused is self._composer.prompt and isinstance(panel, (QuestionPanel, PlanReview)):
+        if event.key == "escape" and self._composer.prompt.menu.display:
+            self._composer.prompt.menu.display = False
+        elif panel is None:
+            if event.key != "escape" or not self._generating:
+                return
+            self.action_cancel_or_quit()
+        elif event.key == "tab" and self.focused is self._composer.prompt and isinstance(panel, (QuestionPanel, PlanReview)):
             self._focus_panel(panel)
         elif isinstance(panel, QuestionPanel):
             if event.key != "escape":
@@ -947,6 +1002,25 @@ class RepluxApp(App[None]):
         if self._agent.mode == "work":
             self.notify("Work Mode. Submit a new task to implement changes.")
 
+    def show_model_menu(self) -> None:
+        def choose(model: str | None) -> None:
+            if model is not None:
+                self.switch_model(model)
+
+        self._composer.prompt.clear()
+        self.push_screen(ChoiceMenu("Base model", self.model, self._agent.model_choices), choose)
+
+    def switch_model(self, model: str) -> None:
+        self._agent.switch_model(model)
+        self._composer.prompt.clear()
+        self._composer.update_budget()
+        self.query_one("#startup-model", Static).update(model)
+        active = self._agent.skill_model(model)
+        message = f"Base model set to {model}."
+        if active != model:
+            message += f" Active Skill uses {active}."
+        self.notify(message, markup=False)
+
     def show_permission_mode(self) -> None:
         def choose(mode: PermissionMode | None) -> None:
             if mode is not None:
@@ -1052,7 +1126,7 @@ class RepluxApp(App[None]):
             action = "Compacting context…"
         elif self._manual_compaction == "queued":
             action = "Compaction queued…"
-        self._composer.show_action(action)
+        self._composer.show_action(action, can_escape=self._panel is None)
 
     @work(name="request", description="Show Agent activity")
     async def _run_request(self, text: str, draft: str, *, kind: TaskKind) -> None:

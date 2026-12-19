@@ -28,7 +28,7 @@ class Skill(BaseModel):
     model_config = ConfigDict(strict=True)
 
     name: str = Field(max_length=64, pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")
-    description: str = Field(max_length=1024, pattern=r"\S")
+    description: str = Field(pattern=r"\S")
     license: str = ""
     compatibility: str = Field(default="", max_length=500)
     metadata: dict[str, object] = Field(default_factory=dict)

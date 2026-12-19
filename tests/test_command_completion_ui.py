@@ -14,7 +14,7 @@ from replux.config import load_config
 from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config
 from tests.test_mcp_discovery import config_file, records, server
-from tests.tui_support import screen_lines, screen_text, text_color, text_position
+from tests.tui_support import screen_lines, screen_text, text_color, text_position, widget_rows
 
 
 def recording_app() -> tuple[RepluxApp, list[str]]:
@@ -37,14 +37,14 @@ async def test_arrows_scroll_all_commands_and_click_only_fills_the_visible_row(w
     async with app.run_test(size=(width, 24)) as pilot:
         prompt = app.query_one("#prompt", TextArea)
         await pilot.press("/")
-        lines = screen_lines(app)
-        for row, name in zip(lines[-10:-4], ["help", "status", "plan", "work", "review", "compact"], strict=True):
+        lines = widget_rows(app, "#command-candidates")
+        for row, name in zip(lines, ["help", "status", "plan", "work", "review", "compact"], strict=True):
             assert f"/{name}" in row
-        await pilot.press(*(["down"] * 11))
-        lines = screen_lines(app)
-        for row, name in zip(lines[-10:-4], ["session", "memory", "permission", "mcp", "clear", "exit"], strict=True):
+        await pilot.press(*(["down"] * 12))
+        lines = widget_rows(app, "#command-candidates")
+        for row, name in zip(lines, ["memory", "model", "permission", "mcp", "clear", "exit"], strict=True):
             assert f"/{name}" in row
-        assert "› /" in lines[-3] and prompt.has_focus
+        assert "› /" in widget_rows(app, "#prompt")[0] and prompt.has_focus
         await pilot.click(offset=text_position(app, "/clear"))
         assert prompt.has_focus and prompt.text == "/clear" and dispatched == []
         await pilot.press("enter")
@@ -96,8 +96,9 @@ async def test_alias_has_one_canonical_candidate_but_enter_dispatches_the_origin
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = f"/{alias}"
         await pilot.pause()
-        lines = screen_lines(app)
-        assert "Ready" in lines[-6] and completion.rstrip() in lines[-5]
+        assert "Ready" in widget_rows(app, "#activity")[0]
+        [row] = widget_rows(app, "#command-candidates")
+        assert completion.rstrip() in row
         await pilot.press("tab")
         assert prompt.has_focus and prompt.text == completion and not dispatched
         prompt.text = f"/{alias}"
@@ -151,7 +152,8 @@ async def test_mcp_completes_actions_then_exact_server_names_without_running_the
         await asyncio.wait_for(agent.wait_for_mcp(), 3)
         prompt = app.query_one("#prompt", TextArea)
         await pilot.press("/", "m", "c", "tab")
-        assert "tools" in screen_lines(app)[-6] and "reconnect" in screen_lines(app)[-5]
+        tools, reconnect = widget_rows(app, "#command-candidates")
+        assert "tools" in tools and "reconnect" in reconnect
         await pilot.press("tab")
         assert prompt.text == "/mcp tools " and "Team  Docs" in screen_text(app)
         await pilot.click(offset=text_position(app, "Team  Docs"))
@@ -181,7 +183,7 @@ async def test_each_mcp_server_has_one_click_target_even_for_a_multiline_name(tm
         prompt = app.query_one("#prompt", TextArea)
         prompt.text = "/mcp tools "
         await pilot.pause()
-        assert r"Team\nDocs" in screen_lines(app)[-5]
+        assert r"Team\nDocs" in widget_rows(app, "#command-candidates")[0]
         await pilot.click(offset=text_position(app, "Docs"))
         assert prompt.text == "/mcp tools Team\nDocs" and prompt.has_focus
         await pilot.press("enter")
@@ -223,28 +225,29 @@ async def test_busy_rows_explain_why_and_remain_inert_until_the_turn_finishes() 
             await pilot.press("g", "o", "enter")
             await asyncio.wait_for(stream.blocked.wait(), 3)
             await pilot.press("/")
-            rows = screen_lines(app)
-            assert "Ctrl+C to cancel" in rows[-11] and "Busy" in rows[-8]
-            assert "/review" in rows[-6] and "Busy" in rows[-6]
-            assert "Busy" not in rows[-9] and "Busy" not in rows[-5]
-            assert sum(text_color(app, "/plan", row=-8)) < sum(text_color(app, "/status", row=-9))
+            rows = widget_rows(app, "#command-candidates")
+            assert "Ctrl+C to cancel" in widget_rows(app, "#activity")[0] and "Busy" in rows[2]
+            assert "/review" in rows[4] and "Busy" in rows[4]
+            assert "Busy" not in rows[1] and "Busy" not in rows[5]
+            y = app.query_one("#command-candidates").region.y
+            assert sum(text_color(app, "/plan", row=y + 2)) < sum(text_color(app, "/status", row=y + 1))
             await pilot.click(offset=text_position(app, "/plan [task]"))
             assert prompt.text == "/" and prompt.has_focus
             await pilot.press("down", "down", "enter", "tab")
             assert prompt.text == "/" and agent.mode == "work"
             await pilot.press("p", "l", "a", "n", "space", "a", "ctrl+j", "b", "up")
-            assert prompt.cursor_location[0] == 0 and "/plan [task]" in screen_lines(app)[-6]
+            assert prompt.cursor_location[0] == 0 and "/plan [task]" in widget_rows(app, "#command-candidates")[0]
             await pilot.press("tab")
             assert not prompt.has_focus and prompt.text == "/plan a\nb"
             await pilot.press("shift+tab")
             prompt.text = "/pl"
             await pilot.press("enter")
-            assert prompt.text == "/pl" and "Busy" in screen_lines(app)[-5]
+            assert prompt.text == "/pl" and "Busy" in widget_rows(app, "#command-candidates")[0]
         finally:
             stream.release.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.pause()
-        assert "Busy" not in screen_lines(app)[-5] and prompt.has_focus
+        assert "Busy" not in widget_rows(app, "#command-candidates")[0] and prompt.has_focus
         await pilot.press("tab")
         assert prompt.text == "/plan " and len(transport.requests) == 1
 
@@ -261,7 +264,8 @@ async def test_cancellation_disables_queued_compaction_without_reopening_dismiss
             await asyncio.wait_for(stream.blocked.wait(), 3)
             await pilot.press("/", "c", "o", "m", "ctrl+c")
             await asyncio.wait_for(stream.closing.wait(), 3)
-            assert "/compact" in screen_lines(app)[-6] and "Wait for cleanup" in screen_lines(app)[-6]
+            row = widget_rows(app, "#command-candidates")[0]
+            assert "/compact" in row and "Wait for cleanup" in row
             await pilot.press("tab", "left", "escape")
             assert prompt.text == "/com" and prompt.cursor_location == (0, 3)
         finally:
@@ -269,9 +273,32 @@ async def test_cancellation_disables_queued_compaction_without_reopening_dismiss
         with pytest.raises(WorkerCancelled):
             await asyncio.wait_for(app.workers.wait_for_complete(), 3)
         await pilot.pause()
-        assert "Ready" in screen_lines(app)[-5] and len(transport.requests) == 1
+        assert "Ready" in widget_rows(app, "#activity")[0] and len(transport.requests) == 1
         await pilot.press("tab")
         assert not prompt.has_focus and prompt.text == "/com"
+
+
+async def test_escape_dismisses_completions_then_cancels_streaming_without_losing_the_draft() -> None:
+    stream = ControlledSSE(gate_after=2)
+    transport = RecordingTransport(stream)
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model=provider_config().model)
+    async with app.run_test() as pilot:
+        prompt = app.query_one("#prompt", TextArea)
+        try:
+            await pilot.press("g", "o", "enter")
+            await asyncio.wait_for(stream.blocked.wait(), 3)
+            await pilot.press("/", "m", "o", "escape")
+            assert not app.query_one("#command-candidates").display and not stream.cancelled.is_set()
+            assert prompt.text == "/mo"
+            await pilot.press("escape")
+            await asyncio.wait_for(stream.cancelled.wait(), 3)
+            await agent.wait_idle()
+            await pilot.pause()
+            assert prompt.text == "/mo" and "Cancelled after" in screen_text(app)
+            assert agent.session.read_turns()[0].reason == "cancelled"
+        finally:
+            stream.release.set()
 
 
 async def test_turn_finishing_keeps_the_users_explicit_choice() -> None:
@@ -301,7 +328,7 @@ async def test_moving_over_a_disabled_command_does_not_select_a_future_argument(
             await asyncio.wait_for(stream.blocked.wait(), 3)
             prompt.text = "/permission b"
             await pilot.press("down")
-            assert "Busy" in screen_lines(app)[-5]
+            assert "Busy" in widget_rows(app, "#command-candidates")[0]
         finally:
             stream.release.set()
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)

@@ -36,10 +36,11 @@ class QuestionPage(Vertical):
         self.question = question
         self.heading = f"Question {number}/{count} · {question.question}"
         rows = [
-            f"{option.label}{' (Recommended)' if index == 0 else ''} · {option.description}"
-            for index, option in enumerate(question.options)
+            f"{index}. {option.label}{' (Recommended)' if index == 1 else ''} · {option.description}"
+            for index, option in enumerate(question.options, 1)
         ]
-        self.choices = OptionList(*rows, "Other…", compact=True, markup=False)
+        self.choices = OptionList(*rows, f"{len(rows) + 1}. Other…", compact=True, markup=False)
+        self._number = 0
         self.note = AnswerEditor(placeholder="Tab to add a note", compact=True)
         self.other = AnswerEditor(placeholder="Enter to type your answer", compact=True)
         self.other.display = False
@@ -57,6 +58,21 @@ class QuestionPage(Vertical):
     def on_option_list_option_highlighted(self) -> None:
         self.note.display = self.editor is self.note
         self.other.display = self.editor is self.other
+
+    def on_key(self, event: Key) -> None:
+        if not self.choices.has_focus or not event.key.isdecimal():
+            self._number = 0
+            return
+        # Accept multi-digit positions when there are ten or more choices.
+        digit = int(event.key)
+        number = 10 * self._number + digit
+        if number > self.choices.option_count:
+            number = digit
+        self._number = number if number * 10 <= self.choices.option_count else 0
+        if 1 <= number <= self.choices.option_count:
+            self.choices.highlighted = number - 1
+        event.stop()
+        event.prevent_default()
 
     def action_toggle_editor(self) -> None:
         if self.choices.has_focus:
@@ -107,7 +123,7 @@ class QuestionPanel(Vertical):
             page.display = i == index
         action = "submit" if index == len(self.pages) - 1 else "next"
         back = " · ← back" if index else ""
-        self.hint.update(f"↑/↓ · Tab edit · Enter {action}{back} · Esc skip")
+        self.hint.update(f"↑/↓ or number · Tab edit · Enter {action}{back} · Esc skip")
         self.pages[index].choices.focus()
 
     def action_previous(self) -> None:

@@ -53,6 +53,7 @@ class ArgumentCandidates:
     values: tuple[str, ...]
     preceding: str = ""
     needs_more: bool = False
+    allow_custom: bool = False
 
 
 @dataclass(frozen=True)
@@ -108,7 +109,8 @@ class CommandRegistry:
 
 
 class UIController(Protocol):
-    model: str
+    @property
+    def model(self) -> str: ...
 
     @property
     def is_busy(self) -> bool: ...
@@ -124,6 +126,8 @@ class UIController(Protocol):
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None: ...
     def show_permission_mode(self) -> None: ...
     def switch_permission_mode(self, mode: PermissionMode) -> None: ...
+    def show_model_menu(self) -> None: ...
+    def switch_model(self, model: str) -> None: ...
     def submit_task(self, text: str, *, kind: TaskKind = "reply") -> None: ...
     def queue_compaction(self, focus: str) -> None: ...
 
@@ -218,7 +222,7 @@ def _help(context: CommandContext) -> CommandResult:
         "  Tab / Shift+Tab     Move focus when suggestions are closed",
         "  PageUp / PageDown   Scroll the focused view",
         "  Home / End          Jump to the top or bottom",
-        "  Esc                 Close suggestions or this panel",
+        "  Esc                 Close a menu, skip questions, deny a request, or cancel the Turn",
         "  Ctrl+C              Cancel the Turn or quit when idle",
     ))
     return CommandResult("\n".join(lines), panel_title="Help")
@@ -231,6 +235,7 @@ async def _status(context: CommandContext) -> CommandResult:
     budget = agent.context_budget()
     lines = (
         f"Model: {agent.skill_model(context.ui.model)}",
+        f"Reasoning effort: {agent.reasoning_effort}",
         f"Mode: {agent.mode.title()} Mode",
         f"Permissions: {agent.permission_mode}",
         f"Context: ~{budget.input_tokens} / {budget.context_window} tokens",
@@ -252,6 +257,16 @@ def _compact(context: CommandContext) -> None:
         context.ui.queue_compaction(focus)
     else:
         context.ui.submit_task(focus, kind="compact")
+
+
+def _model(context: CommandContext) -> None:
+    parts = context.input.arguments.split()
+    if not parts:
+        context.ui.show_model_menu()
+    elif len(parts) == 1:
+        context.ui.switch_model(parts[0])
+    else:
+        raise InvalidArguments
 
 
 def _permission(context: CommandContext) -> None:
@@ -507,6 +522,11 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
     registry.register(Command(
         name="memory", description="View and manage project and user memories.", usage="/memory",
         type="local.ui", handler=lambda ctx: ctx.ui.open_menu("memory"),
+    ))
+    registry.register(Command(
+        name="model", description="Switch models and keep this conversation.", usage="/model [id]",
+        type="local.ui", handler=_model, argument_hint="Pick a model or enter its full ID for this run.",
+        candidates=lambda ctx: ArgumentCandidates(ctx.input.arguments, ctx.agent.model_choices, allow_custom=True),
     ))
     registry.register(Command(
         name="permission", aliases=("permissions",), description="Show or change the permission mode.",
