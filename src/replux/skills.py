@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
-from replux.frontmatter import parse_fields, read_markdown
+from replux.frontmatter import parse_fields, project_directories, read_markdown
 from replux.mcp_schema import input_schema_error
 
 
@@ -262,7 +262,8 @@ def _read_package_tools(path: Path) -> tuple[SkillToolSpec, ...]:
 
 def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
     try:
-        fields, body = read_markdown(path)
+        header, body = read_markdown(path)
+        fields = parse_fields(header)
         if "context" in fields:
             if fields["context"] != "fork":
                 raise ValueError("context must be 'fork'.")
@@ -300,15 +301,9 @@ def _read_skill(source: str, path: Path, name: str) -> SkillEntry:
 def _locations(directory: Path, worktree: Path) -> Iterator[tuple[str, Path, bool]]:
     """Yield each skills directory and whether it also accepts single files."""
     home = Path.home()
-    directory = directory.resolve()
-    if not directory.is_relative_to(worktree):
-        worktree = directory
-    for base in (directory, *directory.parents):
-        if base != home:
-            yield "project", base / ".replux/skills", True
-            yield "project", base / ".agents/skills", False
-        if base == worktree:
-            break
+    for base in project_directories(directory, worktree):
+        yield "project", base / ".replux/skills", True
+        yield "project", base / ".agents/skills", False
     yield "user", home / ".replux/skills", True
     yield "user", home / ".agents/skills", False
     yield "built-in", BUILTIN_SKILLS, True

@@ -2,12 +2,13 @@
 
 from collections.abc import Iterable, Iterator
 from pathlib import Path
+import re
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
-from replux.frontmatter import read_markdown
+from replux.frontmatter import parse_fields, project_directories, read_markdown
 
 
 BUILTIN_AGENTS = Path(__file__).with_name("builtin_agents")
@@ -31,30 +32,35 @@ class AgentDefinition(BaseModel):
     def read_only(self) -> bool:
         return self.name in {"Explore", "Plan"} or self.permission_mode == "readOnly"
 
-    @property
-    def selector(self) -> str:
-        return f"agent({self.name})"
-
     def restrict_tools(self, available: set[str]) -> set[str]:
         if "tools" in self.model_fields_set:
             available = available.intersection(self.tools)
         return available.difference(self.disallowed_tools)
 
 
+def agent_selector(name: str) -> str:
+    return f"agent({name})"
+
+
 def agent_directories(directory: Path, worktree: Path, plugin_roots: Iterable[Path]) -> Iterator[Path]:
-    directory = directory.resolve()
-    home = Path.home()
-    if not directory.is_relative_to(worktree):
-        worktree = directory
-    for base in (directory, *directory.parents):
-        if base != home:
-            yield base / ".replux/agents"
-        if base == worktree:
-            break
-    yield home / ".replux/agents"
+    for base in project_directories(directory, worktree):
+        yield base / ".replux/agents"
+    yield Path.home() / ".replux/agents"
     yield BUILTIN_AGENTS
     for root in plugin_roots:
         yield root / "agents"
+
+
+def _name_in_broken_header(header: str) -> str | None:
+    """A malformed field must not undo a readable name on another line."""
+    lines = re.findall(r"""^(?:name|'name'|"name")[ \t]*:.*$""", header, re.MULTILINE)
+    if len(lines) != 1:
+        return None
+    try:
+        name = parse_fields(lines[0]).get("name")
+    except (ValueError, yaml.YAMLError):
+        return None
+    return name if isinstance(name, str) and name.strip() else None
 
 
 def discover_agents(
@@ -76,8 +82,10 @@ def discover_agents(
             if path.suffix != ".md" or path.is_dir():
                 continue
             name = path.stem
+            header = ""
             try:
-                fields, body = read_markdown(path)
+                header, body = read_markdown(path)
+                fields = parse_fields(header)
                 declared = fields.get("name")
                 if isinstance(declared, str) and declared.strip():
                     name = declared
@@ -90,6 +98,7 @@ def discover_agents(
                 issue = error.errors(include_input=False)[0]
                 reason = f"{'.'.join(map(str, issue['loc']))}: {issue['msg']}"
             except (OSError, ValueError, yaml.YAMLError) as error:
+                name = _name_in_broken_header(header) or name
                 reason = str(error)
             else:
                 if name not in errors:

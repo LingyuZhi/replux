@@ -20,7 +20,7 @@ class SkillLoaded(ToolResult):
     activation: ActivateSkill
 
 
-def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: bool) -> str:
+def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: bool, subagent: bool) -> str:
     """Report effects and failures without replaying file contents, input text or script output."""
     if isinstance(result, SkillLoaded) or (name == "compact_context" and result.status == "success"):
         return f"{name} · {result.output}" if at_limit else ""
@@ -32,6 +32,14 @@ def fork_operation(name: str, arguments: str, result: ToolResult, *, at_limit: b
         return f"{status} · {result.output}"
     if result.error_code == "unknown_tool":
         return f"{name} · {status}"
+    if subagent and name.startswith("mcp__"):
+        summary = f"{name} · {status}"
+        if result.status != "success":
+            reason = result.output.partition("\n")[0]
+            summary += f" · {reason[:200]}"
+        if path := result.details.get("path"):
+            summary += f" Result: {path}"
+        return summary
     if name.startswith("mcp__") or name == "request_user_input":
         return f"{name} · {result.to_json(text_only=True)}"
     if result.error_code == "permission_denied" and name in {"read_file", "write_file", "edit_file"}:

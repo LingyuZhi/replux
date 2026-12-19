@@ -9,7 +9,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from replux.agent_definitions import BUILTIN_AGENTS, AgentDefinition, discover_agents
+from replux.agent_definitions import BUILTIN_AGENTS, AgentDefinition, agent_selector, discover_agents
 from replux.tools.base import PreparedToolCall, Tool, ToolParams, ToolResult, ToolScope, error_result
 
 
@@ -37,7 +37,7 @@ class AgentTool(Tool[AgentParams]):
         self.description = self.describe()
 
     def describe(self, limits: set[str] | None = None) -> str:
-        roles = (role for role in self.roles.values() if limits is None or role.selector in limits)
+        roles = (role for role in self.roles.values() if limits is None or agent_selector(role.name) in limits)
         return (
             "Honor explicit user instructions that require or forbid delegation. Otherwise handle simple reads "
             "and local edits directly. Delegate larger tasks in a fresh context and wait for reports. "

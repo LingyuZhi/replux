@@ -1,9 +1,23 @@
-"""YAML metadata shared by Markdown Agent and Skill definitions."""
+"""Project lookup and YAML metadata for Markdown Agent and Skill definitions."""
 
+from collections.abc import Iterator
 from pathlib import Path
 import re
 
 import yaml
+
+
+def project_directories(directory: Path, worktree: Path) -> Iterator[Path]:
+    """Nearest project first. The home directory belongs to the user scope."""
+    directory = directory.resolve()
+    if not directory.is_relative_to(worktree):
+        worktree = directory
+    home = Path.home()
+    for base in (directory, *directory.parents):
+        if base != home:
+            yield base
+        if base == worktree:
+            break
 
 
 def parse_fields(text: str) -> dict[str, object]:
@@ -27,9 +41,9 @@ def parse_fields(text: str) -> dict[str, object]:
         loader.dispose()
 
 
-def read_markdown(path: Path) -> tuple[dict[str, object], str]:
+def read_markdown(path: Path) -> tuple[str, str]:
     text = path.read_text(encoding="utf-8")
     header = re.match(r"---[ \t]*\n(.*?)^---[ \t]*(?:\n|$)", text, re.MULTILINE | re.DOTALL)
     if header is None:
         raise ValueError("Expected YAML frontmatter between --- lines.")
-    return parse_fields(header[1]), text[header.end():]
+    return header[1], text[header.end():]

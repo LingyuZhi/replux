@@ -56,7 +56,11 @@ class MCPClient:
         self.stop = asyncio.Event()
         self.state: Literal["starting", "ready", "failed"] = "starting"
         self.closed = False
-        self._last_reconnect_was_automatic = False
+        self._can_retry = True
+
+    def tool_loaded(self) -> None:
+        """A fresh selection in any task permits another automatic reconnect."""
+        self._can_retry = True
 
     def reconnect(self, *, manual: bool = False) -> None:
         if self.closed or self.state == "starting" or (self.state == "failed" and not manual):
@@ -65,13 +69,13 @@ class MCPClient:
             self.discovery_done.clear()
         # A peer can answer tools/list and exit on every launch. Only rearm
         # automatic recovery after a fresh load or an explicit user request.
-        if self._last_reconnect_was_automatic and not manual and not any(tool.loaded for tool in self._tools):
+        if not self._can_retry and not manual:
             self.state = "failed"
             self.error = "Connection closed again after reconnect."
         else:
             self.state = "starting"
             self.error = None
-        self._last_reconnect_was_automatic = not manual
+        self._can_retry = manual
         self.tool_errors.clear()
         self._names.subtract(tool.name for tool in self._tools)
         self._tools.clear()
@@ -185,7 +189,8 @@ class MCPClient:
                             self.config.tool_timeout_seconds, redact,
                             alias=self.config.tool_aliases.get(definition.name, definition.name),
                             plan_allowed=definition.name in self.config.plan_tools,
-                            disconnected=self.reconnect, response_closed=http.response_closed if http else None,
+                            disconnected=self.reconnect, on_load=self.tool_loaded,
+                            response_closed=http.response_closed if http else None,
                         )
                         if not self._names[tool.name] and (error := registry.name_error(tool.name)):
                             self.tool_errors.append(_registration_error(tool, error))

@@ -47,6 +47,14 @@ class ParsedRule:
             return False
         return self._matcher.fullmatch(target) is not None
 
+    def covers_tool(self, tool_name: str) -> bool:
+        if self.matches(tool_name, None):
+            return True
+        if self.tool_name != tool_name or not self.pattern or self.pattern.strip("*"):
+            return False
+        # A single path wildcard cannot cross directory boundaries.
+        return tool_name in {"run_command", "agent"} or (tool_name in _FILE_TOOLS and len(self.pattern) >= 2)
+
 
 def _tokenize_path_glob(pattern: str) -> list[_Token]:
     tokens: list[_Token] = []
@@ -374,7 +382,7 @@ class RuleEngine:
     def denies_tool(self, name: str) -> bool:
         """A higher-priority exception keeps the tool available for per-call checks."""
         for layer in self._layers:
-            if any(rule.matches(name, None) for rule in layer.deny):
+            if any(rule.covers_tool(name) for rule in layer.deny):
                 return True
             if any(rule.tool_name in (name, "*") for rule in (*layer.ask, *layer.allow)):
                 return False

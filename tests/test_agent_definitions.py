@@ -11,7 +11,9 @@ from replux.events import PermissionRequested
 from tests.support import RecordingTransport, provider_config
 from tests.test_config import PROVIDERS_YAML
 from tests.test_load_skill_ui import skill_call
-from tests.test_mcp_discovery import catalog, config_file, records
+from tests.test_mcp_discovery import catalog, config_file, records, server
+from tests.test_mcp_reconnect import wait_for_state
+from tests.test_mcp_results import LOOKUP, result_config
 from tests.test_mcp_tool_calls import call, load
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_project_instructions import main_checkout as main_checkout
@@ -37,6 +39,7 @@ async def test_nearest_definition_owns_the_name_without_changing_the_agent_schem
         (plugin, "report", "Plugin reporter"),
         (plugin, "summary", "Plugin summary"),
         (user, "report", "Personal reporter"),
+        (user, "Explore", "Personal investigator"),
         (user, "general-purpose", "Personal worker"),
         (main_checkout / ".replux", "general-purpose", "Project worker"),
         (main_checkout / ".replux", "report", "Project reporter"),
@@ -57,7 +60,9 @@ async def test_nearest_definition_owns_the_name_without_changing_the_agent_schem
     catalog = tool["description"]
     assert "report: Local reporter" in catalog and "general-purpose: Project worker" in catalog
     assert "summary: Plugin summary" in catalog and "Plan: Compare options" in catalog
-    for hidden in ("Source reporter", "Project reporter", "Personal", "Plugin reporter", "Plugin planner", "Outside"):
+    assert "Explore: Personal investigator" in catalog
+    for hidden in ("Source reporter", "Project reporter", "Personal reporter", "Personal worker",
+                   "Plugin reporter", "Plugin planner", "Outside"):
         assert hidden not in catalog
     assert b"Local reporter procedure." in worker.content and b"procedure." not in parent.content
     assert "TSV." in dict(result_pairs("anthropic", final))["job"]["output"]
@@ -94,6 +99,21 @@ async def test_invalid_overrides_report_their_source_and_block_fallback_only_for
     blocked = dict(result_pairs("anthropic", retry))["blocked"]
     assert blocked["status"] == "error" and "override.md" in blocked["output"]
     assert b"valid subagent" in worker.content and "Checked." in dict(result_pairs("anthropic", final))["ok"]["output"]
+
+
+@pytest.mark.parametrize("broken", ["maxSteps: 2\nmaxSteps: 3", "tools: [read_file"])
+async def test_invalid_frontmatter_reserves_the_declared_role_even_when_the_filename_differs(broken: str) -> None:
+    install(Path(".replux/agents/override.md"), f"name: 'Plan'\ndescription: Assess.\n{broken}")
+    transport = RecordingTransport([
+        tool_response("anthropic", call("plan", "agent", subagent_type="Plan", prompt="Assess.")),
+        text_response("anthropic", "Role unavailable."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent:
+        await complete_turn(agent, "Assess the change.")
+    parent, final = transport.requests
+    assert b"- Plan:" not in parent.content
+    error = dict(result_pairs("anthropic", final))["plan"]
+    assert error["error_code"] == "invalid_agent" and "override.md" in error["output"]
 
 
 @pytest.mark.parametrize(("protocol", "steps", "last_tool"), [
@@ -160,10 +180,11 @@ async def test_role_can_only_narrow_the_parent_skill_tools(protocol: str, policy
     assert b"Finished." in final.content
 
 
-async def test_global_denials_hide_tools_but_a_path_exception_stays_usable() -> None:
+@pytest.mark.parametrize("denied", ["write_file, run_command", "write_file(**), run_command(*)"])
+async def test_global_denials_hide_tools_but_a_path_exception_stays_usable(denied: str) -> None:
     install(Path(".replux/agents/export.md"),
             "name: export\ndescription: Export.\ntools: [write_file, run_command]")
-    Path(".replux/permissions.yaml").write_text("deny: [write_file, run_command]\n")
+    Path(".replux/permissions.yaml").write_text(f"deny: [{denied}]\n")
     Path(".replux/permissions.local.yaml").write_text("allow: [write_file(report)]\n")
     transport = RecordingTransport([
         tool_response("anthropic", call("job", "agent", subagent_type="export", prompt="Export.")),
@@ -269,6 +290,7 @@ async def test_mcp_selection_and_temporary_approvals_belong_to_one_task(tmp_path
                    {"name": "publish", "inputSchema": {"type": "object"}})
     config = load_config(config_file(tmp_path / "config.yaml", {"docs": docs}, protocol))
     install(Path(".replux/agents/fetch.md"), "name: fetch\ndescription: Fetch.\ndisallowedTools: [mcp__docs__publish]")
+    install(Path(".replux/skills/local.md"), "name: local\ndescription: Check locally.\nallowedTools: [run_command]")
     Path(".replux/permissions.yaml").write_text("allow: [mcp__docs__lookup]\n")
     command = "echo proof >> checks"
     transport = RecordingTransport([
@@ -276,6 +298,8 @@ async def test_mcp_selection_and_temporary_approvals_belong_to_one_task(tmp_path
         tool_response(protocol, load("load", "docs/lookup", "docs/publish")),
         tool_response(protocol, call("lookup", "mcp__docs__lookup", query="task-only")),
         tool_response(protocol, call("publish", "mcp__docs__publish")),
+        tool_response(protocol, skill_call("local", "local")),
+        tool_response(protocol, call("restricted", "mcp__docs__lookup", query="blocked")),
         tool_response(protocol, command_call("check", command)),
         tool_response(protocol, command_call("repeat", command)),
         text_response(protocol, "Found it."),
@@ -297,7 +321,48 @@ async def test_mcp_selection_and_temporary_approvals_belong_to_one_task(tmp_path
     assert dict(result_pairs(protocol, loaded))["load"]["details"]["unavailable"] == ["docs/publish"]
     results = dict(result_pairs(protocol, report))
     assert "task-only" in results["lookup"]["output"] and results["publish"]["status"] == "error"
+    assert results["restricted"]["status"] == "error"
+    assert {t["name"] for t in json.loads(report.content)["tools"]} == {"load_skill", "run_command", "compact_context"}
     assert dict(result_pairs(protocol, checked))["stale"]["status"] == "error"
     for request in (parent, dispatch, second, checked, resumed, final):
         assert "mcp__docs__lookup" not in {t["name"] for t in json.loads(request.content)["tools"]}
         assert b"docs/publish" in request.content and b"task-only" not in request.content
+
+
+async def test_task_reports_mcp_failure_without_replaying_server_data(tmp_path: Path) -> None:
+    config = result_config(tmp_path, "anthropic", page={
+        "isError": True, "content": [{"type": "text", "text": "Unknown page.\nRaw server trace."}],
+        "structuredContent": {"page": "private details"},
+    })
+    transport = RecordingTransport([
+        tool_response("anthropic", call("job", "agent", subagent_type="general-purpose", prompt="Check docs.")),
+        tool_response("anthropic", load("load", "docs/lookup")),
+        tool_response("anthropic", call("lookup", LOOKUP, key="page")),
+        text_response("anthropic", "No results."), text_response("anthropic", "Done."),
+    ])
+    async with create_agent(config, transport=transport) as agent:
+        await complete_turn(agent, "Check docs.", lookup="allow_once")
+    worker, parent = transport.requests[-2:]
+    assert b"private details" in worker.content and b"Raw server trace." in worker.content
+    report = dict(result_pairs("anthropic", parent))["job"]["output"]
+    assert "mcp_tool_error" in report and "Unknown page." in report
+    assert "private details" not in report and "Raw server trace." not in report
+
+
+async def test_loading_in_a_task_rearms_mcp_reconnect_without_selecting_for_the_parent(tmp_path: Path) -> None:
+    log = tmp_path / "docs"
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": server(log, "outcomes")}))
+    install(Path(".replux/agents/retry.md"), "name: retry\ndescription: Check again.")
+    transport = RecordingTransport([])
+    async with create_agent(config, transport=transport) as agent:
+        for role in ("general-purpose", "retry"):
+            transport.enqueue(
+                tool_response("anthropic", call(role, "agent", subagent_type=role, prompt="Look up.")),
+                tool_response("anthropic", load("load", "docs/lookup")),
+                tool_response("anthropic", call("lookup", LOOKUP, query="disconnect")),
+                text_response("anthropic", "Disconnected."), text_response("anthropic", "Skipped."),
+            )
+            await complete_turn(agent, "Check docs.", lookup="allow_once")
+            await wait_for_state(agent, "docs", "ready")
+            assert not agent.mcp_servers["docs"].loaded
+    assert sum(r.get("method") == "tools/call" for r in records(log)) == 2

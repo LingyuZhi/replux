@@ -104,7 +104,7 @@ class MCPToolWrapper(RegisteredTool):
     def __init__(
         self, server: str, tool: MCPTool, session: ClientSession, directory: SessionDirectory,
         timeout_seconds: float, redact: Callable[[str], str], *, alias: str, plan_allowed: bool,
-        disconnected: Callable[[], None], response_closed: asyncio.Event | None,
+        disconnected: Callable[[], None], on_load: Callable[[], None], response_closed: asyncio.Event | None,
     ) -> None:
         self.name = f"mcp__{server}__{alias}"
         self.directory = directory
@@ -116,6 +116,7 @@ class MCPToolWrapper(RegisteredTool):
         self._definition = ToolDefinition(self.name, redact(description), tool.input_schema)
         self.session = session
         self.disconnected = disconnected
+        self.on_load = on_load
         self.response_closed = response_closed
         self.timeout_seconds = timeout_seconds
         self.redact = redact
@@ -287,6 +288,7 @@ class LoadMCPTools(Tool[LoadMCPToolsParams]):
                 unavailable.append(selection)
             else:
                 tool.loaded = True
+                tool.on_load()
                 loaded[selection] = tool.name
         if unavailable:
             return error_result("unknown_tool", "Some tools are unavailable.", loaded=loaded, unavailable=unavailable)

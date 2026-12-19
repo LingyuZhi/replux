@@ -19,7 +19,7 @@ from anthropic.types import MessageParam
 import httpx2 as httpx
 from openai.types.responses.response_input_param import ResponseInputItemParam
 
-from replux.agent_definitions import DEFAULT_MAX_STEPS, agent_directories
+from replux.agent_definitions import DEFAULT_MAX_STEPS, agent_directories, agent_selector
 from replux.compaction import compaction_boundary, extract_summary, summary_prompt
 from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
 from replux.context_budget import ContextBudget, message_tokens
@@ -150,6 +150,31 @@ class _Conversation(Generic[ContextItem]):
             if item.skill.name != replacing and item.skill.model != "inherit":
                 return item.skill.model
         return default
+
+    def check_active_conflicts(self, entry: SkillEntry) -> SkillEntry:
+        skill = entry.skill
+        if skill is None:
+            return entry
+        if skill.mode == "inline" and skill.model != "inherit":
+            for name, item in self.skills.items():
+                if name != skill.name and item.skill.model not in ("inherit", skill.model):
+                    return replace(
+                        entry, skill=None,
+                        error=f"model: '{skill.model}' conflicts with '{item.skill.model}' from active Skill '{name}'.",
+                    )
+        if not entry.tools:
+            return entry
+        owners = {
+            spec.name: active.skill.name for active in self.active_chain
+            if active.skill.name != skill.name for spec in active.entry.tools
+        }
+        for spec in entry.tools:
+            if owner := owners.get(spec.name):
+                return replace(
+                    entry, skill=None,
+                    error=f"tool.json: tool '{spec.name}' conflicts with active Skill '{owner}'.",
+                )
+        return entry
 
     def commit(self, seq: int, items: list[ContextItem]) -> None:
         self.starts.append(_StepStart(seq, len(self.messages)))
@@ -395,7 +420,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             agents = AgentTool(agent_directories(root, project_root, self._plugin_roots))
             self._tools.replace(agents)
             self._session_warnings += agents.warnings
-            selectors = frozenset(role.selector for role in agents.roles.values())
+            selectors = frozenset(agent_selector(name) for name in agents.roles)
         self._scanned_skills, self._skill_discovery_warnings = discover_skills(root, project_root)
         self._chat = _Conversation[ContextItem](
             [], self._tools, checker, agent_selectors=selectors,
@@ -678,33 +703,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             discovering_mcp=self._mcp is not None and self._mcp.discovering,
         )
 
-    def _check_active_conflicts(self, entry: SkillEntry, chat: _Conversation[ContextItem]) -> SkillEntry:
-        skill = entry.skill
-        if skill is None:
-            return entry
-        if skill.mode == "inline" and skill.model != "inherit":
-            for name, item in chat.skills.items():
-                if name != skill.name and item.skill.model not in ("inherit", skill.model):
-                    return replace(
-                        entry, skill=None,
-                        error=f"model: '{skill.model}' conflicts with '{item.skill.model}' from active Skill '{name}'.",
-                    )
-        if not entry.tools:
-            return entry
-        owners = {
-            spec.name: active.skill.name for active in chat.active_chain
-            if active.skill.name != skill.name for spec in active.entry.tools
-        }
-        for spec in entry.tools:
-            if owner := owners.get(spec.name):
-                return replace(
-                    entry, skill=None,
-                    error=f"tool.json: tool '{spec.name}' conflicts with active Skill '{owner}'.",
-                )
-        return entry
-
     def _resolve_for_load(self, entry: SkillEntry, *, chat: _Conversation[ContextItem] | None = None) -> SkillEntry:
-        return self._check_active_conflicts(self._reload_entry(entry), chat or self._chat)
+        return (chat or self._chat).check_active_conflicts(self._reload_entry(entry))
 
     def resolve_skill(self, name: str) -> SkillEntry | None:
         entries = self.skills.get(name.casefold())
@@ -1107,8 +1107,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     await events.emit(MCPWaitChanged(False, turn_id=turn_id))
             if skill is not None:
                 # A slash command can arrive before its MCP dependencies are known.
-                checked = self._check_active_conflicts(
-                    check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False), self._chat,
+                checked = self._chat.check_active_conflicts(
+                    check_skill_entry(skill.entry, self._known_tool_names(), discovering_mcp=False),
                 )
                 if checked.manual_error:
                     run.reason = "failed"
@@ -1422,11 +1422,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     for call, outcome in selected:
                         if outcome.log is not None:
                             outcome = batch.finished[call.id].result
-                        if chat.task is not None and call.name.startswith("mcp__") and outcome.status == "success":
-                            run.operations.append(f"{call.name} · success")
-                            continue
                         if operation := fork_operation(
                             call.name, call.arguments, outcome, at_limit=decision == state.budget.max_steps,
+                            subagent=chat.task is not None,
                         ):
                             run.operations.append(operation)
                 pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=decision))
@@ -1662,7 +1660,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> PermissionDecision | ToolResult | None:
         """Return a pending question, an immediate rejection or None to proceed."""
         if prepared.name == AgentTool.name:
-            selector = f"agent({prepared.params['subagent_type']})"
+            selector = agent_selector(prepared.params["subagent_type"])
             limits = state.chat.limits
             if limits is not None and selector not in limits:
                 return error_result("skill_denied", f"The active Skills do not allow {selector}.")
