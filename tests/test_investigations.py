@@ -67,7 +67,7 @@ async def test_investigation_reads_in_a_fresh_context_within_the_parent_allowlis
     assert all(results[key]["status"] == "error" for key in ("hidden", "write", "test", "pretend"))
     assert not Path("out").exists()
     [report] = [e.result for e in events if isinstance(e, ToolFinished) and e.call_id == "inspect"]
-    assert "Confirmed CSV in defaults.txt." in report.output and "read_file" in report.output
+    assert "Confirmed CSV in defaults.txt." in report.output and "read_file" not in report.output
     assert "Confirmed CSV in defaults.txt." in dict(result_pairs(protocol, follow_up))["inspect"]["output"]
     assert b"export=csv" not in follow_up.content
 
@@ -382,7 +382,7 @@ async def test_fork_waits_for_its_investigation_before_returning_to_the_parent()
     install(Path(".replux/skills/check.md"), "name: check\ndescription: Check export.\nmode: fork",
             "Inspect the importer.")
     Path("defaults.txt").write_text("internal details")
-    gate = ControlledSSE(reply_events(text="Confirmed TSV."), gate_after=0)
+    gate = ControlledSSE(reply_events(text="Confirmed TSV. Evidence: defaults.txt."), gate_after=0)
     transport = RecordingTransport([
         tool_response("anthropic", skill_call("fork", "check")), tool_response("anthropic", FACT),
         tool_response("anthropic", read_call("read", "defaults.txt")), text_response("anthropic", "WAIT"),

@@ -1075,7 +1075,11 @@ class RepluxApp(App[None]):
         if selected is None:
             return
         self._dismiss_panel()
-        turns = self._agent.switch_session(None if selected == "new" else selected.meta.id)
+        try:
+            turns = self._agent.switch_session(None if selected == "new" else selected.meta.id)
+        except SessionChanged as error:
+            self.command_warning(str(error))
+            return
         prompt.load_text("")
         await self._show_session(turns)
 

@@ -166,6 +166,14 @@ class AgentNotification(EventLocation):
 
 
 @dataclass(frozen=True)
+class TaskNotification(AgentNotification):
+    """A background report delivered independently of the original Tool Call."""
+
+    task_id: str
+    context: str
+
+
+@dataclass(frozen=True)
 class AgentFailed(EventLocation):
     error: "LLMError"
 

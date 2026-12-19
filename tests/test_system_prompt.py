@@ -65,7 +65,7 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
         "write_file": {"path", "content"},
         "run_command": {"command", "cwd", "purpose", "timeout_seconds", "tail_lines"},
         "compact_context": {"focus"},
-        "agent": {"action", "prompt", "subagent_type", "run_in_background"},
+        "agent": {"action", "prompt", "subagent_type", "run_in_background", "task_ids"},
         "request_user_input": {"questions"},
         "load_skill": {"name", "arguments"},
     }
@@ -86,7 +86,8 @@ async def test_both_protocols_explain_when_to_choose_each_tool_and_keep_its_para
     schema = next(tool["input_schema"] for tool in tools if tool["name"] == "agent")
     assert schema["properties"]["action"]["default"] == "spawn"
     assert schema["properties"]["run_in_background"]["default"] is False
-    assert set(schema["required"]) == {"prompt", "subagent_type"}
+    assert schema["properties"]["action"]["enum"] == ["spawn", "wait"]
+    assert "wait" in delegation and "task_ids" in delegation
     command = descriptions["run_command"]
     assert "work mode" in command and "unchanged" in command
     assert "plan mode" in command and "read-only" in command

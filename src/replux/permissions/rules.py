@@ -353,6 +353,8 @@ class RuleEngine:
                 raise TypeError("run_command requires a string 'command' parameter.")
             return command.strip()
         if tool_name == "agent":
+            if params.get("action") == "wait":
+                return None
             role = params["subagent_type"]
             if not isinstance(role, str):
                 raise TypeError("agent requires a string 'subagent_type' parameter.")

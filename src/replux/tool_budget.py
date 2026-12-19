@@ -7,6 +7,7 @@ from pathlib import Path
 
 from replux.context_budget import message_tokens
 from replux.llm import ContextItem, ProtocolAdapter, ToolCall
+from replux.tasks import TaskReport
 from replux.tools import ToolImage, ToolResult
 from replux.tools.base import IMAGE_INPUT_DISABLED
 from replux.tools.read_file import resume_read
@@ -19,6 +20,13 @@ def _image_paths(result: ToolResult) -> list[str]:
 
 def _save(call: ToolCall, result: ToolResult, session: SessionDirectory, *, image_input: bool) -> ToolResult:
     details = dict(result.details)
+    if isinstance(result, TaskReport):
+        facts = {
+            report.task_id: [*report.operations, *([report.failure] if report.failure else [])]
+            for report in result.reports if report.operations or report.failure
+        }
+        if facts:
+            details["operation_facts"] = facts
     if result.log is not None:
         details["log_path"] = result.log.path
         output = result.output[result.log.preview_start:].removesuffix("\n")

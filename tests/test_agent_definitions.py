@@ -56,7 +56,7 @@ async def test_nearest_definition_owns_the_name_without_changing_the_agent_schem
         await complete_turn(agent, "Delegate the inspection.")
     parent, worker, final = transport.requests
     [tool] = [item for item in json.loads(parent.content)["tools"] if item["name"] == "agent"]
-    assert set(tool["input_schema"]["properties"]) == {"action", "subagent_type", "prompt", "run_in_background"}
+    assert set(tool["input_schema"]["properties"]) == {"action", "subagent_type", "prompt", "run_in_background", "task_ids"}
     catalog = tool["description"]
     assert "report: Local reporter" in catalog and "general-purpose: Project worker" in catalog
     assert "summary: Plugin summary" in catalog and "Plan: Compare options" in catalog

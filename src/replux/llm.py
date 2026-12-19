@@ -380,6 +380,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
 
     _config: ProviderConfig
     _last_input: RequestInput | None = None
+    record_usage: Callable[[RequestUsage], None] | None = None
 
     @property
     def protocol(self) -> str:
@@ -488,6 +489,10 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def user_message(self, user_input: str) -> ContextItem:
         """Return the native context item for one user input."""
 
+    @abstractmethod
+    def task_notification(self, context: str) -> ContextItem:
+        """Insert a separate application event between decisions."""
+
     def stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None = None, purpose: Literal["decision", "summary"] = "decision",
@@ -579,6 +584,10 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
 
     def user_message(self, user_input: str) -> MessageParam:
         return {"role": "user", "content": user_input}
+
+    def task_notification(self, context: str) -> MessageParam:
+        # Anthropic uses the user role for application context, including Mode Reminders.
+        return {"role": "user", "content": context}
 
     def _definitions(self, tools: Sequence[ToolDefinition]) -> list[ToolParam]:
         return [
@@ -699,9 +708,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             cache_read = cached
                         if (created := getattr(usage, "cache_creation_input_tokens", None)) is not None:
                             cache_creation = created
+                        if (reported := getattr(usage, "cost", None)) is not None:
+                            cost = reported
                         if purpose in _SUMMARY_REQUESTS:
-                            if (reported := getattr(usage, "cost", None)) is not None:
-                                cost = reported
                             yield RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
                         elif cached is not None or created is not None:
                             yield StepCacheUsage(cache_read, cache_creation)
@@ -753,6 +762,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
+        finally:
+            if self.record_usage is not None:
+                self.record_usage(RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost))
 
     def _tool_content(self, result: ToolResult) -> str | list[ResultContent]:
         content = result.model_content(image_input=self.image_input)
@@ -797,6 +809,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
     def user_message(self, user_input: str) -> ResponseInputItemParam:
         return {"role": "user", "content": user_input}
 
+    def task_notification(self, context: str) -> ResponseInputItemParam:
+        return {"role": "developer", "content": context}
+
     def after_prefix_change(self, context: list[ResponseInputItemParam]) -> list[ResponseInputItemParam]:
         return [item for item in context if item.get("type") != "reasoning"]
 
@@ -825,6 +840,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
             effort = "none"
+        counters = RequestUsage()
         try:
             arguments: dict[int, _ToolArguments] = {}
             final: Response | None = None
@@ -847,11 +863,12 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                         details = getattr(usage, "input_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         created = getattr(details, "cache_write_tokens", None)
+                        counters = RequestUsage(
+                            getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
+                            cached, created, getattr(usage, "cost", None),
+                        )
                         if purpose in _SUMMARY_REQUESTS:
-                            yield RequestUsage(
-                                getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
-                                cached, created, getattr(usage, "cost", None),
-                            )
+                            yield counters
                         elif event.type == "response.completed" and (cached is not None or created is not None):
                             yield StepCacheUsage(cached, created)
                     if event.type in {"response.output_text.delta", "response.refusal.delta"}:
@@ -922,6 +939,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         except (openai.APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking_effort is not None) from error
+        finally:
+            if self.record_usage is not None:
+                self.record_usage(counters)
 
     def _tool_content(self, result: ToolResult) -> str | ResponseFunctionCallOutputItemListParam:
         content = result.model_content(image_input=self.image_input)

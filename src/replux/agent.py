@@ -28,7 +28,8 @@ from replux.event_stream import TurnEvents
 from replux.events import (
     AgentEvent, AgentFailed, CompactionFinished, CompactionSource, CompactionStarted, CompactionUsage,
     MCPWaitChanged, PermissionRequested, PlanCompleted, PlanDelta, ReplyCompleted, RequestUsage, StepCacheUsage,
-    TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason, UserInputRequested, UserMessageAccepted,
+    TaskNotification, TextDelta, ThinkingDelta, ToolFinished, ToolStarted, TurnFinished, TurnReason, UserInputRequested,
+    UserMessageAccepted,
 )
 from replux.instructions import load_instructions
 from replux.llm import (
@@ -42,9 +43,10 @@ from replux.permissions import (
     validate_permission_resolution,
 )
 from replux.permissions.classifier import AutoClassifier
+from replux.tasks import AgentResult, TaskManager, TaskReport
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
-from replux.tools.agent import AgentTask, AgentTool
+from replux.tools.agent import AgentTask, AgentTool, AgentWait
 from replux.tools.base import READ_ONLY_SCOPES, RegisteredTool, ToolScope, error_result
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
@@ -307,6 +309,7 @@ class _Run(Generic[ContextItem]):
     committed: bool = False
     reply: ModelResponse[ContextItem] | None = None
     operations: list[str] = field(default_factory=list)
+    last_reads: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -398,9 +401,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._memory_updates: MemoryUpdates[ContextItem] | None = None
         self.switch_session()
 
+    def _require_finished_tasks(self) -> None:
+        if self._active_stream is not None and self.tasks.active:
+            raise SessionChanged("Wait for background tasks to finish before switching sessions.")
+
     def switch_session(self, session_id: str | None = None) -> list[SavedTurn]:
         """Start in Work Mode and return the Transcript for the selected Conversation."""
         self._require_idle("Wait for the active Turn to finish before switching sessions.")
+        self._require_finished_tasks()
         adapter = self._base_adapter
         root = self._root
         if callable(self._permission_source):
@@ -413,6 +421,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if self._memory_updates is not None and self.session.path != session.path:
             self._memory_updates.pending.put_nowait(self.session)
         self.session = session
+        self.tasks = TaskManager(self.cancel)
         self._adapter = adapter
         instructions, self._session_warnings = load_instructions(root, project_root)
         selectors: frozenset[str] = frozenset()
@@ -507,6 +516,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         self._chat.messages.extend(request)
                     continue
                 items = [adapter.user_message(step.feedback)] if step.feedback else []
+                items.extend(adapter.task_notification(notice) for notice in step.notifications)
                 if index == 0:
                     if step.review_context is not None:
                         items.append(adapter.user_message(step.review_context))
@@ -538,6 +548,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             raise RuntimeError(busy_message)
         if self._active_stream is not None:
             self._active_stream.raise_if_failed()
+            self.tasks.raise_if_failed()
 
     @property
     def mode(self) -> AgentMode:
@@ -552,6 +563,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Wait for the active Turn or compaction before implementing the plan.")
         if plan is not self._pending_plan:
             raise SessionChanged("This plan is no longer available for review.")
+        if new_session:
+            self._require_finished_tasks()
         # A review also expires if another window has changed the source Conversation.
         self._pending_plan = None
         self._refresh_session()
@@ -1129,7 +1142,12 @@ class Agent(LLMClient, Generic[ContextItem]):
         except asyncio.CancelledError:
             if run.reason not in {"completed", "failed"}:
                 run.reason = "cancelled"
+        except Exception:
+            await self.tasks.cancel()
+            raise
         finally:
+            if run.reason == "cancelled" or events.cancel_requested:
+                await self.tasks.cancel(turn_id)
             self._chat.skills = {
                 name: item for name, item in self._chat.skills.items() if item.skill.scope == "session"
             }
@@ -1316,10 +1334,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         scope: ToolScope,
         parent: _LoopState[ContextItem],
         parent_step: int,
-    ) -> ToolResult:
+    ) -> AgentResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
+        started = time.monotonic()
         model = parent.adapter.model if task.role.model == "inherit" else task.role.model
         child_adapter = parent.adapter.for_model(model)
+        usage: list[RequestUsage] = []
+        child_adapter.record_usage = usage.append
         tools = parent.chat.tools.fork(TASK_TOOLS)
         child_chat = _Conversation[ContextItem](
             self._prefix.copy(), tools, parent.chat.permissions.fork(session=tools.session),
@@ -1343,7 +1364,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         restriction = " This task is read-only. Do not run tests or change files." if task.role.read_only else ""
         reminder = (
             f"<system-reminder>{scope.title()} Mode is active. You are the {task.role.name} subagent.{restriction}\n"
-            f"{task.role.instructions}\nReturn a concise report to your parent. Do not delegate, "
+            f"{task.role.instructions}\nReturn a concise Markdown report. Include findings with evidence, changes, "
+            "verification and remaining work as applicable. Explain any blocked work. Do not delegate, "
             "ask the user questions or submit a formal Plan.</system-reminder>"
         )
         messages = [child_adapter.user_message(reminder), child_adapter.user_message(task.prompt)]
@@ -1356,10 +1378,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                 child_state, run, "investigation" if task.role.read_only else scope, None,
                 user_input=task.prompt, initial_messages=messages,
             )
-        result = self._child_result(f"{task.role.name} · {task.task_id}", run)
-        return replace(
-            result, error_code="agent_failed" if run.reason == "failed" else result.error_code,
-            details={"task_id": task.task_id, "agent_type": task.role.name, "status": run.reason},
+        if run.reason != "completed":
+            run.operations.extend(run.last_reads)
+        return AgentResult(
+            task.task_id, task.role.name, run.reason, run.reply.text if run.reply else "", run.failure,
+            operations=tuple(run.operations), steps=child_state.budget.step,
+            duration_ms=round((time.monotonic() - started) * 1000), usage=tuple(usage),
         )
 
     async def _run_steps(
@@ -1394,6 +1418,26 @@ class Agent(LLMClient, Generic[ContextItem]):
                 next_input.messages.insert(0, adapter.user_message(await self._review_context(state)))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
+            notices: list[TaskNotification] = []
+
+            def collect_notifications() -> bool:
+                if archive is None:
+                    return False
+                included = {notice.task_id for notice in notices}
+                tasks = [task for task in self.tasks.pending if task.request.task_id not in included]
+                if not tasks:
+                    return False
+                # Use the same preview limits and result files as a batch, without replaying any Tool Call.
+                previews = budget_tool_results(adapter, chat.messages, [
+                    (ToolCall(task.request.task_id, "task-notification", ""), TaskReport.deliver((task.result,)))
+                    for task in tasks
+                ], state.session, adapter.context_window)
+                pending_entries.extend(result_index_entries(previews, turn_id=turn_id, step=turn.archive_step + 1))
+                for task, (_, preview) in zip(tasks, previews, strict=True):
+                    notice = task.notification(preview)
+                    next_input.messages.insert(len(notices), adapter.task_notification(notice.context))
+                    notices.append(notice)
+                return True
 
             def commit_steps() -> None:
                 state.session.append_results(pending_entries)
@@ -1419,6 +1463,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         call.id: result for call, result in selected if result is not batch.finished[call.id].result
                     })
                 else:
+                    run.last_reads.clear()
                     for call, outcome in selected:
                         if outcome.log is not None:
                             outcome = batch.finished[call.id].result
@@ -1426,7 +1471,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                             call.name, call.arguments, outcome, at_limit=decision == state.budget.max_steps,
                             subagent=chat.task is not None,
                         ):
-                            run.operations.append(operation)
+                            if chat.task and outcome.status == "success" and call.name in {
+                                "read_file", "search_content", "find_files",
+                            }:
+                                # Only an interrupted investigation needs the last locations it inspected.
+                                run.last_reads.append(operation)
+                            else:
+                                run.operations.append(operation)
                 pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=decision))
                 return adapter.tool_results(selected)
 
@@ -1434,6 +1485,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 response: ModelResponse[ContextItem] | None = None
                 reply_or_plan_started = False
                 try:
+                    collect_notifications()
                     payload, chat.budget = self._step_input(next_input, chat=chat, adapter=adapter)
                     source: CompactionSource | None = None
                     if chat.resuming and chat.budget.input_tokens >= chat.budget.context_window:
@@ -1457,7 +1509,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 if state.share_turn_events:
                                     await stream.emit(replace(progress, step=step or None))
                         model_focus = ""
-                        if chat.budget is None:
+                        if collect_notifications() or chat.budget is None:
                             payload, chat.budget = self._step_input(next_input, chat=chat, adapter=adapter)
                     if chat.budget.input_tokens >= chat.budget.context_window:
                         if source == "recovery":
@@ -1477,6 +1529,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     step = reserved
                     if archive is not None:
                         turn.archive_step += 1
+                        for notice in notices:
+                            await stream.emit(replace(notice, turn_id=turn_id, step=step))
                     thinking.clear()
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
@@ -1546,7 +1600,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                 seq = step if archive is None else archive.reply(
                     turn_id, turn.archive_step, response.text, "".join(thinking), response.context_items,
                     chat.budget.feedback, response.tool_calls, groups, plan_drafts=drafts,
+                    notifications=tuple(notice.context for notice in notices),
                 )
+                self.tasks.delivered(notices)
+                notices.clear()
                 drafts.clear()
                 next_input.steps.append((seq, current))
                 if not response.tool_calls:
@@ -1659,7 +1716,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         self, prepared: PreparedToolCall, owner: asyncio.Task[object], state: _LoopState[ContextItem],
     ) -> PermissionDecision | ToolResult | None:
         """Return a pending question, an immediate rejection or None to proceed."""
-        if prepared.name == AgentTool.name:
+        spawning = prepared.name == AgentTool.name and prepared.params["action"] == "spawn"
+        if spawning:
             selector = agent_selector(prepared.params["subagent_type"])
             limits = state.chat.limits
             if limits is not None and selector not in limits:
@@ -1679,6 +1737,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         if decision.effect == "deny":
             return self._permission_denied(decision.layer, decision.reason, decision.reason)
         if decision.effect == "ask":
+            if spawning and (error := self.tasks.capacity_error()):
+                return error
+            if state.chat.task is not None and state.chat.task.background:
+                return self._permission_denied("background", "Background tasks cannot ask for approval.", decision.reason)
             return decision
         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
 
@@ -1772,7 +1834,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             if parallel:
                 while end < len(calls) and parallel_read(calls[end]):
                     end += 1
-            groups.append(ExecutionGroup(end, MAX_PARALLEL_READS if parallel else 1))
+            delegations = sum(call.name == AgentTool.name for call in calls[offset:end])
+            groups.append(ExecutionGroup(end, MAX_PARALLEL_READS + delegations if parallel else 1))
             offset = end
         return tuple(groups)
 
@@ -1953,15 +2016,23 @@ class Agent(LLMClient, Generic[ContextItem]):
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(state, next_input, result)
+                    elif isinstance(result, AgentWait):
+                        result = await self.tasks.wait(result.task_ids)
                     elif isinstance(result, AgentTask):
-                        if result.role.read_only and interview is not None:
-                            question_task = asyncio.create_task(
-                                self._ask_independent(state, scope, calls[offset:end], interview)
-                            )
-                            question_task.add_done_callback(lambda _: ready.set())
-                            running.add(question_task)
-                            interview = None
-                        result = await self._run_to_completion(result, scope=scope, parent=state, parent_step=step)
+                        request = result
+
+                        async def delegate() -> AgentResult:
+                            nonlocal interview
+                            if request.role.read_only and not request.background and interview is not None:
+                                question_task = asyncio.create_task(
+                                    self._ask_independent(state, scope, calls[offset:end], interview)
+                                )
+                                question_task.add_done_callback(lambda _: ready.set())
+                                running.add(question_task)
+                                interview = None
+                            return await self._run_to_completion(request, scope=scope, parent=state, parent_step=step)
+
+                        result = await self.tasks.spawn(request, turn.id, call.id, delegate)
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started
@@ -1982,12 +2053,19 @@ class Agent(LLMClient, Generic[ContextItem]):
             end = group.end
             next_call = offset
             running: set[asyncio.Task[None]] = set()
+            reads: set[asyncio.Task[None]] = set()
             try:
                 while running or next_call < end:
-                    while next_call < end and len(running) < group.limit:
+                    while next_call < end:
+                        # Delegation has its own admission limit. Never queue a fifth worker behind four reads.
+                        is_agent = calls[next_call].name == AgentTool.name
+                        if not is_agent and len(reads) >= MAX_PARALLEL_READS:
+                            break
                         task = asyncio.create_task(run(calls[next_call]))
                         task.add_done_callback(lambda _: ready.set())
                         running.add(task)
+                        if not is_agent:
+                            reads.add(task)
                         next_call += 1
                     await ready.wait()
                     ready.clear()
@@ -1995,6 +2073,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     for task in done:
                         task.result()
                     running.difference_update(done)
+                    reads.difference_update(done)
                     while pending:
                         yield pending.popleft()
             finally:
@@ -2039,6 +2118,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if self._mcp is not None:
                 cleanup.push_async_callback(self._mcp.aclose)
             cleanup.callback(self.session.release_turn)
+            cleanup.push_async_callback(self.tasks.cancel)
             for stream in tuple(self._streams):
                 cleanup.push_async_callback(stream.aclose)
             if self._memory_updates is not None:
