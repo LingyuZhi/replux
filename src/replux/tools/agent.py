@@ -15,8 +15,8 @@ from replux.tools.base import PreparedToolCall, Tool, ToolParams, ToolResult, To
 
 class AgentParams(ToolParams):
     action: Literal["spawn", "wait"] = "spawn"
-    subagent_type: str | None = Field(default=None, pattern=r"\S")
-    prompt: str | None = Field(default=None, pattern=r"\S", description="Goal, context, scope and deliverable.")
+    subagent_type: str = Field(default_factory=str, pattern=r"\S")
+    prompt: str = Field(default_factory=str, pattern=r"\S")
     run_in_background: bool = False
     task_ids: list[Annotated[str, Field(pattern=r"\S")]] = Field(default_factory=list, min_length=1)
 
@@ -25,7 +25,7 @@ class AgentParams(ToolParams):
         if self.action == "wait":
             if not self.task_ids or self.model_fields_set - {"action", "task_ids"}:
                 raise ValueError("Use wait with only task_ids, a nonempty list of Task IDs.")
-        elif self.subagent_type is None or self.prompt is None or self.task_ids:
+        elif not self.subagent_type or not self.prompt or self.task_ids:
             raise ValueError("Use spawn with subagent_type and prompt. Only wait accepts task_ids.")
         return self
 
@@ -55,12 +55,10 @@ class AgentTool(Tool[AgentParams]):
     def describe(self, limits: set[str] | None = None) -> str:
         roles = (role for role in self.roles.values() if limits is None or agent_selector(role.name) in limits)
         return (
-            "Follow explicit instructions requiring or forbidding delegation. Handle simple reads and local edits directly. "
-            "Spawn with subagent_type and prompt in a fresh context. Batch independent read-only tasks. "
-            "Run up to four tasks at once. For read-only work, run_in_background returns an ID immediately. "
-            "Wait with task_ids for all listed tasks and any undelivered reports. "
-            "Start research before interviews. Ask independent questions via request_user_input alone each round. "
-            "Decide after evidence and answers arrive.\n"
+            "Honor explicit instructions requiring or forbidding delegation. Do simple reads and local edits directly. "
+            "Spawn in a fresh context with subagent_type and prompt (goal, scope, deliverable). Four active tasks max. "
+            "For read-only tasks, batch calls or use run_in_background for IDs. Wait with task_ids for undelivered reports. "
+            "Research first. Ask independent questions via request_user_input alone each round. Await evidence and answers.\n"
             + "\n".join(f"- {role.name}: {role.description}" for role in roles)
         )
 
@@ -89,7 +87,6 @@ class AgentTool(Tool[AgentParams]):
     async def execute(self, params: AgentParams) -> AgentTask | AgentWait:
         if params.action == "wait":
             return AgentWait("success", "Wait requested.", task_ids=tuple(dict.fromkeys(params.task_ids)))
-        assert params.subagent_type is not None and params.prompt is not None
         return AgentTask(
             "success", "Task requested.", task_id=f"task_{secrets.token_hex(6)}",
             role=self.roles[params.subagent_type], prompt=params.prompt, background=params.run_in_background,
