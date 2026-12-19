@@ -12,6 +12,7 @@ from replux.tools.base import PlanVerification, ToolCategory
 
 if TYPE_CHECKING:
     from replux.permissions.classifier import AutoClassifier
+    from replux.tools.session import SessionDirectory
 
 
 class PermissionChecker:
@@ -25,6 +26,14 @@ class PermissionChecker:
         self._dangerous = DangerousCommandDetector()
         self._sandbox = sandbox if sandbox is not None else PathSandbox(Path.cwd())
         self._rules = rules if rules is not None else RuleEngine(self._sandbox.root)
+
+    @property
+    def rules_version(self) -> tuple[int, int]:
+        return self._rules.version
+
+    def fork(self, *, session: "SessionDirectory | None" = None) -> "PermissionChecker":
+        """Create an isolated checker sharing persistent rules but not session approvals."""
+        return PermissionChecker(self._sandbox.fork(session=session), self._rules.fork())
 
     def allow_session(self, rule: str) -> None:
         """Record an exact allow rule in the in-memory session layer."""

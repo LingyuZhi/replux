@@ -102,7 +102,7 @@ async def test_grill_me_loads_grilling_and_preserves_the_draft_and_pending_choic
     assert b'Work the tree' in dispatch.content and b'Work the tree' in asking.content
     assert b'Work the tree' not in child.content and b'consumer.py:1 requires TSV.' not in asking.content
     assert {tool["name"] for tool in json.loads(child.content)["tools"]} == {
-        "read_file", "find_files", "search_content", "run_command",
+        "read_file", "find_files", "search_content", "run_command", "compact_context",
     }
     assert 'assert fmt == "tsv"' in dict(result_pairs(protocol, read))["read"]["output"]
     assert_tool_pairs(protocol, decision, ["automatic", "load", "list", "fact", "audience"])

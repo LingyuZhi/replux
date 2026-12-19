@@ -23,7 +23,7 @@ from replux.prompt import mode_reminder
 from replux.skills import ActivateSkill
 
 
-EXPECTED_STEP_LIMIT = 60
+EXPECTED_STEP_LIMIT = 100
 EXPECTED_PLAN_TOOLS = frozenset({
     "read_file", "find_files", "search_content", "run_command", "compact_context", "request_user_input",
     "request_plan_approval", "load_skill", "investigate",

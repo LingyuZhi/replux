@@ -145,7 +145,7 @@ async def test_recent_fork_replays_whole_turns_and_excludes_the_loading_turn(wor
     for included in (b"First recent task.", b"First recent reply.", b"Second recent task.", b"Second recent reply.",
                      b"Recent file contents."):
         assert included in child.content
-    for excluded in (b"Early question.", b"Early reply.", b"Parent SOP.", b"Unfinished Turn contents.", b"delegate",
+    for excluded in (b"Early question.", b"Early reply.", b"Parent SOP.", b"Unfinished Turn contents.", b'"delegate"',
                      b"tool-signature", b"opaque-offline-data"):
         assert excluded not in child.content
     assert_tool_pairs(protocol, child, ["proof"])

@@ -62,6 +62,15 @@ class PathSandbox:
     def writable_roots(self) -> tuple[Path, ...]:
         return self._writable_roots
 
+    def fork(self, *, session: SessionDirectory | None = None) -> "PathSandbox":
+        """Share configured roots while isolating temporary read-only roots and result indexes."""
+        clone = PathSandbox.__new__(PathSandbox)
+        clone._root = self._root
+        clone._writable_roots = self._writable_roots
+        clone._session = self._session if session is None else session
+        clone._extra_read_only_roots = ()
+        return clone
+
     def set_read_only_roots(self, roots: Sequence[Path | str]) -> None:
         """Replace temporary read-only directories such as active Skill packages."""
         if isinstance(roots, (str, bytes, Path)):

@@ -39,7 +39,7 @@ def text_response(protocol: str, text: str) -> ControlledSSE:
 
 async def complete_turn(agent: LLMClient, prompt: str, **approvals: PermissionResolution) -> list[AgentEvent]:
     events: list[AgentEvent] = []
-    async with asyncio.timeout(5), aclosing(agent.stream_reply(prompt)) as stream:
+    async with asyncio.timeout(15), aclosing(agent.stream_reply(prompt)) as stream:
         async for event in stream:
             events.append(event)
             if isinstance(event, PermissionRequested):

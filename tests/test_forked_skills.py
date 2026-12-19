@@ -311,14 +311,14 @@ async def test_history_summary_reports_usage_without_spending_the_last_decision(
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         events = await complete_turn(agent, "Investigate.")
     assert [e for e in events if isinstance(e, CompactionUsage)] == [
-        CompactionUsage(137, 5, 12, 7, 0.25, turn_id=1, step=58, skill="brief"),
+        CompactionUsage(137, 5, 12, 7, 0.25, turn_id=1, step=EXPECTED_STEP_LIMIT - 2, skill="brief"),
     ]
     assert not any(isinstance(e, CompactionFinished) for e in events)
-    assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, 61))
-    assert events[-1] == TurnFinished("completed", turn_id=1, step=60)
+    assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, EXPECTED_STEP_LIMIT + 1))
+    assert events[-1] == TurnFinished("completed", turn_id=1, step=EXPECTED_STEP_LIMIT)
     assert len(transport.requests) == EXPECTED_STEP_LIMIT + 1
     summary_request, child, final = transport.requests[-3:]
-    assert len(result_pairs(protocol, summary_request)) == 57
+    assert len(result_pairs(protocol, summary_request)) == EXPECTED_STEP_LIMIT - 3
     assert b"Separate background." in child.content and b"Separate background." not in final.content
     assert b"Child conclusion." in final.content
 
@@ -355,7 +355,7 @@ async def test_shared_last_step_counts_decisions_but_not_child_summary_or_classi
             events = [e async for e in agent.stream_reply("Inspect and print a receipt.")]
         reason: TurnReason = "step_limit" if ending == "limit" else "completed"
         assert events[-1] == TurnFinished(reason, turn_id=1, step=EXPECTED_STEP_LIMIT)
-        assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, 61))
+        assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, EXPECTED_STEP_LIMIT + 1))
         assert [e.step for e in events if isinstance(e, CompactionUsage)] == [3]
         assert [e.reason for e in events if isinstance(e, CompactionFinished)] == ["completed"]
         assert len(transport.requests) == EXPECTED_STEP_LIMIT + (1 if proposal else 2)
@@ -364,7 +364,7 @@ async def test_shared_last_step_counts_decisions_but_not_child_summary_or_classi
         )
         if proposal:
             assert agent.pending_plan and agent.pending_plan.text == PLAN
-            assert [e.step for e in events if isinstance(e, PlanCompleted)] == [60]
+            assert [e.step for e in events if isinstance(e, PlanCompleted)] == [EXPECTED_STEP_LIMIT]
             tools = {t["name"] for t in json.loads(transport.requests[-1].content)["tools"]}
             assert "write_file" not in tools and "request_plan_approval" in tools
             assert b"Plan Mode is active" in transport.requests[-1].content
@@ -398,7 +398,7 @@ async def test_manual_fork_at_the_limit_retains_the_last_tool_outcome_without_re
         entry = agent.resolve_skill("inspect")
         assert entry is not None
         events = [e async for e in agent.stream_reply("/inspect", skill=ActivateSkill(entry, ""))]
-        assert events[-1] == TurnFinished("step_limit", turn_id=1, step=60)
+        assert events[-1] == TurnFinished("step_limit", turn_id=1, step=EXPECTED_STEP_LIMIT)
         assert len(transport.requests) == EXPECTED_STEP_LIMIT
         [turn] = agent.switch_session(agent.session.meta.id)
         assert not turn.damaged and turn.reason == "step_limit" and turn.committed

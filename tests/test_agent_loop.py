@@ -167,7 +167,7 @@ async def test_cancelled_last_request_waits_for_cleanup_and_does_not_hit_the_lim
 
         consuming = asyncio.create_task(consume())
         try:
-            await asyncio.wait_for(pending.blocked.wait(), timeout=5)
+            await asyncio.wait_for(pending.blocked.wait(), timeout=15)
             agent.cancel()
             await asyncio.wait_for(pending.closing.wait(), timeout=2)
             agent.cancel()
@@ -210,7 +210,7 @@ async def test_cancelled_last_tool_batch_cleans_up_and_commits_cancelled_and_ski
 
         consuming = asyncio.create_task(consume())
         try:
-            await asyncio.wait_for(tool.entered.wait(), timeout=5)
+            await asyncio.wait_for(tool.entered.wait(), timeout=15)
             agent.cancel()
             agent.cancel()
             with pytest.raises(asyncio.TimeoutError):

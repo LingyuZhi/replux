@@ -324,11 +324,11 @@ async def test_the_last_batch_finishes_without_a_model_or_auto_summary(
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         await complete_turn(agent, "Explore.")
         events = [e async for e in agent.stream_reply("Check the notes.")]
-        assert events[-1] == TurnFinished("step_limit", turn_id=2, step=60)
-        assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, 61))
+        assert events[-1] == TurnFinished("step_limit", turn_id=2, step=EXPECTED_STEP_LIMIT)
+        assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, EXPECTED_STEP_LIMIT + 1))
         assert [e.step for e in events if isinstance(e, CompactionUsage)] == [1]
         assert [e.source for e in events if isinstance(e, CompactionFinished)] == ["model"]
-        assert len(transport.requests) == 62
+        assert len(transport.requests) == EXPECTED_STEP_LIMIT + 2
         transport.enqueue(text_response(protocol, RESPONSE), text_response(protocol, "Done."))
         following = await complete_turn(agent, "Continue.")
         assert [e.source for e in following if isinstance(e, CompactionFinished)] == ["auto"]

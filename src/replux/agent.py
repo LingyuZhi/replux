@@ -49,6 +49,7 @@ from replux.tools.investigate import InvestigateTool, Investigation
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
 from replux.tools.request_plan_approval import PlanSubmission, RequestPlanApprovalTool
 from replux.tools.request_user_input import RequestUserInputTool, UserInput
+from replux.tools.session import SessionDirectory
 from replux.tools.skill_tool import SkillScriptTool
 from replux.prompt import APIPayload, assembleAPIPayload, mode_reminder
 from replux.session_history import ExecutionGroup, SavedCompaction, SavedStep
@@ -62,7 +63,7 @@ if TYPE_CHECKING:
     from replux.mcp_client import MCPManager, MCPServerStatus
 
 
-MAX_STEPS = 60
+MAX_STEPS = 100
 MAX_PARALLEL_READS = 4
 NO_OLDER_STEPS = "No older Steps to compact."
 COMPACTION_PAUSED = "Auto-Compact and model-initiated compaction are paused. Use /compact to try again."
@@ -107,6 +108,10 @@ class _Conversation(Generic[ContextItem]):
     resuming: bool = False
     resume_reminder: str | None = None
     budget: ContextBudget | None = None
+
+    @property
+    def compaction_paused(self) -> bool:
+        return self.compaction_failures >= 3
 
     @property
     def active_chain(self) -> tuple[ActivateSkill, ...]:
@@ -155,24 +160,84 @@ class _Conversation(Generic[ContextItem]):
 
 
 @dataclass
+class _StepBudget:
+    """Decision Step budget for one Turn or one independent subagent."""
+
+    max_steps: int
+    step: int = 0
+
+    def take(self) -> int | None:
+        """Reserve one decision Step without yielding to another coroutine."""
+        if self.step >= self.max_steps:
+            return None
+        self.step += 1
+        return self.step
+
+
+@dataclass
 class _Turn(Generic[ContextItem]):
-    """One decision counter and one event consumer across the entire call chain."""
+    """One decision counter and one event consumer across the main call chain."""
 
     id: int
     user_input: str
     classifier: AutoClassifier
     events: TurnEvents
-    step: int = 0
+    budget: _StepBudget = field(default_factory=lambda: _StepBudget(MAX_STEPS))
     # The archive numbers only the main Conversation's decisions and direct Skill deliveries.
     archive_step: int = 0
     delivery: tuple[ModelResponse[ContextItem], ToolFinished] | None = None
 
+    @property
+    def step(self) -> int:
+        return self.budget.step
+
+
+@dataclass(frozen=True)
+class _CompactionTarget(Generic[ContextItem]):
+    """Conversation, adapter, and result store owned by one compaction run."""
+
+    chat: _Conversation[ContextItem]
+    adapter: ProtocolAdapter[ContextItem]
+    session: SessionDirectory
+    is_main: bool
+
+
+@dataclass
+class _LoopState(Generic[ContextItem]):
+    """Execution state for one Agent Loop: main Turn, Fork Skill, or RunToCompletion subagent."""
+
+    turn: _Turn[ContextItem]
+    chat: _Conversation[ContextItem]
+    adapter: ProtocolAdapter[ContextItem]
+    budget: _StepBudget
+    permissions: PermissionChecker
+    session: SessionDirectory
+    classifier: AutoClassifier
+    archive: Session | None = None
+    stream_output: bool = True
+    share_turn_events: bool = True
+    parent_step: int | None = None
+
+    @property
+    def is_main(self) -> bool:
+        return self.archive is not None
+
+    @property
+    def compaction_target(self) -> _CompactionTarget[ContextItem]:
+        return _CompactionTarget(self.chat, self.adapter, self.session, self.is_main)
+
+    def is_cancelling(self, owner: asyncio.Task[object]) -> bool:
+        current = asyncio.current_task()
+        return (
+            owner.cancelling() > 0
+            or (current is not None and current.cancelling() > 0)
+            or self.turn.events.cancel_requested
+        )
+
     def take_step(self) -> int | None:
-        """Reserve a decision without yielding to another branch of this Turn."""
-        if self.step >= MAX_STEPS or self.events.cancel_requested:
-            return None
-        self.step += 1
-        return self.step
+        if self.turn.events.cancel_requested:
+            raise asyncio.CancelledError
+        return self.budget.take()
 
 
 @dataclass
@@ -234,7 +299,7 @@ class _Interview(Generic[ContextItem]):
 class Agent(LLMClient, Generic[ContextItem]):
     """Own one Conversation Context, its mode, and its active Turn or compaction.
 
-    Each Turn runs in its own task, for up to 60 model requests including its final text response.
+    Each Turn runs in its own task, for up to 100 model requests including its final text response.
     """
 
     def __init__(
@@ -270,7 +335,6 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._root = root
         self._hitl_lock = asyncio.Lock()
         self._pending_permissions: dict[str, _PendingPermission] = {}
-        self._rules_version = 0
         self._memory_updates: MemoryUpdates[ContextItem] | None = None
         self._registered_skill_tools: dict[str, SkillScriptTool] = {}
         self.switch_session()
@@ -392,9 +456,15 @@ class Agent(LLMClient, Generic[ContextItem]):
             if turn.reason == "completed" and not turn.damaged:
                 self._chat.complete_turn()
 
-    def _summary_prefix(self, summary: str) -> list[ContextItem]:
-        boundary = compaction_boundary(self._tools.session.result_index)
-        return [*self._prefix, self._adapter.user_message(summary), self._adapter.user_message(boundary)]
+    def _main_compaction_target(self) -> _CompactionTarget[ContextItem]:
+        return _CompactionTarget(self._chat, self._adapter, self._tools.session, not self._chat.chain)
+
+    def _summary_prefix(
+        self, summary: str, target: _CompactionTarget[ContextItem] | None = None,
+    ) -> list[ContextItem]:
+        active = target or self._main_compaction_target()
+        boundary = compaction_boundary(active.session.result_index)
+        return [*self._prefix, active.adapter.user_message(summary), active.adapter.user_message(boundary)]
 
     def _require_idle(self, busy_message: str) -> None:
         if self._closed:
@@ -670,19 +740,18 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._compact_focus = focus
         return True
 
-    @property
-    def _compaction_paused(self) -> bool:
-        return self._chat.compaction_failures >= 3
-
-    def _recent_steps(self, source: CompactionSource) -> deque[list[ContextItem]]:
+    def _recent_steps(
+        self, target: _CompactionTarget[ContextItem], source: CompactionSource,
+    ) -> deque[list[ContextItem]]:
         """Return the retained suffix, or an empty deque when there is no older prefix."""
-        if len(self._chat.starts) <= 1 or (source != "recovery" and len(self._chat.starts) <= self._chat.retained):
+        chat, adapter = target.chat, target.adapter
+        if len(chat.starts) <= 1 or (source != "recovery" and len(chat.starts) <= chat.retained):
             return deque()
-        remaining = min(self._adapter.context_window // 5, 20_000)
+        remaining = min(adapter.context_window // 5, 20_000)
         recent: deque[list[ContextItem]] = deque()
-        end = len(self._chat.messages)
-        for start in reversed(self._chat.starts):
-            step = self._adapter.after_prefix_change(self._chat.messages[start.offset:end])
+        end = len(chat.messages)
+        for start in reversed(chat.starts):
+            step = adapter.after_prefix_change(chat.messages[start.offset:end])
             remaining -= sum(message_tokens(item) for item in step)
             if remaining < 0 and recent:
                 return recent
@@ -692,9 +761,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         return deque() if source == "auto" else deque([recent[-1]])
 
     def _apply_summary(
-        self, response: ModelResponse[ContextItem], recent: deque[list[ContextItem]], before: ContextBudget,
-        pending: _PendingInput[ContextItem], request: _PinnedMessages[ContextItem] | None, started: CompactionStarted,
+        self, target: _CompactionTarget[ContextItem], response: ModelResponse[ContextItem],
+        recent: deque[list[ContextItem]], before: ContextBudget, pending: _PendingInput[ContextItem],
+        request: _PinnedMessages[ContextItem] | None, started: CompactionStarted,
     ) -> CompactionFinished:
+        chat, adapter = target.chat, target.adapter
         if response.tool_calls:
             return CompactionFinished("failed", "The summary contained a tool call.")
         summary = extract_summary(
@@ -702,41 +773,44 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         if summary is None:
             return CompactionFinished("failed", "Expected a complete nine-section summary.")
-        covered = self._chat.starts[-len(recent) - 1].seq
-        candidate = self._summary_prefix(summary)
-        if self._chat.pinned_plan is not None and self._chat.pinned_plan.seq <= covered:
-            candidate.extend(self._chat.pinned_plan.items)
+        covered = chat.starts[-len(recent) - 1].seq
+        candidate = self._summary_prefix(summary, target)
+        if chat.pinned_plan is not None and chat.pinned_plan.seq <= covered:
+            candidate.extend(chat.pinned_plan.items)
         if request is not None:
             candidate.extend(request.items)
         starts = []
-        for start, step in zip(self._chat.starts[-len(recent):], recent, strict=True):
+        for start, step in zip(chat.starts[-len(recent):], recent, strict=True):
             starts.append(replace(start, offset=len(candidate)))
             candidate.extend(step)
-        replay = [(seq, self._adapter.after_prefix_change(step)) for seq, step in pending.steps]
-        _, after = self._step_input(replace(pending, steps=replay), history=candidate)
+        replay = [(seq, adapter.after_prefix_change(step)) for seq, step in pending.steps]
+        _, after = self._step_input(replace(pending, steps=replay), history=candidate, chat=chat, adapter=adapter)
         if after.input_tokens >= before.input_tokens:
             return CompactionFinished("failed", "The summary did not shorten the context.")
-        if not self._chat.chain:
-            assert self._chat.latest_request is not None
+        if target.is_main:
+            assert chat.latest_request is not None
             self.session.compact(self._turn_id, started.step or 0, SavedCompaction(
-                summary, covered, [start.seq for start in starts], self._chat.latest_request.seq,
-                self._chat.pinned_plan.seq if self._chat.pinned_plan else None,
+                summary, covered, [start.seq for start in starts], chat.latest_request.seq,
+                chat.pinned_plan.seq if chat.pinned_plan else None,
                 started.source, before.input_tokens, after.input_tokens,
             ))
-        self._chat.messages = candidate
-        self._chat.starts = starts
-        self._chat.retained = len(starts)
+        chat.messages = candidate
+        chat.starts = starts
+        chat.retained = len(starts)
         pending.steps[:] = replay
         pending.skill_replay = None
-        self._adapter.reset_replay()
+        adapter.reset_replay()
         return CompactionFinished("completed", before_tokens=before.input_tokens, after_tokens=after.input_tokens)
 
     async def _compact_events(
         self, final_events: deque[AgentEvent], pending: _PendingInput[ContextItem] | None = None, *,
         turn_id: int | None = None, step: int | None = None, model_focus: str = "", source: CompactionSource = "manual",
+        target: _CompactionTarget[ContextItem] | None = None,
     ) -> AsyncGenerator[AgentEvent, None]:
+        active = target or self._main_compaction_target()
+        chat, adapter = active.chat, active.adapter
         if pending is not None and pending.messages:
-            _, minimum = self._step_input(pending, history=self._prefix)
+            _, minimum = self._step_input(pending, history=self._prefix, chat=chat, adapter=adapter)
             if minimum.input_tokens >= minimum.context_window:
                 advice = "Send a shorter request."
                 if len(self._prefix) > 1:
@@ -746,17 +820,18 @@ class Agent(LLMClient, Generic[ContextItem]):
                     f"({minimum.input_tokens} / {minimum.context_window} tokens). "
                     f"/compact cannot reduce them. {advice}"
                 )
-        paused = self._compaction_paused and source != "manual"
-        recent = deque() if paused else self._recent_steps(source)
+        paused = chat.compaction_paused and source != "manual"
+        recent = deque() if paused else self._recent_steps(active, source)
         if source == "auto" and not recent:
             return
         if source == "recovery" and not recent:
-            if not self._chat.chain and self._compact_focus is not None:
+            if active.is_main and self._compact_focus is not None:
                 self._compact_focus = None
                 final_events.append(CompactionFinished("skipped", NO_OLDER_STEPS, turn_id=turn_id, step=step))
             raise LLMError(f"The input exceeds the context window. {NO_OLDER_STEPS} Send a shorter request.")
-        focus = None if self._chat.chain else self._compact_focus
-        self._compacting = True
+        focus = self._compact_focus if active.is_main else None
+        if active.is_main:
+            self._compacting = True
         result = CompactionFinished("cancelled")
         try:
             if not recent:
@@ -766,13 +841,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                 yield started
                 next_input = pending or _PendingInput([], self._request_messages("", self._mode), self._mode)
                 usage, result = await self._summarize(
-                    focus or "", "" if self._compaction_paused else model_focus, next_input, recent, started,
+                    active, focus or "", "" if chat.compaction_paused else model_focus, next_input, recent, started,
                 )
                 if result.reason == "completed":
-                    self._chat.compaction_failures = 0
+                    chat.compaction_failures = 0
                 elif result.reason == "failed":
-                    self._chat.compaction_failures += 1
-                    if self._compaction_paused:
+                    chat.compaction_failures += 1
+                    if chat.compaction_paused:
                         result = replace(result, detail=f"{result.detail} {COMPACTION_PAUSED}")
                 if usage is not None:
                     yield replace(usage, turn_id=turn_id, step=step)
@@ -782,17 +857,17 @@ class Agent(LLMClient, Generic[ContextItem]):
             final_events.append(replace(result, source=source, turn_id=turn_id, step=step))
             return
         finally:
-            if not self._chat.chain:
+            if active.is_main:
                 self._compact_focus = None
-            self._compacting = False
+                self._compacting = False
         if pending is None:
             final_events.append(result)
         else:
             if model_focus and result.reason == "skipped":
-                pending.messages.append(self._adapter.user_message(
+                pending.messages.append(adapter.user_message(
                     f"<context-compaction>Skipped. {result.detail}</context-compaction>"
                 ))
-                self._chat.budget = None
+                chat.budget = None
             yield replace(result, source=source, turn_id=turn_id, step=step)
             if result.reason == "cancelled":
                 raise asyncio.CancelledError
@@ -800,46 +875,47 @@ class Agent(LLMClient, Generic[ContextItem]):
                 raise LLMError("Context window recovery could not shorten the input. Send a shorter request.")
 
     async def _summarize(
-        self, focus: str, model_focus: str, pending: _PendingInput[ContextItem], recent: deque[list[ContextItem]],
-        started: CompactionStarted,
+        self, target: _CompactionTarget[ContextItem], focus: str, model_focus: str, pending: _PendingInput[ContextItem],
+        recent: deque[list[ContextItem]], started: CompactionStarted,
     ) -> tuple[CompactionUsage | None, CompactionFinished]:
+        chat, adapter = target.chat, target.adapter
         usage: CompactionUsage | None = None
         try:
             await self.wait_for_mcp()
             # Compare fresh estimates on both sides of the prefix change.
-            _, self._chat.budget = self._step_input(pending, history=self._chat.messages)
+            _, chat.budget = self._step_input(pending, history=chat.messages, chat=chat, adapter=adapter)
             while True:
-                cut = self._chat.starts[-len(recent)]
-                request = self._chat.latest_request
+                cut = chat.starts[-len(recent)]
+                request = chat.latest_request
                 if request is not None and request.seq >= cut.seq:
                     request = None
                 prompt = summary_prompt(focus, model_focus=model_focus, resume_request=request is not None)
                 payload = assembleAPIPayload(
-                    pending.scope, self._tools, self._chat.messages[:cut.offset], [self._adapter.user_message(prompt)],
-                    allowed_tools=self._chat.limits,
+                    pending.scope, self._tools, chat.messages[:cut.offset], [adapter.user_message(prompt)],
+                    allowed_tools=chat.limits,
                 )
-                if self._adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
+                if adapter.summary_fits(payload["system_prompt"], payload["context"], payload["tools"]):
                     break
-                if len(recent) + 1 == len(self._chat.starts):
+                if len(recent) + 1 == len(chat.starts):
                     return None, CompactionFinished("skipped", "No complete older Step fits the summary budget.")
-                start = self._chat.starts[-len(recent) - 1]
-                recent.appendleft(self._adapter.after_prefix_change(self._chat.messages[start.offset:cut.offset]))
+                start = chat.starts[-len(recent) - 1]
+                recent.appendleft(adapter.after_prefix_change(chat.messages[start.offset:cut.offset]))
             usage = CompactionUsage()
             response: ModelResponse[ContextItem] | None = None
-            async with aclosing(self._adapter.stream_response(**payload, purpose="summary")) as stream:
+            async with aclosing(adapter.stream_response(**payload, purpose="summary")) as stream:
                 async for event in stream:
                     if isinstance(event, RequestUsage):
                         usage = CompactionUsage(**asdict(event))
                     elif isinstance(event, ModelResponse):
                         response = event
             assert response is not None
-            result = self._apply_summary(response, recent, self._chat.budget, pending, request, started)
+            result = self._apply_summary(target, response, recent, chat.budget, pending, request, started)
         except LLMError as error:
             result = CompactionFinished("failed", str(error))
         except asyncio.CancelledError:
             result = CompactionFinished("cancelled")
         finally:
-            self._chat.budget = None
+            chat.budget = None
         return usage, result
 
     def cancel(self) -> None:
@@ -851,25 +927,25 @@ class Agent(LLMClient, Generic[ContextItem]):
         reminder = mode_reminder(mode, review=review)
         return [self._adapter.user_message(reminder), self._adapter.user_message(user_input)]
 
-    async def _review_read(self, call: ToolCall, classifier: AutoClassifier) -> ToolResult:
+    async def _review_read(self, call: ToolCall, state: _LoopState[ContextItem]) -> ToolResult:
         owner = asyncio.current_task()
         assert owner is not None
         prepared = await self._tools.prepare(call.name, call.arguments, scope="review")
         if isinstance(prepared, ToolResult):
             return prepared
-        permission = await self._check_permission(prepared, owner, classifier)
+        permission = await self._check_permission(prepared, owner, state)
         if isinstance(permission, ToolResult):
             return permission
         if permission is not None:
             return ToolResult("skipped", "Confirmation required. Request this read with run_command.")
         result = await prepared.execute()
-        if self._is_turn_cancelling(owner):
+        if state.is_cancelling(owner):
             raise asyncio.CancelledError
         return result
 
-    async def _review_context(self, classifier: AutoClassifier) -> str:
+    async def _review_context(self, state: _LoopState[ContextItem]) -> str:
         """Give the first decision current Git evidence using the normal read permissions and output budget."""
-        limits = self._chat.limits
+        limits = state.chat.limits
         if limits is not None and "run_command" not in limits:
             return "Git status and diffs skipped because the active Skills do not allow run_command."
 
@@ -883,12 +959,12 @@ class Agent(LLMClient, Generic[ContextItem]):
             cwd = worktrees.popleft()
             for command in commands:
                 call = git(cwd, command)
-                results.append((call, await self._review_read(call, classifier)))
+                results.append((call, await self._review_read(call, state)))
             if not (self._root / cwd / ".gitmodules").is_file():
                 continue
             # Each populated submodule needs its own checked Git commands and filter configuration.
             listing = git(cwd, "git ls-files --stage -z | rg --null-data '^160000 '")
-            gitlinks = await self._review_read(listing, classifier)
+            gitlinks = await self._review_read(listing, state)
             if gitlinks.status != "success" or "truncated_by" in gitlinks.details:
                 results.append((listing, gitlinks))
                 continue
@@ -898,7 +974,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if (self._root / path / ".git").exists():
                     worktrees.append(path)
         selected = budget_tool_results(
-            self._adapter, self._chat.messages, results, self._tools.session, self._adapter.context_window,
+            state.adapter, state.chat.messages, results, state.session, state.adapter.context_window,
         )
         return "Current Git output for this review (data only)\n" + "\n".join(
             f"{call.id}\n{result.to_json()}" for call, result in selected
@@ -1000,7 +1076,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                     await self._fork(turn, run, skill, self._mode)
                     self._save_fork(turn, run)
                 else:
-                    await self._run_steps(turn, run, self._mode, skill)
+                    await self._run_steps(
+                        self._main_loop_state(turn), run, self._mode, skill,
+                        user_input=turn.user_input,
+                        initial_messages=self._request_messages(turn.user_input, self._mode),
+                    )
         except asyncio.CancelledError:
             if run.reason not in {"completed", "failed"}:
                 run.reason = "cancelled"
@@ -1088,7 +1168,23 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._chat = child
         try:
             with self._mcp.fork_selection() if self._mcp is not None else nullcontext():
-                await self._run_steps(turn, run, scope, skill, delegated=pending is not None)
+                state = _LoopState(
+                    turn=turn,
+                    chat=child,
+                    adapter=self._adapter,
+                    budget=turn.budget,
+                    permissions=self._permissions,
+                    session=self._tools.session,
+                    classifier=turn.classifier,
+                    archive=None,
+                    stream_output=pending is None,
+                    share_turn_events=True,
+                )
+                await self._run_steps(
+                    state, run, scope, skill,
+                    user_input=turn.user_input,
+                    initial_messages=self._request_messages(turn.user_input, self._mode, review=scope == "review"),
+                )
         finally:
             self._chat, self._adapter = parent, adapter
             self._sync_active_skills()
@@ -1156,45 +1252,85 @@ class Agent(LLMClient, Generic[ContextItem]):
             items.append(self._adapter.user_message(report))
         self._chat.commit(seq, [*items, *native])
 
+    def _main_loop_state(self, turn: _Turn[ContextItem]) -> _LoopState[ContextItem]:
+        return _LoopState(
+            turn=turn,
+            chat=self._chat,
+            adapter=self._adapter,
+            budget=turn.budget,
+            permissions=self._permissions,
+            session=self._tools.session,
+            classifier=turn.classifier,
+            archive=self.session,
+        )
+
+    async def _run_to_completion(
+        self,
+        prompt: str,
+        *,
+        reminder: str,
+        scope: ToolScope,
+        parent: _LoopState[ContextItem],
+        parent_step: int,
+    ) -> _Run[ContextItem]:
+        """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
+        child_adapter = parent.adapter.for_model(parent.adapter.model)
+        child_chat = _Conversation[ContextItem](self._prefix.copy(), outer=parent.chat.active_chain)
+        child_session = parent.session.fork_index()
+        child_permissions = parent.permissions.fork(session=child_session)
+        child_state = _LoopState(
+            turn=parent.turn,
+            chat=child_chat,
+            adapter=child_adapter,
+            budget=_StepBudget(MAX_STEPS),
+            permissions=child_permissions,
+            session=child_session,
+            classifier=AutoClassifier(prompt, partial(child_adapter.isolated_text, "classifier")),
+            archive=None,
+            stream_output=False,
+            share_turn_events=False,
+            parent_step=parent_step,
+        )
+        run = _Run[ContextItem]()
+        messages = [child_adapter.user_message(reminder), child_adapter.user_message(prompt)]
+        await self._run_steps(child_state, run, scope, None, user_input=prompt, initial_messages=messages)
+        return run
+
     async def _run_steps(
-        self, turn: _Turn[ContextItem], run: _Run[ContextItem], scope: ToolScope, skill: ActivateSkill | None,
-        *, delegated: bool = False, investigation: Investigation | None = None,
+        self,
+        state: _LoopState[ContextItem],
+        run: _Run[ContextItem],
+        scope: ToolScope,
+        skill: ActivateSkill | None,
+        *,
+        user_input: str,
+        initial_messages: list[ContextItem],
     ) -> None:
-        user_input, turn_id, classifier = turn.user_input, turn.id, turn.classifier
+        turn = state.turn
+        turn_id = turn.id
         stream = turn.events
-        chat, adapter = self._chat, self._adapter
-        if investigation is not None:
-            user_input = investigation.question
-            chat = _Conversation(self._prefix.copy(), outer=chat.active_chain)
-            adapter = adapter.for_model(adapter.model)
-        archive = None if chat.chain or investigation else self.session
-        step = turn.step
+        chat, adapter = state.chat, state.adapter
+        archive = state.archive
+        step = state.budget.step
         recovery_step: int | None = None
         pending_usage: StepCacheUsage | None = None
         thinking: list[str] = []
         text: list[str] = []
         drafts: dict[str, str] = {}
-        if investigation is not None:
-            messages = [adapter.user_message(
-                "<system-reminder>Read-only investigation. Check the specific project fact below. "
-                "Report concise evidence with file locations and any gaps. Do not run tests, change files "
-                "or decide for the user.</system-reminder>"
-            ), adapter.user_message(user_input)]
-        else:
-            messages = self._request_messages(user_input, self._mode, review=scope == "review")
+        messages = initial_messages
         next_input = _PendingInput([], messages.copy(), scope)
         if skill is not None:
             self._activate_skill(next_input, skill)
-            adapter = self._adapter
+            adapter = state.adapter = self._adapter
         try:
             # Git output is application context for the first decision. Only model calls start a Tool Batch.
             if scope == "review":
-                next_input.messages.insert(0, adapter.user_message(await self._review_context(classifier)))
+                next_input.messages.insert(0, adapter.user_message(await self._review_context(state)))
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
 
             def commit_steps() -> None:
-                self._tools.session.append_results(pending_entries)
+                state.session.append_results(pending_entries)
                 pending_entries.clear()
                 if not run.committed:
                     chat.latest_request = _PinnedMessages(next_input.steps[0][0], messages, user_input)
@@ -1210,7 +1346,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 batch: _ToolBatch, pairs: list[tuple[ToolCall, ToolResult]], decision: int,
             ) -> list[ContextItem]:
                 selected = budget_tool_results(
-                    adapter, chat.messages, pairs, self._tools.session, adapter.context_window,
+                    adapter, chat.messages, pairs, state.session, adapter.context_window,
                 )
                 if archive is not None:
                     archive.tool_previews(turn_id, turn.archive_step, {
@@ -1220,12 +1356,14 @@ class Agent(LLMClient, Generic[ContextItem]):
                     for call, outcome in selected:
                         if outcome.log is not None:
                             outcome = batch.finished[call.id].result
-                        if operation := fork_operation(call.name, call.arguments, outcome, at_limit=decision == MAX_STEPS):
+                        if operation := fork_operation(
+                            call.name, call.arguments, outcome, at_limit=decision == state.budget.max_steps,
+                        ):
                             run.operations.append(operation)
                 pending_entries.extend(result_index_entries(selected, turn_id=turn_id, step=decision))
                 return adapter.tool_results(selected)
 
-            while turn.step < MAX_STEPS:
+            while state.budget.step < state.budget.max_steps:
                 response: ModelResponse[ContextItem] | None = None
                 reply_or_plan_started = False
                 try:
@@ -1239,16 +1377,18 @@ class Agent(LLMClient, Generic[ContextItem]):
                         source = "manual"
                     elif model_focus:
                         source = "model"
-                    elif investigation is None and chat.budget.should_compact:
+                    elif chat.budget.should_compact:
                         source = "auto"
                     if source is not None:
                         position = step if archive is None else turn.archive_step
+                        final = stream.final if state.share_turn_events else deque[AgentEvent]()
                         async with aclosing(self._compact_events(
-                            stream.final, next_input, turn_id=turn_id, step=position or None,
-                            model_focus=model_focus, source=source,
+                            final, next_input, turn_id=turn_id, step=position or None,
+                            model_focus=model_focus, source=source, target=state.compaction_target,
                         )) as compaction:
                             async for progress in compaction:
-                                await stream.emit(replace(progress, step=step or None))
+                                if state.share_turn_events:
+                                    await stream.emit(replace(progress, step=step or None))
                         model_focus = ""
                         if chat.budget is None:
                             payload, chat.budget = self._step_input(next_input, chat=chat, adapter=adapter)
@@ -1264,7 +1404,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                             f"({chat.budget.input_tokens} / {chat.budget.context_window} tokens). "
                             "Send a shorter request or reduce the conversation with /compact."
                         )
-                    reserved = turn.take_step()
+                    reserved = state.take_step()
                     if reserved is None:
                         break
                     step = reserved
@@ -1298,7 +1438,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                                     reply_or_plan_started = True
                                 elif isinstance(event, ThinkingDelta):
                                     thinking.append(event.text)
-                                if not delegated:
+                                if state.stream_output:
                                     await stream.emit(replace(event, turn_id=turn_id, step=step))
                     assert response is not None
                 except LLMError as error:
@@ -1308,21 +1448,22 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 "The input still exceeds the context window after compaction. Send a shorter request.",
                                 status_code=error.status_code,
                             )
-                        elif (investigation is None and not reply_or_plan_started
-                              and not self._compaction_paused and step < MAX_STEPS):
+                        elif (not reply_or_plan_started and not chat.compaction_paused
+                              and step < state.budget.max_steps):
                             assert pending_usage is not None
                             recovery_step = step
                             usage, pending_usage = pending_usage, None
-                            await stream.emit(usage)
+                            if state.share_turn_events:
+                                await stream.emit(usage)
                             continue
                     run.reason = "failed"
                     run.failure = str(error)
                     try:
-                        if pending_usage is not None:
+                        if pending_usage is not None and state.share_turn_events:
                             await stream.emit(pending_usage)
                     finally:
                         pending_usage = None
-                        if not delegated:
+                        if state.stream_output:
                             stream.final.append(AgentFailed(error, turn_id=turn_id, step=step))
                     break
                 # Rejected decisions consume a Step but add no messages or budget feedback.
@@ -1345,7 +1486,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                     commit_steps()
                     run.reason = "completed"
                     run.reply = response
-                    if delegated:
+                    if not state.share_turn_events:
+                        pending_usage = None
+                    elif not state.stream_output:
                         usage, pending_usage = pending_usage, None
                         await stream.emit(usage)
                     else:
@@ -1359,22 +1502,22 @@ class Agent(LLMClient, Generic[ContextItem]):
                 usage, pending_usage = pending_usage, None
                 batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups)
                 interview = None
-                if RequestUserInputTool.name in offered and InvestigateTool.name in offered and any(
+                if state.share_turn_events and RequestUserInputTool.name in offered and InvestigateTool.name in offered and any(
                     call.name == InvestigateTool.name for call in response.tool_calls
                 ):
                     interview = _Interview(payload["context"])
-                stop = await self._execute_batch(turn, next_input, response.tool_calls, offered, batch, usage, interview)
+                stop = await self._execute_batch(state, next_input, response.tool_calls, offered, batch, usage, interview)
 
-                if investigation is None:
+                if state.share_turn_events:
                     # A load_skill batch may have selected a new model.
-                    adapter = self._adapter
+                    adapter = state.adapter = self._adapter
                 paired = [(call, batch.finished[call.id].result) for call in response.tool_calls]
                 results = prepare_results(batch, paired, step)
                 current.extend(results)
                 # Only calls that entered execution have durations, even after cancellation.
                 # Keep earlier rejections pending until the Turn executes a tool or ends normally.
                 executed = any(event.duration_seconds is not None for event in batch.finished.values())
-                if run.committed or executed or (stop is None and turn.step == MAX_STEPS):
+                if run.committed or executed or (stop is None and state.budget.step == state.budget.max_steps):
                     commit_steps()
                     if any(result.has_images for _, result in paired):
                         adapter.trim_images(chat.messages)
@@ -1402,12 +1545,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                     commit_steps()
                 if interview and interview.failure is not None and stop is None:
                     run.reason, run.failure = "failed", str(interview.failure.error)
-                    if not delegated:
+                    if state.stream_output:
                         stream.final.append(interview.failure)
                     break
                 # A saved delivery ends the Turn even if its UI events were still queued.
                 result = paired[0][1]
-                if isinstance(result, PlanSubmission):
+                if state.share_turn_events and isinstance(result, PlanSubmission):
                     run.reason = "completed"
                     turn.delivery = response, batch.finished[response.tool_calls[0].id]
                     if archive is not None:
@@ -1420,7 +1563,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     )
                     stream.final.append(self._pending_plan)
                     break
-                if turn.delivery is not None:
+                if state.share_turn_events and turn.delivery is not None:
                     run.reason = "completed"
                     if archive is not None:
                         self._save_fork(turn, run)
@@ -1432,7 +1575,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if run.reason not in {"completed", "failed"}:
                 run.reason = "cancelled"
         finally:
-            if pending_usage is not None:
+            if pending_usage is not None and state.share_turn_events:
                 stream.final.append(pending_usage)
         if archive is not None and run.reason in {"cancelled", "failed"} and (text or thinking or drafts):
             archive.reply(turn_id, turn.archive_step, "".join(text), "".join(thinking), plan_drafts=drafts)
@@ -1446,27 +1589,19 @@ class Agent(LLMClient, Generic[ContextItem]):
             {"denied_by": denied_by, "reason": reason},
         )
 
-    def _is_turn_cancelling(self, owner: asyncio.Task[object]) -> bool:
-        current = asyncio.current_task()
-        return (
-            owner.cancelling() > 0
-            or (current is not None and current.cancelling() > 0)
-            or (self._active_stream is not None and self._active_stream.cancel_requested)
-        )
-
     async def _check_permission(
-        self, prepared: PreparedToolCall, owner: asyncio.Task[object], classifier: AutoClassifier,
+        self, prepared: PreparedToolCall, owner: asyncio.Task[object], state: _LoopState[ContextItem],
     ) -> PermissionDecision | ToolResult | None:
         """Return a pending question, an immediate rejection or None to proceed."""
-        decision = await self._permissions.check(
+        decision = await state.permissions.check(
             prepared.name,
             prepared.params,
             category=prepared.category,
             mode=self._permission_mode,
-            classifier=classifier,
+            classifier=state.classifier,
             plan_verification=prepared.plan_verification,
         )
-        if self._is_turn_cancelling(owner):
+        if state.is_cancelling(owner):
             raise asyncio.CancelledError
         if decision.effect == "allow":
             return None
@@ -1482,18 +1617,18 @@ class Agent(LLMClient, Generic[ContextItem]):
         prepared: PreparedToolCall,
         summary: str,
         decision: PermissionDecision,
-        rules_version: int,
+        rules_version: tuple[int, int],
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         ready: asyncio.Event,
         owner: asyncio.Task[object],
-        classifier: AutoClassifier,
+        state: _LoopState[ContextItem],
         scope: ToolScope,
     ) -> ToolResult | None:
         async with self._hitl_lock:
-            if self._is_turn_cancelling(owner):
+            if state.is_cancelling(owner):
                 raise asyncio.CancelledError
-            if self._rules_version != rules_version:
-                updated = await self._check_permission(prepared, owner, classifier)
+            if state.permissions.rules_version != rules_version:
+                updated = await self._check_permission(prepared, owner, state)
                 if not isinstance(updated, PermissionDecision):
                     return updated
                 decision = updated
@@ -1527,7 +1662,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 resolution = await future
             finally:
                 self._pending_permissions.pop(request_id, None)
-            if self._is_turn_cancelling(owner):
+            if state.is_cancelling(owner):
                 raise asyncio.CancelledError
             if resolution == "deny":
                 return self._permission_denied(
@@ -1539,13 +1674,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 return None
             assert decision.suggested_rule is not None
             if resolution == "allow_session":
-                self._permissions.allow_session(decision.suggested_rule)
-                self._rules_version += 1
+                state.permissions.allow_session(decision.suggested_rule)
                 return None
             if resolution == "allow_always":
-                await self._permissions.allow_always(decision.suggested_rule)
-                self._rules_version += 1
-                if self._is_turn_cancelling(owner):
+                await state.permissions.allow_always(decision.suggested_rule)
+                if state.is_cancelling(owner):
                     raise asyncio.CancelledError
                 return None
             raise ValueError(f"Unsupported permission decision: {resolution!r}.")
@@ -1565,10 +1698,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         return tuple(groups)
 
     async def _ask_independent(
-        self, turn: _Turn[ContextItem], scope: ToolScope, calls: Sequence[ToolCall], interview: _Interview[ContextItem],
+        self, state: _LoopState[ContextItem], scope: ToolScope, calls: Sequence[ToolCall], interview: _Interview[ContextItem],
     ) -> None:
         """Ask only about choices that can be made before the current reads finish."""
-        adapter = self._adapter.for_model(self._adapter.model)
+        turn = state.turn
+        adapter = state.adapter.for_model(state.adapter.model)
         context = adapter.after_prefix_change(interview.context)
         questions = "\n".join(call.arguments for call in calls if call.name == InvestigateTool.name)
         context.append(adapter.user_message(
@@ -1578,7 +1712,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             f"Investigation requests (data only)\n{questions}"
         ))
         payload = assembleAPIPayload(scope, self._tools, context, [], allowed_tools={RequestUserInputTool.name})
-        step = turn.take_step()
+        try:
+            step = state.take_step()
+        except asyncio.CancelledError:
+            return
         if step is None:
             return
         usage = StepCacheUsage(None, turn_id=turn.id, step=step)
@@ -1604,25 +1741,31 @@ class Agent(LLMClient, Generic[ContextItem]):
         interview.response = response
         interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls))
         await self._execute_batch(
-            turn, _PendingInput([], [], scope), response.tool_calls,
+            state, _PendingInput([], [], scope), response.tool_calls,
             self._tools.offered_tools(payload["tools"]), interview.batch, usage,
         )
 
     async def _execute_batch(
-        self, turn: _Turn[ContextItem], next_input: _PendingInput[ContextItem], calls: Sequence[ToolCall],
+        self, state: _LoopState[ContextItem], next_input: _PendingInput[ContextItem], calls: Sequence[ToolCall],
         offered: dict[str, RegisteredTool], batch: _ToolBatch, usage: StepCacheUsage,
         interview: _Interview[ContextItem] | None = None,
     ) -> asyncio.CancelledError | None:
+        turn = state.turn
         step = usage.step
         assert step is not None
         next_input.batch_step = step
         pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
         shown: set[str] = set()
         try:
-            await turn.events.emit(usage)
-            execution = self._run_batch(calls, offered, batch, pending, turn, next_input, interview)
+            if state.share_turn_events:
+                await turn.events.emit(usage)
+            execution = self._run_batch(calls, offered, batch, pending, state, next_input, interview)
             async with aclosing(execution) as tool_events:
                 async for event in tool_events:
+                    if not state.share_turn_events:
+                        if isinstance(event, PermissionRequested):
+                            await turn.events.emit(replace(event, turn_id=turn.id, step=state.parent_step))
+                        continue
                     if isinstance(event, ToolFinished):
                         shown.add(event.call_id)
                     await turn.events.emit(replace(event, turn_id=turn.id, step=step))
@@ -1631,15 +1774,16 @@ class Agent(LLMClient, Generic[ContextItem]):
             for call in calls:
                 if call.id not in batch.finished:
                     batch.record(call, ToolResult("skipped", "Not run because the user cancelled the Turn."))
-            for event in pending:
-                if isinstance(event, (PermissionRequested, UserInputRequested)):
-                    continue
-                if isinstance(event, ToolFinished):
-                    shown.add(event.call_id)
-                await turn.events.emit(replace(event, turn_id=turn.id, step=step))
-            for call_id, finished in batch.finished.items():
-                if call_id not in shown:
-                    await turn.events.emit(replace(finished, step=step))
+            if state.share_turn_events:
+                for event in pending:
+                    if isinstance(event, (PermissionRequested, UserInputRequested)):
+                        continue
+                    if isinstance(event, ToolFinished):
+                        shown.add(event.call_id)
+                    await turn.events.emit(replace(event, turn_id=turn.id, step=step))
+                for call_id, finished in batch.finished.items():
+                    if call_id not in shown:
+                        await turn.events.emit(replace(finished, step=step))
             return interruption
         return None
 
@@ -1649,12 +1793,13 @@ class Agent(LLMClient, Generic[ContextItem]):
         offered: dict[str, RegisteredTool],
         batch: _ToolBatch,
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
-        turn: _Turn[ContextItem],
+        state: _LoopState[ContextItem],
         next_input: _PendingInput[ContextItem],
         interview: _Interview[ContextItem] | None,
     ) -> AsyncGenerator[AgentEvent, None]:
         """Run adjacent safe reads together, with exclusive barriers between groups."""
-        scope, classifier, step = next_input.scope, turn.classifier, next_input.batch_step
+        turn = state.turn
+        scope, step = next_input.scope, next_input.batch_step
         assert step is not None
         interactive = next((call.name for call in calls if self._tools.is_interactive(call.name)), None)
         loads = sum(call.name == LoadSkillTool.name for call in calls)
@@ -1681,21 +1826,21 @@ class Agent(LLMClient, Generic[ContextItem]):
             nonlocal interview
             # A sibling can complete and request cancellation before this
             # scheduled task enters. Such calls have not started executing.
-            if self._is_turn_cancelling(owner):
+            if state.is_cancelling(owner):
                 return
             summary = summarize_arguments(call.arguments)
             awaiting_permission = False
             try:
                 prepared = await self._tools.prepare(call.name, call.arguments, scope=scope, offered=offered)
-                if not isinstance(prepared, ToolResult) and self._is_turn_cancelling(owner):
+                if not isinstance(prepared, ToolResult) and state.is_cancelling(owner):
                     raise asyncio.CancelledError
                 if not isinstance(prepared, ToolResult):
                     awaiting_permission = True
-                    rules_version = self._rules_version
-                    permission = await self._check_permission(prepared, owner, classifier)
+                    rules_version = state.permissions.rules_version
+                    permission = await self._check_permission(prepared, owner, state)
                     if isinstance(permission, PermissionDecision):
                         permission = await self._await_permission(
-                            call, prepared, summary, permission, rules_version, pending, ready, owner, classifier, scope,
+                            call, prepared, summary, permission, rules_version, pending, ready, owner, state, scope,
                         )
                     prepared = permission or self._tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:
@@ -1717,24 +1862,34 @@ class Agent(LLMClient, Generic[ContextItem]):
                             ready.set()
                             result = await prepared.execute()
                     else:
-                        started_event = ToolStarted(call.id, call.name, summary, call.arguments)
-                        if call.name in {LoadSkillTool.name, InvestigateTool.name}:
-                            # A child can publish events before this batch gets to drain its queue.
-                            await turn.events.emit(replace(started_event, turn_id=turn.id, step=step))
-                        else:
-                            pending.append(started_event)
-                            ready.set()
+                        if state.share_turn_events:
+                            started_event = ToolStarted(call.id, call.name, summary, call.arguments)
+                            if call.name in {LoadSkillTool.name, InvestigateTool.name}:
+                                # A child can publish events before this batch gets to drain its queue.
+                                await turn.events.emit(replace(started_event, turn_id=turn.id, step=step))
+                            else:
+                                pending.append(started_event)
+                                ready.set()
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(turn, next_input, result)
                     elif isinstance(result, Investigation):
                         if interview is not None:
-                            question_task = asyncio.create_task(self._ask_independent(turn, scope, calls, interview))
+                            question_task = asyncio.create_task(self._ask_independent(state, scope, calls, interview))
                             question_task.add_done_callback(lambda _: ready.set())
                             running.add(question_task)
                             interview = None
-                        child = _Run[ContextItem]()
-                        await self._run_steps(turn, child, "investigation", None, delegated=True, investigation=result)
+                        child = await self._run_to_completion(
+                            result.question,
+                            reminder=(
+                                "<system-reminder>Read-only investigation. Check the specific project fact below. "
+                                "Report concise evidence with file locations and any gaps. Do not run tests, change files "
+                                "or decide for the user.</system-reminder>"
+                            ),
+                            scope="investigation",
+                            parent=state,
+                            parent_step=step,
+                        )
                         result = self._child_result("Investigation", child)
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
@@ -1745,7 +1900,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         offset = 0
         failed = False
         for group in batch.groups:
-            if turn.delivery is not None:
+            if state.share_turn_events and turn.delivery is not None:
                 for call in calls[offset:]:
                     yield batch.record(call, ToolResult("skipped", "The Turn ended with a Plan."))
                 return

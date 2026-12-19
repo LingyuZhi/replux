@@ -186,6 +186,7 @@ class _CompiledLayer:
         self.deny: list[ParsedRule] = [parse_rule(item) for item in layer.deny]
         self.ask: list[ParsedRule] = [parse_rule(item) for item in layer.ask]
         self.allow: list[ParsedRule] = [parse_rule(item) for item in layer.allow]
+        self.version = 0
 
     def add(self, effect: PermissionEffect, rule: ParsedRule) -> None:
         buckets: dict[PermissionEffect, list[ParsedRule]] = {
@@ -197,6 +198,14 @@ class _CompiledLayer:
         if any(existing.raw == rule.raw for existing in bucket):
             return
         bucket.append(rule)
+        self.version += 1
+
+    def clear(self) -> None:
+        if self.allow or self.ask or self.deny:
+            self.allow.clear()
+            self.ask.clear()
+            self.deny.clear()
+            self.version += 1
 
     def evaluate(self, tool_name: str, target: str | None) -> RuleMatch | None:
         buckets: tuple[tuple[PermissionEffect, list[ParsedRule]], ...] = (
@@ -270,13 +279,27 @@ class RuleEngine:
     def local_path(self) -> Path:
         return self._local_path
 
+    @property
+    def version(self) -> tuple[int, int]:
+        return self._session.version, self._local.version
+
+    def fork(self) -> "RuleEngine":
+        """Share persistent rule layers while isolating temporary session approvals."""
+        clone = RuleEngine.__new__(RuleEngine)
+        clone._root = self._root
+        clone._local_path = self._local_path
+        clone._session = _CompiledLayer("session", None)
+        clone._local = self._local
+        clone._project = self._project
+        clone._user = self._user
+        clone._layers = (clone._session, clone._local, clone._project, clone._user)
+        return clone
+
     def add_session_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
         self._session.add(validate_permission_effect(effect), parse_rule(rule))
 
     def clear_session_rules(self) -> None:
-        self._session.allow.clear()
-        self._session.ask.clear()
-        self._session.deny.clear()
+        self._session.clear()
 
     def add_local_rule(self, rule: str, *, effect: PermissionEffect = "allow") -> None:
         self._local.add(validate_permission_effect(effect), parse_rule(rule))

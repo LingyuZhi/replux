@@ -225,7 +225,7 @@ async def test_unsuccessful_recovery_stops_and_keeps_the_write_for_the_next_turn
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-@pytest.mark.parametrize("rejected", [59, 60])
+@pytest.mark.parametrize("rejected", [EXPECTED_STEP_LIMIT - 1, EXPECTED_STEP_LIMIT])
 async def test_a_retry_can_use_the_last_step_but_not_create_an_extra_step(
     protocol: str, rejected: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -236,18 +236,22 @@ async def test_a_retry_can_use_the_last_step_but_not_create_an_extra_step(
         *(tool_response(protocol, read_call(str(i), "notes")) for i in range(1, rejected)),
         overflow(protocol),
     ])
-    if rejected == 59:
+    if rejected == EXPECTED_STEP_LIMIT - 1:
         transport.enqueue(text_response(protocol, RESPONSE), tool_response(protocol, read_call("last", "notes")))
     async with create_agent(provider_config(protocol), transport=transport) as agent:
         await complete_turn(agent, "Review.")
         events = [e async for e in agent.stream_reply("Check notes.")]
         assert [e.step for e in events if isinstance(e, StepCacheUsage)] == list(range(1, EXPECTED_STEP_LIMIT + 1))
-        assert [e.step for e in events if isinstance(e, CompactionUsage)] == ([59] if rejected == 59 else [])
-        assert events[-1] == TurnFinished("step_limit" if rejected == 59 else "failed", turn_id=2, step=60)
+        assert [e.step for e in events if isinstance(e, CompactionUsage)] == (
+            [EXPECTED_STEP_LIMIT - 1] if rejected == EXPECTED_STEP_LIMIT - 1 else []
+        )
+        assert events[-1] == TurnFinished(
+            "step_limit" if rejected == EXPECTED_STEP_LIMIT - 1 else "failed", turn_id=2, step=EXPECTED_STEP_LIMIT,
+        )
         transport.enqueue(text_response(protocol, "Next."))
         await complete_turn(agent, "Continue.")
     last, result = result_pairs(protocol, transport.requests[-1])[-1]
-    assert last == ("last" if rejected == 59 else "59") and result["output"] == "1\tVerified."
+    assert last == ("last" if rejected == EXPECTED_STEP_LIMIT - 1 else str(EXPECTED_STEP_LIMIT - 1)) and result["output"] == "1\tVerified."
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

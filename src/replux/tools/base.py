@@ -27,7 +27,12 @@ IMAGE_INPUT_DISABLED = "Images not sent. Image input is disabled."
 
 _TOOL_NAME = re.compile(r"[A-Za-z0-9_-]+")
 READ_ONLY_SCOPES = frozenset({"review", "investigation"})
-_READ_ONLY_TOOLS = frozenset({"read_file", "find_files", "search_content", "run_command"})
+_REVIEW_TOOLS = frozenset({"read_file", "find_files", "search_content", "run_command"})
+_INVESTIGATION_TOOLS = _REVIEW_TOOLS | {"compact_context"}
+
+
+def _read_only_tools(scope: ToolScope) -> frozenset[str]:
+    return _INVESTIGATION_TOOLS if scope == "investigation" else _REVIEW_TOOLS
 
 
 @dataclass(frozen=True)
@@ -290,7 +295,7 @@ class ToolRegistry:
             if not tool.loaded or (tool.plan_only and scope != "plan"):
                 continue
             if scope in READ_ONLY_SCOPES:
-                if item.name not in _READ_ONLY_TOOLS:
+                if item.name not in _read_only_tools(scope):
                     continue
                 if tool.read_only_description is not None:
                     item = replace(item, description=tool.read_only_description)
@@ -315,7 +320,7 @@ class ToolRegistry:
     def unavailable(
         self, name: str, offered: dict[str, RegisteredTool], *, scope: ToolScope,
     ) -> ToolResult | None:
-        if scope in READ_ONLY_SCOPES and name not in _READ_ONLY_TOOLS:
+        if scope in READ_ONLY_SCOPES and name not in _read_only_tools(scope):
             return error_result(f"{scope}_denied", f"{name} is unavailable during a read-only {scope}.")
         tool = self._tools.get(name)
         if tool is None:
