@@ -19,7 +19,7 @@ from replux.config import MCPServerConfig, MissingEnvironmentVariable
 from replux.mcp_http import InvalidHeaderValue, MCPHTTPClient, SessionExpired
 from replux.mcp_schema import validate_catalog
 from replux.mcp_stdio import server_environment, stdio_transport
-from replux.tools import ToolRegistry
+from replux.tools import ToolDefinition, ToolRegistry
 from replux.tools.mcp import LoadMCPTools, MCPToolWrapper
 
 
@@ -286,7 +286,8 @@ class MCPManager:
 
     @contextmanager
     def task_selection(
-        self, registry: ToolRegistry, restrict: Callable[[set[str]], set[str]], *, selected: set[str] | None = None,
+        self, registry: ToolRegistry, restrict: Callable[[set[str]], set[str]], *,
+        selected: dict[str, ToolDefinition] | None = None,
     ) -> Iterator[None]:
         """Share connections, but keep each task's selections local across catalog refreshes."""
         loader = LoadMCPTools()
@@ -303,7 +304,8 @@ class MCPManager:
                     if source not in local:
                         local[source] = copy(source)
                         if selected is not None:
-                            local[source].loaded = source.name in selected
+                            # Reconnection replaces the definition even if the name and schema are unchanged.
+                            local[source].loaded = selected.get(source.name) is source.definition()
                     tools.append(local[source])
                 servers[name] = (client.summary, tuple(tools))
             self._register(registry, loader, servers)

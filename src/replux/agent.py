@@ -78,6 +78,10 @@ NO_OLDER_STEPS = "No older Steps to compact."
 COMPACTION_PAUSED = "Auto-Compact and model-initiated compaction are paused. Use /compact to try again."
 
 
+def _mcp_tools(tools: list[ToolDefinition]) -> list[ToolDefinition]:
+    return [tool for tool in tools if tool.name == "load_mcp_tools" or tool.name.startswith("mcp__")]
+
+
 @dataclass(frozen=True)
 class _PendingPermission:
     future: asyncio.Future[PermissionResolution]
@@ -229,23 +233,37 @@ class _Conversation(Generic[ContextItem]):
                 child.starts.append(start)
                 child.messages.extend(deepcopy(adapter.after_prefix_change(self.step_items(index))))
 
-    def inherit_request(self, parent: "_Conversation[ContextItem]", request: APIPayload[ContextItem]) -> None:
-        """Copy the native decision input, including uncommitted messages, without charging worker Steps."""
+    def inherit_request(
+        self, parent: "_Conversation[ContextItem]", request: APIPayload[ContextItem], adapter: ProtocolAdapter[ContextItem],
+    ) -> list[ContextItem] | None:
+        """Keep the exact Skill replay separate from history that survives Skill replacement."""
         context = request["context"]
+        native = deepcopy(context)
+        self.resuming = True
+        self.fork_tools = request["tools"]
+        self.skills = parent.skills.copy()
+        prompts = [adapter.user_message(item.prompt()) for item in self.skills.values()]
         # Replay can insert Skill prompts or omit signed blocks. Locate the surviving Step starts
         # by their original messages so the compactor never cuts a call away from its result.
         markers = {id(parent.messages[start.offset]) for start in parent.starts}
-        offsets = [index for index, item in enumerate(context) if id(item) in markers] or [len(self.messages)]
+        offsets = []
+        prefix_size = len(self.messages)
+        self.messages = []
+        for source, item in zip(context, native, strict=True):
+            if id(source) in markers:
+                offsets.append(len(self.messages))
+            if item not in prompts:
+                self.messages.append(item)
+        if not offsets:
+            offsets.append(prefix_size)
         self.starts = [_StepStart(index - len(offsets), offset) for index, offset in enumerate(offsets)]
-        # Reuse the complete prefix on the first decision. Later Steps can compact it normally.
-        self.retained = len(self.starts)
-        self.resuming = True
-        self.messages = deepcopy(context)
-        self.fork_tools = request["tools"]
-        self.skills = parent.skills.copy()
+        if self.skills:
+            self.discard_thinking(adapter)
+            return native
+        return None
 
-    def change_model(self, adapter: ProtocolAdapter[ContextItem]) -> None:
-        """Discard model-bound thinking while preserving the native Step boundaries."""
+    def discard_thinking(self, adapter: ProtocolAdapter[ContextItem]) -> None:
+        """Drop thinking bound to the old model or prefix and preserve native Step boundaries."""
         if not self.starts:
             return
         messages = self.messages[:self.starts[0].offset]
@@ -740,7 +758,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         model = chat.skill_model(base_model)
         if model != adapter.model:
             adapter = adapter.for_model(model)
-            chat.change_model(adapter)
+            chat.discard_thinking(adapter)
         tools = chat.tools
         desired: dict[str, tuple[str, SkillToolSpec]] = {}
         for item in chat.skills.values():
@@ -1142,18 +1160,15 @@ class Agent(LLMClient, Generic[ContextItem]):
                 prefix = pending.skill_replay
             else:
                 # Preserve the prefix used to sign each Step until replacement or compaction.
-                prompts = [adapter.user_message(item.prompt()) for item in chat.skills.values()]
-                if chat.task and chat.task.request.role is FORK:
-                    # Inherited prompts can still be present in the retained suffix.
-                    prompts = [prompt for prompt in prompts if prompt not in prefix]
-                prefix = [*prefix, *prompts]
+                prefix = [*prefix, *(adapter.user_message(item.prompt()) for item in chat.skills.values())]
                 if history is None:
                     pending.skill_replay = prefix
         payload = assembleAPIPayload(
             pending.scope, chat.tools, prefix, items, allowed_tools=chat.limits,
         )
         if chat.fork_tools is not None:
-            payload["tools"] = chat.fork_tools
+            if chat.resuming or self._mcp is None or _mcp_tools(chat.fork_tools) == _mcp_tools(payload["tools"]):
+                payload["tools"] = chat.fork_tools
         context = payload["context"]
         if chat.resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
@@ -1437,8 +1452,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         if self.skills and not task.role.read_only:
             tools.register(LoadSkillTool(self.skills, partial(self._resolve_for_load, chat=child_chat), inline_only=True))
-        if fork is not None:
-            child_chat.inherit_request(parent.chat, fork)
+        replay = child_chat.inherit_request(parent.chat, fork, child_adapter) if fork is not None else None
         child_state = _LoopState(
             turn=parent.turn,
             chat=child_chat,
@@ -1470,7 +1484,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         selection = (
             self._mcp.task_selection(
-                tools, child_chat.task_tools, selected={tool.name for tool in fork["tools"]} if fork else None,
+                tools, child_chat.task_tools, selected={tool.name: tool for tool in fork["tools"]} if fork else None,
             )
             if self._mcp is not None and not task.role.read_only else nullcontext()
         )
@@ -1482,7 +1496,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     self._sync_skills(child_chat, child_adapter, trace.model)
                 await self._run_steps(
                     child_state, run, "investigation" if task.role.read_only else scope, None,
-                    user_input=task.prompt, initial_messages=messages,
+                    user_input=task.prompt, initial_messages=messages, skill_replay=replay,
                 )
         finally:
             active.work_access = None
@@ -1527,6 +1541,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         *,
         user_input: str,
         initial_messages: list[ContextItem],
+        skill_replay: list[ContextItem] | None = None,
     ) -> None:
         turn = state.turn
         turn_id = turn.id
@@ -1540,7 +1555,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         text: list[str] = []
         drafts: dict[str, str] = {}
         messages = initial_messages
-        next_input = _PendingInput([], messages.copy(), scope)
+        next_input = _PendingInput([], messages.copy(), scope, skill_replay)
         if skill is not None:
             self._activate_skill(state, next_input, skill)
             adapter = state.adapter
@@ -1628,7 +1643,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         source = "manual"
                     elif model_focus:
                         source = "model"
-                    elif chat.budget.should_compact:
+                    elif chat.budget.should_compact and not (chat.resuming and chat.fork_tools is not None):
                         source = "auto"
                     if source is not None:
                         position = step if archive is None else turn.archive_step
@@ -1673,7 +1688,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                         # The model sees the parent's schemas. Only local task tools may execute.
                         limits = chat.limits
                         assert limits is not None
-                        offered = chat.tools.offered_tools(tool for tool in payload["tools"] if tool.name in limits)
+                        offered = chat.tools.offered_tools(
+                            tool for tool in payload["tools"] if tool.name in limits and chat.tools.get(tool.name).loaded
+                        )
                     else:
                         offered = chat.tools.offered_tools(payload["tools"])
                     if source == "recovery" and not chat.resuming:
@@ -2196,8 +2213,6 @@ class Agent(LLMClient, Generic[ContextItem]):
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(state, next_input, result)
-                    elif call.name == "load_mcp_tools" and result.details.get("loaded"):
-                        state.chat.fork_tools = None
                     elif isinstance(result, AgentWait):
                         result = await self.tasks.wait(result.task_ids)
                     elif isinstance(result, AgentTask):

@@ -19,7 +19,8 @@ from tests.support import (
 from tests.test_context_budget import budgets
 from tests.test_load_skill_ui import skill_call
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
-from tests.test_mcp_discovery import catalog, config_file
+from tests.test_mcp_discovery import catalog, config_file, records
+from tests.test_mcp_reconnect import wait_for_state
 from tests.test_mcp_tool_calls import call, load
 from tests.test_model_and_auto_compaction import decision_batch
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
@@ -40,9 +41,13 @@ async def finish_fork(agent: LLMClient, worker: ControlledSSE) -> None:
     assert task.status == "completed"
 
 
+def is_parent(protocol: str, request: httpx.Request) -> bool:
+    return "fork" in dict(result_pairs(protocol, request))
+
+
 def parallel_replies(protocol: str, worker: ControlledSSE) -> list[TransportResponse]:
     def respond(request: httpx.Request) -> ControlledSSE:
-        if "fork" in dict(result_pairs(protocol, request)):
+        if is_parent(protocol, request):
             return text_response(protocol, "Started.")
         return worker
 
@@ -72,7 +77,7 @@ async def test_foreground_request_returns_a_running_fork_with_its_own_cache_usag
         assert launch["agent_type"] == "Fork" and launch["status"] == "running"
         task_id = launch["task_id"]
         assert isinstance(task_id, str) and agent.is_idle
-        await worker.blocked.wait()
+        await asyncio.wait_for(worker.blocked.wait(), 5)
         await finish_fork(agent, worker)
         trace = agent.tasks.traces.tasks[task_id]
         assert trace.usage.cache_read.value == cached and not trace.usage.cache_read.partial
@@ -100,7 +105,7 @@ async def test_fork_appends_its_assignment_to_the_exact_decision_input(protocol:
         await complete_turn(agent, "Review formats.")
         await complete_turn(agent, "Delegate import verification.")
     dispatch, *starts = transport.requests[-3:]
-    worker, parent = sorted(starts, key=lambda r: "fork" in dict(result_pairs(protocol, r)))
+    worker, parent = sorted(starts, key=lambda r: is_parent(protocol, r))
     before, after = json.loads(dispatch.content), json.loads(worker.content)
     field = "messages" if protocol == "anthropic" else "input"
     prefix, messages = before.pop(field), after.pop(field)
@@ -274,7 +279,7 @@ async def test_fork_inherits_only_the_mcp_selection_in_the_decision_then_loads_i
         await finish_fork(agent, worker)
         await complete_turn(agent, "Report.")
     _, dispatch, *starts, child, parent = transport.requests
-    first = next(r for r in starts if "fork" not in dict(result_pairs("anthropic", r)))
+    first = next(r for r in starts if not is_parent("anthropic", r))
     assert json.loads(dispatch.content)["tools"] == json.loads(first.content)["tools"]
     for request, own in ((child, "child"), (parent, "parent")):
         names = {t["name"] for t in json.loads(request.content)["tools"]}
@@ -282,9 +287,11 @@ async def test_fork_inherits_only_the_mcp_selection_in_the_decision_then_loads_i
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
-async def test_auto_compact_keeps_recent_paired_steps_in_the_inherited_history(protocol: str) -> None:
+@pytest.mark.parametrize("denied", [False, True])
+async def test_auto_compact_keeps_recent_paired_steps_in_the_inherited_history(protocol: str, denied: bool) -> None:
     Path("notes").write_text("Retain the TSV reader.")
-    worker = ControlledSSE(decision_batch(protocol, 16_000, read_call("verify", "notes")), gate_after=0)
+    verify = call("verify", "agent", prompt="Delegate.") if denied else read_call("verify", "notes")
+    worker = ControlledSSE(decision_batch(protocol, 16_000, verify), gate_after=0)
     job = call("fork", "agent", prompt="Verify the notes. " + "More detail. " * 500)
     transport = RecordingTransport([
         text_response(protocol, OLD_REPLY * 3),
@@ -300,13 +307,14 @@ async def test_auto_compact_keeps_recent_paired_steps_in_the_inherited_history(p
         await finish_fork(agent, worker)
         [trace] = agent.tasks.traces.tasks.values()
         assert [r.purpose for r in trace.requests] == ["decision", "summary", "decision"]
-    first = next(r for r in transport.requests[3:5] if "fork" not in dict(result_pairs(protocol, r)))
+    first = next(r for r in transport.requests[3:5] if not is_parent(protocol, r))
     assert 16_000 <= budgets(json.loads(first.content))[-1][0] < 20_000
     assert b"Old details." in first.content
     summary, report = transport.requests[-2:]
     assert b"Old details." in summary.content and b"Old details." not in report.content
     assert b"Read the notes and delegate." in report.content
     assert [key for key, _ in result_pairs(protocol, report)] == ["recent", "verify"]
+    assert dict(result_pairs(protocol, report))["verify"]["status"] == ("error" if denied else "success")
 
 
 async def test_changed_anthropic_tools_do_not_bring_back_removed_thinking_in_a_fork() -> None:
@@ -321,7 +329,7 @@ async def test_changed_anthropic_tools_do_not_bring_back_removed_thinking_in_a_f
         agent.switch_mode("plan")
         await complete_turn(agent, "Plan the update.")
     _, dispatch, *starts = transport.requests
-    worker = next(r for r in starts if "fork" not in dict(result_pairs("anthropic", r)))
+    worker = next(r for r in starts if not is_parent("anthropic", r))
     prefix = request_messages("anthropic", dispatch)
     assert b"Earlier conclusion." in dispatch.content and b"opaque-signature" not in dispatch.content
     assert request_messages("anthropic", worker)[:len(prefix)] == prefix
@@ -346,3 +354,57 @@ async def test_explicit_invalid_roles_and_legacy_permission_grants_never_create_
         "invalid": "invalid_agent", "unknown": "unknown_agent", "empty": "invalid_arguments",
         "null": "invalid_arguments", "omitted": "permission_denied",
     }
+
+
+async def test_reconnected_mcp_tool_requires_a_new_load_in_a_running_fork(tmp_path: Path) -> None:
+    log = tmp_path / "docs.jsonl"
+    docs = catalog(log, {"name": "lookup", "inputSchema": {"type": "object"}})
+    config = load_config(config_file(tmp_path / "config.yaml", {"docs": docs}))
+    lookup = "mcp__docs__lookup"
+    Path("notes").write_text("Check the issue.")
+    worker = tool_response("anthropic", read_call("read", "notes"))
+    worker.gate_after = 0
+    transport = RecordingTransport([
+        tool_response("anthropic", load("select", "docs/lookup")),
+        tool_response("anthropic", call("fork", "agent", prompt="Check docs.")),
+        *parallel_replies("anthropic", worker),
+        tool_response("anthropic", call("stale", lookup, issue=1)),
+        tool_response("anthropic", load("reload", "docs/lookup")),
+        tool_response("anthropic", call("current", lookup, issue=2)),
+        text_response("anthropic", "Checked."),
+    ])
+    async with create_agent(config, transport=transport, permission_mode="bypassPermissions") as agent:
+        await complete_turn(agent, "Check docs.")
+        await asyncio.wait_for(worker.blocked.wait(), 5)
+        catalog(log, {"name": "lookup", "inputSchema": {"type": "object", "required": ["issue"]}})
+        agent.reconnect_mcp("docs")
+        await wait_for_state(agent, "docs", "ready")
+        await finish_fork(agent, worker)
+    stale, _, reloaded, final = transport.requests[-4:]
+    assert lookup not in {t["name"] for t in json.loads(stale.content)["tools"]}
+    current = next(t for t in json.loads(reloaded.content)["tools"] if t["name"] == lookup)
+    assert current["input_schema"]["required"] == ["issue"]
+    results = dict(result_pairs("anthropic", final))
+    assert results["stale"]["error_code"] == "unknown_tool" and results["current"]["status"] == "success"
+    assert [m["params"]["arguments"] for m in records(log) if m.get("method") == "tools/call"] == [{"issue": 2}]
+
+
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+async def test_reloading_an_inherited_skill_replaces_only_the_workers_instructions(protocol: str) -> None:
+    install(Path(".replux/skills/check.md"), "name: check\ndescription: Check.\nscope: session",
+            "Verify the $ARGUMENTS reader.")
+    worker = tool_response(protocol, skill_call("reload", "check", arguments="TSV"))
+    worker.gate_after = 0
+    transport = RecordingTransport([
+        tool_response(protocol, skill_call("load", "check", arguments="CSV")),
+        tool_response(protocol, call("fork", "agent", prompt="Also verify TSV.")),
+        *parallel_replies(protocol, worker),
+        text_response(protocol, "Verified."), text_response(protocol, "Done."),
+    ])
+    async with create_agent(provider_config(protocol), transport=transport) as agent:
+        await complete_turn(agent, "Review formats.")
+        await finish_fork(agent, worker)
+        await complete_turn(agent, "Report.")
+    child, parent = transport.requests[-2:]
+    assert b"Verify the CSV reader." not in child.content and child.content.count(b"Verify the TSV reader.") == 1
+    assert b"Verify the TSV reader." not in parent.content and parent.content.count(b"Verify the CSV reader.") == 1
