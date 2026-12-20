@@ -1,8 +1,9 @@
 """Conversation-local ownership and delivery of delegated tasks."""
 
 import asyncio
-from collections.abc import Callable, Coroutine, Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Coroutine, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 from typing import Any, Protocol
@@ -14,6 +15,7 @@ from replux.tracing import TaskTrace, TraceRegistry
 
 
 MAX_ACTIVE_TASKS = 4
+FOREGROUND_SECONDS = 60.0
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,49 @@ class Task:
     worker: asyncio.Task[AgentResult]
     delivered: bool = False
     work_access: WorkAccess | None = None
+    _handoff: asyncio.Future[None] | None = None
+    _timer: asyncio.TimerHandle | None = None
+    _remaining: float = FOREGROUND_SECONDS
+    _approvals: int = 0
+
+    async def wait_foreground(self) -> None:
+        loop = asyncio.get_running_loop()
+        self._handoff = loop.create_future()
+        self._timer = loop.call_later(self._remaining, self.to_background)
+        try:
+            await asyncio.wait((self.worker, self._handoff), return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            # Turn cancellation still joins the worker and collects any completed operations.
+            if not self.request.background and not self.worker.cancelling():
+                self.worker.cancel()
+        finally:
+            self._timer.cancel()
+            self._timer = None
+            self._handoff = None
+
+    @contextmanager
+    def awaiting_approval(self) -> Iterator[None]:
+        """Parallel reads can queue for approval together. Pause until the last one leaves."""
+        loop = asyncio.get_running_loop()
+        if not self._approvals:
+            assert self._timer is not None
+            self._remaining = self._timer.when() - loop.time()
+            self._timer.cancel()
+        self._approvals += 1
+        try:
+            yield
+        finally:
+            self._approvals -= 1
+            if not self._approvals and self._handoff is not None:
+                self._timer = loop.call_later(self._remaining, self.to_background)
+
+    def to_background(self) -> None:
+        if self.worker.done() or self.worker.cancelling() or self._approvals:
+            return
+        assert self._handoff is not None and self._timer is not None
+        self._timer.cancel()
+        self.request = replace(self.request, background=True)
+        self._handoff.set_result(None)
 
     @property
     def status(self) -> str:
@@ -120,6 +165,7 @@ class TaskManager:
         self._tasks: dict[str, Task] = {}
         self._abort_turn = abort_turn
         self._failure: BaseException | None = None
+        self._interrupt: asyncio.Future[None] | None = None
 
     def _background_done(self, worker: asyncio.Task[AgentResult]) -> None:
         if worker.cancelled():
@@ -147,6 +193,24 @@ class TaskManager:
     @property
     def active(self) -> list[Task]:
         return [task for task in self._tasks.values() if not task.worker.done()]
+
+    @property
+    def foreground(self) -> list[Task]:
+        return [task for task in self.active if not task.request.background and not task.worker.cancelling()]
+
+    @property
+    def waiting(self) -> bool:
+        return self._interrupt is not None
+
+    def interrupt_wait(self) -> bool:
+        if self._interrupt is not None:
+            if not self._interrupt.done():
+                self._interrupt.set_result(None)
+            return True
+        tasks = self.foreground
+        for task in tasks:
+            task.to_background()
+        return bool(tasks)
 
     @property
     def undelivered(self) -> list[Task]:
@@ -177,7 +241,9 @@ class TaskManager:
         worker = asyncio.create_task(run(), name=request.task_id)
         task = Task(request, trace, worker)
         self._tasks[request.task_id] = task
-        if request.background:
+        if not request.background:
+            await task.wait_foreground()
+        if task.request.background:
             worker.add_done_callback(self._background_done)
             return ToolResult("success", f"Started {request.role.name} · {request.task_id}", details={
                 "task_id": request.task_id, "agent_type": request.role.name, "status": "running",
@@ -191,9 +257,19 @@ class TaskManager:
             if task_id not in self._tasks:
                 return error_result("unknown_task", f"Unknown Task ID in this Conversation: {task_id}.")
         tasks = [self._tasks[task_id] for task_id in task_ids]
-        # Stopping a wait must not cancel work started in a previous Turn.
-        waiting = any(not task.worker.done() for task in tasks)
-        await asyncio.wait([task.worker for task in tasks])
+        # A wait runs in its own serial group. Interrupting it consumes no reports.
+        pending = {task.worker for task in tasks if not task.worker.done()}
+        waiting = bool(pending)
+        if waiting:
+            self._interrupt = asyncio.get_running_loop().create_future()
+            try:
+                while pending:
+                    done, _ = await asyncio.wait(pending | {self._interrupt}, return_when=asyncio.FIRST_COMPLETED)
+                    if self._interrupt in done:
+                        return error_result("wait_interrupted", "The user stopped waiting. Background tasks continue.")
+                    pending.difference_update(done)
+            finally:
+                self._interrupt = None
         reports = tuple(task.result for task in tasks if not task.delivered)
         for task in tasks:
             task.delivered = True

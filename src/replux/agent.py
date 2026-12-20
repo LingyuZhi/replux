@@ -108,7 +108,7 @@ class _Conversation(Generic[ContextItem]):
     tools: ToolRegistry
     permissions: PermissionChecker
     agent_selectors: frozenset[str] = frozenset()
-    task: AgentTask | None = None
+    task: Task | None = None
     inherited_limits: set[str] | None = None
     skills: dict[str, ActivateSkill] = field(default_factory=dict)
     outer: tuple[ActivateSkill, ...] = ()
@@ -144,7 +144,7 @@ class _Conversation(Generic[ContextItem]):
             available &= self.inherited_limits
         if limits is not None:
             available &= limits
-        return self.task.role.restrict_tools(self.permissions.filter_tools(available))
+        return self.task.request.role.restrict_tools(self.permissions.filter_tools(available))
 
     def can_write(self) -> bool:
         """Include executable tools the worker can load in a later Step."""
@@ -328,6 +328,7 @@ class _Run(Generic[ContextItem]):
 
     reason: TurnReason = "step_limit"
     failure: str = ""
+    wait_interrupted: bool = False
     committed: bool = False
     reply: ModelResponse[ContextItem] | None = None
     operations: list[str] = field(default_factory=list)
@@ -1327,6 +1328,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         return self._child_result(f"Forked Skill {skill.name}", child)
 
     def _child_result(self, title: str, child: _Run[ContextItem]) -> ToolResult:
+        if child.wait_interrupted:
+            return error_result("wait_interrupted", "\n".join([title, *child.operations]))
         report = [f"{title} · {child.reason}"]
         if child.reply is not None:
             report.append(child.reply.text)
@@ -1393,13 +1396,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         parent_step: int,
     ) -> AgentResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
-        trace = self.tasks.traces.tasks[task.task_id]
+        active = self.tasks.all[task.task_id]
+        trace = active.trace
         child_adapter = parent.adapter.for_model(trace.model)
         child_adapter.trace = trace
         tools = parent.chat.tools.fork(TASK_TOOLS)
         child_chat = _Conversation[ContextItem](
             self._prefix.copy(), tools, parent.chat.permissions.fork(session=tools.session),
-            task=task, inherited_limits=parent.chat.limits,
+            task=active, inherited_limits=parent.chat.limits,
         )
         if self.skills and not task.role.read_only:
             tools.register(LoadSkillTool(self.skills, partial(self._resolve_for_load, chat=child_chat), inline_only=True))
@@ -1433,7 +1437,6 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._mcp.task_selection(tools, child_chat.task_tools)
             if self._mcp is not None and not task.role.read_only else nullcontext()
         )
-        active = self.tasks.all[task.task_id]
         if scope == "work" and not task.role.read_only:
             active.work_access = child_chat
         try:
@@ -1790,6 +1793,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                     raise stop
                 if state.budget.step == state.budget.max_steps:
                     break
+                # Return control through any enclosing Fork Skills before another decision can repeat the wait.
+                if any(result.error_code == "wait_interrupted" for _, result in paired):
+                    run.wait_interrupted = True
+                    run.reason = "completed"
+                    break
                 # A local stop needs no follow-up decision. Other results and answers still need processing.
                 outcomes = [result for _, result in paired if result.status != "skipped"]
                 if outcomes and (interview is None or interview.response is None) and all(
@@ -1843,7 +1851,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         if decision.effect == "ask":
             if spawning and (error := self.tasks.capacity_error()):
                 return error
-            if state.chat.task is not None and state.chat.task.background:
+            if state.chat.task is not None and state.chat.task.request.background:
                 return self._permission_denied(
                     "background", f"{decision.reason} Background tasks cannot ask for approval.", decision.reason,
                 )
@@ -1880,7 +1888,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             )
             request_id = f"perm_{secrets.token_hex(8)}"
             future: asyncio.Future[PermissionResolution] = asyncio.get_running_loop().create_future()
-            task_id = state.chat.task.task_id if state.chat.task else None
+            task = state.chat.task.request if state.chat.task else None
+            task_id = task.task_id if task else None
             self._pending_permissions[request_id] = _PendingPermission(future, allowed_decisions, task_id)
             pending.append(
                 PermissionRequested(
@@ -1895,7 +1904,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     mcp_selection=prepared.mcp_selection,
                     plan_verification=prepared.plan_verification,
                     skill_tool=prepared.skill_tool,
-                    task=state.chat.task,
+                    task=task,
                 )
             )
             ready.set()
@@ -2101,9 +2110,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                     if isinstance(permission, PermissionDecision):
                         if activity:
                             activity.status = "approval"
-                        permission = await self._await_permission(
-                            call, prepared, summary, permission, rules_version, pending, ready, owner, state, scope,
-                        )
+                        with state.chat.task.awaiting_approval() if state.chat.task else nullcontext():
+                            permission = await self._await_permission(
+                                call, prepared, summary, permission, rules_version, pending, ready, owner, state, scope,
+                            )
                     prepared = permission or tools.unavailable(call.name, offered, scope=scope) or prepared
             except asyncio.CancelledError:
                 reason = (

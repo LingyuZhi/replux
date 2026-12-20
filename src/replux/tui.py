@@ -653,8 +653,14 @@ class Composer(Vertical):
         if not self._agent.is_idle:
             self.update_budget()
         hint = self.query_one("#activity-hint", Static)
-        can_escape = self._can_escape and not self.prompt.menu.display
-        message = "Esc or Ctrl+C to cancel" if can_escape else "Ctrl+C to cancel"
+        if not self._can_escape or self.prompt.menu.display or self.app.screen is not self.app.default_screen:
+            message = "Ctrl+C to cancel"
+        elif self._agent.tasks.waiting:
+            message = "Esc to stop waiting · Ctrl+C to cancel"
+        elif self._agent.tasks.foreground:
+            message = "Esc to background · Ctrl+C to cancel"
+        else:
+            message = "Esc or Ctrl+C to cancel"
         if hint.content != message:
             hint.update(message)
         self.query_one("#activity-dot", Static).update("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[self._frame % 10])
@@ -866,7 +872,8 @@ class RepluxApp(App[None]):
         elif panel is None:
             if event.key != "escape" or not self._generating:
                 return
-            self.action_cancel_or_quit()
+            if not self._agent.tasks.interrupt_wait():
+                self.action_cancel_or_quit()
         elif event.key == "tab" and self.focused is self._composer.prompt and isinstance(panel, (QuestionPanel, PlanReview)):
             self._focus_panel(panel)
         elif isinstance(panel, QuestionPanel):

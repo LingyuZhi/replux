@@ -23,7 +23,8 @@ from tests.test_tool_batch import read_call, result_pairs
 from tests.tui_support import screen_text, text_position
 
 
-async def test_ctrl_c_joins_only_this_turns_workers_and_quit_stops_the_older_task() -> None:
+@pytest.mark.parametrize("handoff", [False, True])
+async def test_ctrl_c_joins_only_this_turns_workers_and_quit_stops_the_older_task(handoff: bool) -> None:
     old, foreground = ControlledSSE(gate_after=0), ControlledSSE(gate_after=0)
 
     def respond(request: httpx.Request) -> ControlledSSE:
@@ -45,6 +46,13 @@ async def test_ctrl_c_joins_only_this_turns_workers_and_quit_stops_the_older_tas
         await pilot.press("enter")
         await foreground.blocked.wait()
         pid = int(await wait_for_text(Path("pid")))
+        if handoff:
+            parent = ControlledSSE(gate_after=0)
+            transport.enqueue(parent)
+            await pilot.press("escape")
+            await parent.blocked.wait()
+            assert not foreground.closed and not old.closed
+            assert dict(result_pairs("anthropic", transport.requests[-1]))["now"]["details"]["status"] == "running"
         foreground.release_close.clear()
         try:
             await pilot.press("ctrl+c")
