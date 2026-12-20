@@ -46,8 +46,10 @@ from replux.permissions.classifier import AutoClassifier
 from replux.tasks import AgentResult, Task, TaskManager, TaskReport
 from replux.tracing import TaskTrace, ToolActivity
 from replux.tool_budget import budget_tool_results, result_index_entries
-from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
-from replux.tools.agent import AgentTask, AgentTool, AgentWait
+from replux.tools import (
+    PreparedToolCall, ToolDefinition, ToolRegistry, ToolResult, create_default_registry, summarize_arguments,
+)
+from replux.tools.agent import FORK, AgentTask, AgentTool, AgentWait
 from replux.tools.base import READ_ONLY_SCOPES, RegisteredTool, ToolScope, error_result
 from replux.tools.compact_context import CompactionRequest
 from replux.tools.load_skill import LoadSkillTool, SkillLoaded, fork_operation
@@ -109,6 +111,7 @@ class _Conversation(Generic[ContextItem]):
     permissions: PermissionChecker
     agent_selectors: frozenset[str] = frozenset()
     task: Task | None = None
+    fork_tools: list[ToolDefinition] | None = None
     inherited_limits: set[str] | None = None
     skills: dict[str, ActivateSkill] = field(default_factory=dict)
     outer: tuple[ActivateSkill, ...] = ()
@@ -225,6 +228,21 @@ class _Conversation(Generic[ContextItem]):
                 start = replace(self.starts[index], seq=index - len(self.starts), offset=len(child.messages))
                 child.starts.append(start)
                 child.messages.extend(deepcopy(adapter.after_prefix_change(self.step_items(index))))
+
+    def inherit_request(self, parent: "_Conversation[ContextItem]", request: APIPayload[ContextItem]) -> None:
+        """Copy the native decision input, including uncommitted messages, without charging worker Steps."""
+        context = request["context"]
+        # Replay can insert Skill prompts or omit signed blocks. Locate the surviving Step starts
+        # by their original messages so the compactor never cuts a call away from its result.
+        markers = {id(parent.messages[start.offset]) for start in parent.starts}
+        offsets = [index for index, item in enumerate(context) if id(item) in markers] or [len(self.messages)]
+        self.starts = [_StepStart(index - len(offsets), offset) for index, offset in enumerate(offsets)]
+        # Reuse the complete prefix on the first decision. Later Steps can compact it normally.
+        self.retained = len(self.starts)
+        self.resuming = True
+        self.messages = deepcopy(context)
+        self.fork_tools = request["tools"]
+        self.skills = parent.skills.copy()
 
     def change_model(self, adapter: ProtocolAdapter[ContextItem]) -> None:
         """Discard model-bound thinking while preserving the native Step boundaries."""
@@ -347,11 +365,12 @@ class _PendingInput(Generic[ContextItem]):
 
 
 @dataclass
-class _ToolBatch:
+class _ToolBatch(Generic[ContextItem]):
     session: Session | None
     turn_id: int
     step: int
     groups: tuple[ExecutionGroup, ...]
+    request: APIPayload[ContextItem]
     finished: dict[str, ToolFinished] = field(default_factory=dict)
     activities: dict[str, ToolActivity] = field(default_factory=dict)
 
@@ -379,7 +398,7 @@ class _Interview(Generic[ContextItem]):
 
     context: list[ContextItem]
     response: ModelResponse[ContextItem] | None = None
-    batch: _ToolBatch | None = None
+    batch: _ToolBatch[ContextItem] | None = None
     failure: AgentFailed | None = None
 
 
@@ -1097,6 +1116,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         replacing = name in chat.skills
         model = state.adapter.model
         chat.skills[name] = activation
+        chat.fork_tools = None
         state.adapter = self._sync_skills(chat, state.adapter, state.base_model)
         if chat.task is None:
             self._adapter = state.adapter
@@ -1122,12 +1142,18 @@ class Agent(LLMClient, Generic[ContextItem]):
                 prefix = pending.skill_replay
             else:
                 # Preserve the prefix used to sign each Step until replacement or compaction.
-                prefix = [*prefix, *(adapter.user_message(item.prompt()) for item in chat.skills.values())]
+                prompts = [adapter.user_message(item.prompt()) for item in chat.skills.values()]
+                if chat.task and chat.task.request.role is FORK:
+                    # Inherited prompts can still be present in the retained suffix.
+                    prompts = [prompt for prompt in prompts if prompt not in prefix]
+                prefix = [*prefix, *prompts]
                 if history is None:
                     pending.skill_replay = prefix
         payload = assembleAPIPayload(
             pending.scope, chat.tools, prefix, items, allowed_tools=chat.limits,
         )
+        if chat.fork_tools is not None:
+            payload["tools"] = chat.fork_tools
         context = payload["context"]
         if chat.resume_reminder is not None:
             # Keep this one-request reminder outside the committed Step.
@@ -1138,6 +1164,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             ))
         feedback_at = len(context)
         context.extend(pending.messages)
+        if chat.fork_tools is not None and chat.latest_request is None and not pending.steps:
+            # Keep the assignment immediately adjacent to the inherited decision input.
+            feedback_at = len(context)
         budget = adapter.context_budget(
             payload["system_prompt"], context, payload["tools"], calibrate=history is None,
         )
@@ -1394,6 +1423,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         scope: ToolScope,
         parent: _LoopState[ContextItem],
         parent_step: int,
+        fork: APIPayload[ContextItem] | None,
     ) -> AgentResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
         active = self.tasks.all[task.task_id]
@@ -1407,6 +1437,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         if self.skills and not task.role.read_only:
             tools.register(LoadSkillTool(self.skills, partial(self._resolve_for_load, chat=child_chat), inline_only=True))
+        if fork is not None:
+            child_chat.inherit_request(parent.chat, fork)
         child_state = _LoopState(
             turn=parent.turn,
             chat=child_chat,
@@ -1432,15 +1464,22 @@ class Agent(LLMClient, Generic[ContextItem]):
             "verification and remaining work as applicable. Explain any blocked work. Do not delegate, "
             "ask the user questions or submit a formal Plan.</system-reminder>"
         )
-        messages = [child_adapter.user_message(reminder), child_adapter.user_message(task.prompt)]
+        messages = (
+            [child_adapter.user_message(f"{reminder}\nAssignment: {task.prompt}")] if fork is not None
+            else [child_adapter.user_message(reminder), child_adapter.user_message(task.prompt)]
+        )
         selection = (
-            self._mcp.task_selection(tools, child_chat.task_tools)
+            self._mcp.task_selection(
+                tools, child_chat.task_tools, selected={tool.name for tool in fork["tools"]} if fork else None,
+            )
             if self._mcp is not None and not task.role.read_only else nullcontext()
         )
         if scope == "work" and not task.role.read_only:
             active.work_access = child_chat
         try:
             with selection:
+                if child_chat.skills:
+                    self._sync_skills(child_chat, child_adapter, trace.model)
                 await self._run_steps(
                     child_state, run, "investigation" if task.role.read_only else scope, None,
                     user_input=task.prompt, initial_messages=messages,
@@ -1546,7 +1585,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                 next_input.steps.clear()
 
             def prepare_results(
-                batch: _ToolBatch, pairs: list[tuple[ToolCall, ToolResult]], decision: int,
+                batch: _ToolBatch[ContextItem], pairs: list[tuple[ToolCall, ToolResult]], decision: int,
             ) -> list[ContextItem]:
                 selected = budget_tool_results(
                     adapter, chat.messages, pairs, state.session, adapter.context_window,
@@ -1630,7 +1669,13 @@ class Agent(LLMClient, Generic[ContextItem]):
                     thinking.clear()
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
-                    offered = chat.tools.offered_tools(payload["tools"])
+                    if chat.fork_tools is not None:
+                        # The model sees the parent's schemas. Only local task tools may execute.
+                        limits = chat.limits
+                        assert limits is not None
+                        offered = chat.tools.offered_tools(tool for tool in payload["tools"] if tool.name in limits)
+                    else:
+                        offered = chat.tools.offered_tools(payload["tools"])
                     if source == "recovery" and not chat.resuming:
                         request = adapter.stream_response(**payload, recovery=True)
                     else:
@@ -1722,7 +1767,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 text.clear()
                 thinking.clear()
                 usage, pending_usage = pending_usage, None
-                batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups)
+                payload["context"] = response.request_context
+                batch = _ToolBatch(archive, turn_id, step if archive is None else turn.archive_step, groups, payload)
                 interview = None
                 if state.share_turn_events and RequestUserInputTool.name in offered and AgentTool.name in offered and any(
                     call.name == AgentTool.name for call in response.tool_calls
@@ -1830,10 +1876,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         """Return a pending question, an immediate rejection or None to proceed."""
         spawning = prepared.name == AgentTool.name and prepared.params["action"] == "spawn"
         if spawning:
-            selector = agent_selector(prepared.params["subagent_type"])
+            role = prepared.params["subagent_type"]
+            selector = agent_selector(role)
             limits = state.chat.limits
             if limits is not None and selector not in limits:
-                return error_result("skill_denied", f"The active Skills do not allow {selector}.")
+                return error_result("skill_denied", f"The active Skills do not allow {selector if role else 'Fork'}.")
         decision = await state.chat.permissions.check(
             prepared.name,
             prepared.params,
@@ -1996,7 +2043,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             await turn.events.emit(usage)
             return
         interview.response = response
-        interview.batch = _ToolBatch(None, turn.id, step, self._execution_groups(response.tool_calls, state.chat.tools))
+        interview.batch = _ToolBatch(
+            None, turn.id, step, self._execution_groups(response.tool_calls, state.chat.tools), payload,
+        )
         await self._execute_batch(
             state, _PendingInput([], [], scope), response.tool_calls,
             self._tools.offered_tools(payload["tools"]), interview.batch, usage,
@@ -2004,7 +2053,7 @@ class Agent(LLMClient, Generic[ContextItem]):
 
     async def _execute_batch(
         self, state: _LoopState[ContextItem], next_input: _PendingInput[ContextItem], calls: Sequence[ToolCall],
-        offered: dict[str, RegisteredTool], batch: _ToolBatch, usage: StepCacheUsage,
+        offered: dict[str, RegisteredTool], batch: _ToolBatch[ContextItem], usage: StepCacheUsage,
         interview: _Interview[ContextItem] | None = None,
     ) -> asyncio.CancelledError | None:
         turn = state.turn
@@ -2056,7 +2105,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self,
         calls: Sequence[ToolCall],
         offered: dict[str, RegisteredTool],
-        batch: _ToolBatch,
+        batch: _ToolBatch[ContextItem],
         pending: deque[PermissionRequested | ToolStarted | ToolFinished],
         state: _LoopState[ContextItem],
         next_input: _PendingInput[ContextItem],
@@ -2147,6 +2196,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                         result = await prepared.execute()
                     if isinstance(result, SkillLoaded):
                         result = await self._load_skill(state, next_input, result)
+                    elif call.name == "load_mcp_tools" and result.details.get("loaded"):
+                        state.chat.fork_tools = None
                     elif isinstance(result, AgentWait):
                         result = await self.tasks.wait(result.task_ids)
                     elif isinstance(result, AgentTask):
@@ -2161,7 +2212,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 question_task.add_done_callback(lambda _: ready.set())
                                 running.add(question_task)
                                 interview = None
-                            return await self._run_to_completion(request, scope=scope, parent=state, parent_step=step)
+                            return await self._run_to_completion(
+                                request, scope=scope, parent=state, parent_step=step,
+                                fork=batch.request if request.role is FORK else None,
+                            )
 
                         trace = TaskTrace(
                             turn_id=turn.id, call_id=call.id, scope=scope, permission_mode=self.permission_mode,

@@ -93,6 +93,7 @@ class _ToolArguments:
 class ModelResponse(Generic[ContextItem]):
     """One complete model response, kept in native form for replay."""
 
+    request_context: list[ContextItem]
     context_items: tuple[ContextItem, ...]
     stop_reason: str
     input_tokens: int | None
@@ -766,7 +767,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                     raise IncompleteReplyError("Reply incomplete: tool call arguments are not a JSON object.")
                 calls.append(ToolCall(block.id, block.name, raw))
             response = ModelResponse[MessageParam](
-                ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
+                messages, ({"role": "assistant", "content": content},), stop_reason, input_tokens, output_tokens, tuple(calls),
                 "".join(block.text for block in content if block.type == "text"),
             )
             if bound and purpose == "decision":
@@ -948,6 +949,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             if purpose == "decision":
                 self._last_input = RequestInput(config.model, system_prompt, definitions, context, input_tokens)
             yield ModelResponse(
+                context,
                 # Only replay output items; response metadata is not conversation input.
                 tuple(cast(ResponseInputItemParam, item.to_dict()) for item in final.output),
                 final.status,

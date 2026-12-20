@@ -1,4 +1,4 @@
-"""Delegate work to named roles."""
+"""Delegate work to a named role or fork the current request."""
 
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -13,6 +13,15 @@ from replux.agent_definitions import BUILTIN_AGENTS, AgentDefinition, agent_sele
 from replux.tools.base import PreparedToolCall, Tool, ToolParams, ToolResult, ToolScope, error_result
 
 
+FORK = AgentDefinition(
+    name="Fork", description="Omit subagent_type for a background Fork of this context.",
+    instructions=(
+        "Work only on the assignment below. Perform permitted actions directly. Use only inline Skills. "
+        "Do not start a conversation or request confirmation. Report to the parent in short sections as applicable."
+    ),
+)
+
+
 class AgentParams(ToolParams):
     action: Literal["spawn", "wait"] = "spawn"
     subagent_type: str = Field(default_factory=str, pattern=r"\S")
@@ -25,8 +34,8 @@ class AgentParams(ToolParams):
         if self.action == "wait":
             if not self.task_ids or self.model_fields_set - {"action", "task_ids"}:
                 raise ValueError("Use wait with only task_ids, a nonempty list of Task IDs.")
-        elif not self.subagent_type or not self.prompt or self.task_ids:
-            raise ValueError("Use spawn with subagent_type and prompt. Only wait accepts task_ids.")
+        elif not self.prompt or self.task_ids:
+            raise ValueError("Use spawn with prompt. Only wait accepts task_ids.")
         return self
 
 
@@ -54,11 +63,12 @@ class AgentTool(Tool[AgentParams]):
 
     def describe(self, limits: set[str] | None = None) -> str:
         roles = (role for role in self.roles.values() if limits is None or agent_selector(role.name) in limits)
+        fork = FORK.description + " " if limits is None or agent_selector("") in limits else ""
         return (
             "Honor explicit requests to delegate or forbid it. Do simple reads and local edits directly. "
-            "Spawn up to four tasks in fresh contexts with subagent_type and prompt (goal, scope, result). "
-            "Batch run_in_background calls for IDs. Assign separate files in the shared workspace. "
-            "No isolation, merge or rollback. Wait with task_ids. Review blocked work against the user's request. "
+            "Spawn up to four tasks with prompt (goal, scope, result). Set subagent_type for fresh context. "
+            f"{fork}Use run_in_background for IDs. Wait with task_ids. Assign separate files in the shared workspace. "
+            "No isolation, merge or rollback. Review blocked work against the request. "
             "Research first. Ask independent questions via request_user_input alone each round. Await evidence and answers.\n"
             + "\n".join(f"- {role.name}: {role.description}" for role in roles)
         )
@@ -77,7 +87,7 @@ class AgentTool(Tool[AgentParams]):
         if isinstance(prepared, ToolResult) or prepared.params["action"] == "wait":
             return prepared
         name = prepared.params["subagent_type"]
-        if name not in self.roles:
+        if name and name not in self.roles:
             if name in self.errors:
                 return error_result("invalid_agent", self.errors[name])
             return error_result("unknown_agent", f"Unknown agent role: {name}.")
@@ -88,5 +98,6 @@ class AgentTool(Tool[AgentParams]):
             return AgentWait("success", "Wait requested.", task_ids=tuple(dict.fromkeys(params.task_ids)))
         return AgentTask(
             "success", "Task requested.", task_id=f"task_{secrets.token_hex(6)}",
-            role=self.roles[params.subagent_type], prompt=params.prompt, background=params.run_in_background,
+            role=self.roles[params.subagent_type] if params.subagent_type else FORK,
+            prompt=params.prompt, background=not params.subagent_type or params.run_in_background,
         )

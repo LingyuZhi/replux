@@ -286,7 +286,7 @@ class MCPManager:
 
     @contextmanager
     def task_selection(
-        self, registry: ToolRegistry, restrict: Callable[[set[str]], set[str]],
+        self, registry: ToolRegistry, restrict: Callable[[set[str]], set[str]], *, selected: set[str] | None = None,
     ) -> Iterator[None]:
         """Share connections, but keep each task's selections local across catalog refreshes."""
         loader = LoadMCPTools()
@@ -302,6 +302,8 @@ class MCPManager:
                         continue
                     if source not in local:
                         local[source] = copy(source)
+                        if selected is not None:
+                            local[source].loaded = source.name in selected
                     tools.append(local[source])
                 servers[name] = (client.summary, tuple(tools))
             self._register(registry, loader, servers)

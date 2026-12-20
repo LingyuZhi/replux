@@ -12,6 +12,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 import yaml
 
+from replux.agent_definitions import agent_selector
 from replux.frontmatter import parse_fields, project_directories, read_markdown
 from replux.mcp_schema import input_schema_error
 
@@ -156,8 +157,9 @@ def allowed_tools(active: Iterable[ActivateSkill], agent_selectors: frozenset[st
     # Intersect roles, so a general grant cannot widen a narrower Skill.
     for tools in limits:
         if "agent" in tools:
-            tools.remove("agent")
             tools.update(agent_selectors)
+            # Only a general grant covers a spawn without a named role.
+            tools.add(agent_selector(""))
         if "investigate" in tools:
             tools.remove("investigate")
             tools.add("agent(Explore)")
