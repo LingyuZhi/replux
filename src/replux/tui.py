@@ -121,14 +121,8 @@ def _skill_summary_usage(event: CompactionUsage) -> str:
     return f"History summary for {event.skill} · " + (" · ".join(parts) or "Usage unavailable")
 
 
-def _task_card(context: str) -> Static:
-    report = json.loads(context.partition("<task-notification>")[2].removesuffix("</task-notification>"))
-    source = f"Task notification · Turn {report['parent_turn_id']} · Tool Call {report['call_id']}"
-    identity = f"{report['agent_type']} · {report['task_id']} · {report['status']}"
-    body = report["result"].removeprefix(identity).lstrip()
-    path = report.get("result_path")
-    text = "\n".join(filter(None, (source, identity, body, f"Full report: {path}" if path else "")))
-    return Static(text, classes="task-notification", markup=False)
+def _task_card(notice: TaskNotification) -> Static:
+    return Static(notice.message, classes="task-notification", markup=False)
 
 
 async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Recovery) -> None:
@@ -146,8 +140,8 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
         await show_notes(turn.turn_id, 0)
         for step in turn.steps:
             if turn.committed:
-                for context in step.notifications:
-                    await content.mount(_task_card(context))
+                for notification in step.notifications:
+                    await content.mount(_task_card(notification))
             if step.fork_result:
                 await content.mount(Static(step.fork_result, classes="turn-status", markup=False))
             if step.thinking.strip():
@@ -180,8 +174,8 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
         if turn.duration_seconds is not None:
             await _show_outcome(content, turn.reason, turn.duration_seconds)
         await show_notes(turn.turn_id, None)
-        for _, context in turn.task_reports:
-            await content.mount(_task_card(context))
+        for _, notification in turn.task_reports:
+            await content.mount(_task_card(notification))
     if recovery.invalid or recovery.unknown or recovery.interrupted:
         report = (
             f"Recovered {len(turns)} Turn{'s' if len(turns) != 1 else ''} · "
@@ -1438,7 +1432,7 @@ class RepluxApp(App[None]):
                 reply = None
                 text = ""
             elif isinstance(event, TaskNotification):
-                await transcript.mount(_task_card(event.context))
+                await transcript.mount(_task_card(event))
             elif isinstance(event, AgentNotification):
                 await transcript.mount(Static(event.message, classes="turn-status", markup=False))
             elif isinstance(event, AgentFailed):

@@ -9,9 +9,10 @@ from pathlib import Path
 from typing import Any, get_args
 
 from replux.compaction import extract_summary
-from replux.events import CompactionFinished, CompactionSource, TurnReason
+from replux.events import CompactionFinished, CompactionSource, TaskNotification, TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.plan import PlanDelivery, parse_legacy_plan
+from replux.tasks import restore_notification
 from replux.tools import ToolResult
 from replux.tools.agent import AgentTool
 from replux.tools.base import CommandLog
@@ -61,7 +62,7 @@ class SavedStep:
     plan_drafts: dict[str, str] = field(default_factory=dict)
     review_context: str | None = None
     fork_result: str = ""
-    notifications: tuple[str, ...] = ()
+    notifications: tuple[TaskNotification, ...] = ()
 
     def pairs(self) -> Iterator[tuple[ToolCall, SavedResult]]:
         """Replay in call order, independent of the order in which reads finished."""
@@ -115,7 +116,7 @@ class SavedTurn:
     committed: bool = False
     damaged: bool = False
     rejected_step: int | None = None
-    task_reports: list[tuple[int, str]] = field(default_factory=list)
+    task_reports: list[tuple[int, TaskNotification]] = field(default_factory=list)
 
     def recover_results(self) -> int:
         unknown = 0
@@ -160,10 +161,14 @@ class SavedCompaction:
     source: CompactionSource
     before_tokens: int
     after_tokens: int
+    task_request_seqs: list[int] = field(default_factory=list)
 
     def matches(self, steps: dict[int, SavedTurn], ordered: list[int], positions: dict[int, int]) -> bool:
         if self.covered_through not in positions:
             return False
+        for seq in self.task_request_seqs:
+            if seq not in steps or steps[seq].steps[0].seq != seq or steps[seq].user_input is None:
+                return False
         start = positions[self.covered_through] + 1
         if ordered[start:start + len(self.retained_steps)] != self.retained_steps:
             return False
@@ -231,7 +236,7 @@ def _assistant(row: dict[str, Any], protocol: str) -> SavedStep:
     if "notifications" in row:
         notices = row["notifications"]
         _require(isinstance(notices, list) and all(isinstance(item, str) for item in notices))
-        step.notifications = tuple(notices)
+        step.notifications = tuple(restore_notification(item) for item in notices)
     if not step.native:
         _require(not calls and not step.feedback)
         return step
@@ -273,8 +278,11 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
     last = turn.steps[-1] if turn.steps else None
     plan = PlanDelivery()
     if reason == "completed":
-        if last is None or not last.native or last.step != step:
+        if last is None or last.step != step:
             raise ValueError("Missing final response")
+        if not last.native:
+            # A direct Fork Skill stopped during a wait saves its operations without a final Reply.
+            _require(bool(last.fork_result) and not last.text)
         if last.calls and row.get("plan") is None:
             # An interrupted wait also ends its enclosing Fork Skill without another decision.
             interrupted = any(
@@ -425,15 +433,18 @@ class Recovery:
         summary = _text(row, "summary")
         _require(extract_summary(f"<summary>\n{summary}\n</summary>", prefix=()) is not None)
         retained = row["retained_steps"]
+        task_requests = row.get("task_request_seqs", [])
+        _require(isinstance(task_requests, list))
         _require(isinstance(retained, list) and bool(retained))
         _require(all(type(seq) is int and 0 < seq < row["seq"] for seq in [
-            *retained, row["covered_through"], row["request_seq"],
+            *retained, *task_requests, row["covered_through"], row["request_seq"],
         ]))
         _require(row["plan_seq"] is None or type(row["plan_seq"]) is int and 0 < row["plan_seq"] <= retained[-1])
         source, before, after = row["source"], row["before_tokens"], row["after_tokens"]
         _require(source in get_args(CompactionSource) and type(before) is int and type(after) is int and before > after > 0)
         self._summaries.append((row["seq"], SavedCompaction(
             summary, row["covered_through"], retained, row["request_seq"], row["plan_seq"], source, before, after,
+            task_requests,
         )))
         self._note(turn, CompactionFinished("completed", source=source, before_tokens=before, after_tokens=after))
         if turn is not None and rejected:

@@ -15,11 +15,13 @@ from replux.events import (
 from replux.tui import RepluxApp, UserMessage
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages
 from tests.test_background_tasks import background, start_pair
+from tests.test_compaction_recovery import overflow
 from tests.test_load_skill_ui import assert_tool_pairs
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_plan_delivery import PLAN, plan_response
+from tests.test_request_user_input import FORMAT
 from tests.test_run_command import command_call
 from tests.test_sessions_ui import memory_response, submit
 from tests.test_skills_ui import install
@@ -167,6 +169,39 @@ async def test_review_defers_wakeup_and_an_automatic_turn_cannot_replace_a_pendi
         assert result_pairs("anthropic", request)[-1][1]["status"] == "error"
 
 
+async def test_reports_wait_for_the_answer_then_join_the_next_decision_together() -> None:
+    first = ControlledSSE(reply_events(text="Format supported."), gate_after=0)
+    second = ControlledSSE(reply_events(text="Use one object."), gate_after=0)
+    question = tool_response("anthropic", call("ask", "request_user_input", questions=[FORMAT]))
+    transport = start_pair("anthropic", first, second, question)
+    transport.enqueue(text_response("anthropic", "One JSON object."))
+    agent = create_agent(provider_config(), transport=transport)
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(112, 44)) as pilot, asyncio.timeout(8):
+        app.query_one("#prompt", TextArea).text = "Choose the export format."
+        await pilot.press("enter")
+        while "Which format?" not in screen_text(app):
+            await pilot.pause()
+        await pilot.press("down")
+        choice = app.focused
+        first.release.set()
+        second.release.set()
+        await first.closing.wait()
+        await second.closing.wait()
+        await pilot.pause(0.3)
+        assert app.focused is choice and "Which format?" in screen_text(app)
+        assert len(transport.requests) == 4 and "Task notification" not in screen_text(app)
+        await pilot.press("enter")
+        await app.workers.wait_for_complete()
+        await pilot.pause(0.3)
+        assert len(transport.requests) == 5 and screen_text(app).count("Task notification") == 2
+        final = transport.requests[-1]
+        assert_tool_pairs("anthropic", final, ["formats", "options", "ask"])
+        assert dict(result_pairs("anthropic", final))["ask"]["details"]["data"]["answers"][0]["answer"] == "JSON"
+        assert final.content.count(b"Format supported.") == final.content.count(b"Use one object.") == 1
+        assert len(agent.session.read_turns()) == 1
+
+
 async def test_queued_implementation_consumes_reports_after_compaction_without_another_turn() -> None:
     worker = ControlledSSE(reply_events(text="Confirmed old API."), gate_after=0)
     delivery = plan_response("anthropic")
@@ -246,6 +281,79 @@ async def test_compacted_goal_and_later_instructions_survive_without_giving_a_re
     evidence = json.loads(memory["content"])["exchanges"]
     assert [item["user"] for item in evidence if "user" in item] == [goal, change]
     assert claim.encode() not in extraction.content
+
+
+@pytest.mark.parametrize("timing", ["retry", "mid_turn"])
+async def test_automatic_compaction_retains_the_original_goal_and_corrections_on_resume(timing: str) -> None:
+    goal = "Check access for guest exports."
+    correction = "Preserve the public alias."
+    worker = ControlledSSE(reply_events(text="Located the export."), gate_after=0)
+    transport = RecordingTransport([
+        tool_response("anthropic", background("exports")), worker, text_response("anthropic", OLD_REPLY),
+        text_response("anthropic", "Will do."), text_response("anthropic", "Still checking."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(8):
+        await complete_turn(agent, goal)
+        await complete_turn(agent, correction)
+        await complete_turn(agent, "How far along are you?")
+        worker.release.set()
+        while agent.tasks.active:
+            await asyncio.sleep(0.01)
+        if timing == "retry":
+            transport.enqueue(overflow("anthropic"))
+        else:
+            transport.enqueue(tool_response("anthropic", read_call("inspect", "missing")),
+                              tool_response("anthropic", call("compact", "compact_context", focus="Keep constraints.")))
+        transport.enqueue(text_response("anthropic", RESPONSE), text_response("anthropic", "Evidence received."),
+                          text_response("anthropic", "The alias is unchanged."))
+        events = [event async for event in agent.stream_reply()]
+        assert [e.reason for e in events if isinstance(e, CompactionFinished)] == ["completed"]
+        assert len([e for e in events if isinstance(e, TaskNotification)]) == 1
+        agent.switch_session(agent.session.meta.id)
+        await complete_turn(agent, "What did I request?")
+    for request in transport.requests[-2:]:
+        assert OLD_REPLY.encode() not in request.content
+        assert goal.encode() in request.content and correction.encode() in request.content
+
+
+@pytest.mark.parametrize("wait", [False, True])
+async def test_earlier_task_joining_an_automatic_turn_supplies_its_original_constraints(wait: bool) -> None:
+    first_goal = "Check roles. Do not create a new file."
+    later_goal = "Also check the defaults."
+    first = ControlledSSE(reply_events(text="Role evidence."), gate_after=0)
+    later = ControlledSSE(reply_events(text="Default evidence."), gate_after=0)
+    transport = RecordingTransport([
+        tool_response("anthropic", background("roles")), first, text_response("anthropic", "Checking roles."),
+        tool_response("anthropic", background("defaults")), later, text_response("anthropic", "Checking defaults."),
+    ])
+    async with create_agent(provider_config(), transport=transport, permission_mode="auto") as agent, asyncio.timeout(8):
+        events = await complete_turn(agent, first_goal)
+        [task_id] = [e.result.details["task_id"] for e in events if isinstance(e, ToolFinished)]
+        await complete_turn(agent, later_goal)
+        later.release.set()
+        while len(agent.tasks.active) > 1:
+            await asyncio.sleep(0.01)
+        initial = call("join", "agent", action="wait", task_ids=[task_id]) if wait else read_call("read", "rules")
+        decision = tool_response("anthropic", initial)
+        decision.gate_after = 0
+        transport.enqueue(decision, tool_response("anthropic", command_call("check", "touch receipt")),
+                          text_response("anthropic", '{"decision":"ask","reason":"The user forbids new files."}'),
+                          text_response("anthropic", "No changes."))
+        stream = agent.stream_reply()
+        await decision.blocked.wait()
+        if not wait:
+            first.release.set()
+            await first.closing.wait()
+        decision.release.set()
+        async for event in stream:
+            if isinstance(event, ToolStarted) and event.call_id == "join":
+                first.release.set()
+            if isinstance(event, PermissionRequested):
+                agent.resolve_permission(event.request_id, "deny")
+    [review] = request_messages("anthropic", transport.requests[-2])
+    instructions = json.loads(review["content"])["user_input"]
+    assert first_goal in instructions and later_goal in instructions and "evidence" not in instructions
+    assert not Path("receipt").exists()
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

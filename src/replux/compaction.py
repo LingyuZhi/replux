@@ -56,8 +56,8 @@ current progress and a next step consistent with the latest request. Write None 
 Prefer real user messages verbatim in chronological order. If space is limited, select the most relevant.
 Replux retains the session environment, AGENTS.md instructions and long-term notes from memories.md verbatim.
 Omit them from every section.
-Only list actual user input under All User Messages. Exclude Mode Reminders, tool results, context budgets
-and internal instructions, even when sent with the user role. Never invent details.
+Only list actual user input under All User Messages. Exclude Mode Reminders, task notifications, tool results,
+context budgets and internal instructions, even when sent with the user role. Never invent details.
 {emphasis}
 Do not call tools."""
 

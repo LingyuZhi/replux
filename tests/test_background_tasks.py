@@ -487,10 +487,20 @@ async def test_idle_results_merge_at_the_next_decision_and_old_ids_expire_on_ses
         data = json.loads(notices[0].context.split("<task-notification>")[1].split("</task-notification>")[0])
         assert long_text in Path(data["result_path"]).read_text()
         assert b"Second finding." in received.content
+        original = agent.session.meta.id
         agent.switch_session()
         transport.enqueue(tool_response(protocol, call("old", "agent", action="wait", task_ids=[notices[0].task_id])),
                           text_response(protocol, "Unknown."))
         await complete_turn(agent, "Check old ID.")
-    final = transport.requests[-1]
-    assert dict(result_pairs(protocol, final))["old"]["error_code"] == "unknown_task"
-    assert b"<task-notification>" not in final.content
+        unrelated = transport.requests[-1]
+        assert dict(result_pairs(protocol, unrelated))["old"]["error_code"] == "unknown_task"
+        assert b"<task-notification>" not in unrelated.content
+        agent.switch_session(original)
+        assert not agent.tasks.all
+        transport.enqueue(tool_response(protocol, call("tail", "read_file", path=data["result_path"], tail_lines=1)),
+                          text_response(protocol, "Full report available."))
+        events = await complete_turn(agent, "Check the last line of the first report.")
+        assert not any(isinstance(event, TaskNotification) for event in events)
+    restored = transport.requests[-1]
+    assert restored.content.count(b"<task-notification>") == 2
+    assert "Full text ends here." in dict(result_pairs(protocol, restored))["tail"]["output"]

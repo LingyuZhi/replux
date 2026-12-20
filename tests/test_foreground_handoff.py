@@ -249,3 +249,38 @@ async def test_escape_interrupts_only_the_wait_and_keeps_early_and_late_reports(
         turns = agent.session.read_turns()
         assert [t.user_input for t in turns] == ["Investigate both.", "Wait for both.", None, None]
         assert all(t.reason == "completed" and not t.damaged for t in turns)
+
+
+async def test_resuming_an_interrupted_slash_fork_keeps_operations_before_the_wait() -> None:
+    install(Path(".replux/skills/collect.md"), "name: collect\ndescription: Collect results.\nmode: fork")
+    worker = ControlledSSE(reply_events(text="Background evidence."), gate_after=0)
+    transport = RecordingTransport([
+        tool_response("anthropic", call("audit", "agent", prompt="Audit.")), worker,
+        text_response("anthropic", "Audit started."),
+    ])
+    agent = create_agent(provider_config(), transport=transport, permission_mode="acceptEdits")
+    app = RepluxApp(agent, model="test")
+    async with app.run_test(size=(116, 42)) as pilot, asyncio.timeout(8):
+        await submit(app, pilot, "Start an audit.")
+        task_id = dict(result_pairs("anthropic", transport.requests[-1]))["audit"]["details"]["task_id"]
+        transport.enqueue(tool_response("anthropic", write_call("note", "progress.txt", "done")),
+                          tool_response("anthropic", call("join", "agent", action="wait", task_ids=[task_id])),
+                          text_response("anthropic", "Reviewed the audit."), text_response("anthropic", "Note saved."))
+        app.query_one("#prompt", TextArea).text = f"/collect {task_id}"
+        await pilot.press("enter")
+        while "Esc to stop waiting" not in screen_text(app):
+            await pilot.pause()
+        await pilot.press("escape")
+        await app.workers.wait_for_complete()
+        assert not worker.closed and Path("progress.txt").read_text() == "done"
+        worker.release.set()
+        while "Reviewed the audit." not in screen_text(app):
+            await pilot.pause()
+        await app.workers.wait_for_complete()
+        await submit(app, pilot, "/session")
+        await pilot.press("down", "enter")
+        await submit(app, pilot, "What happened before the wait?")
+        request = transport.requests[-1]
+        assert b"progress.txt" in request.content and b"wait_interrupted" in request.content
+        assert request.content.count(b"Background evidence.") == 1
+        assert all(not turn.damaged for turn in agent.session.read_turns())

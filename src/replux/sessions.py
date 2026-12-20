@@ -18,6 +18,7 @@ from pydantic import BaseModel
 from replux.events import RequestUsage, TaskNotification, TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.session_history import ExecutionGroup, Recovery, SavedCompaction, SavedTurn as SavedTurn
+from replux.tasks import restore_notification
 from replux.tools import ToolResult
 from replux.tools.session import projects_directory
 
@@ -343,5 +344,5 @@ class Session:
                     after = data["after"]
                     index = bisect_right(turns, after, key=lambda turn: turn.seq)
                     turn = turns[max(0, index - 1)]
-                    turn.task_reports.append((after, data["context"]))
+                    turn.task_reports.append((after, restore_notification(data["context"])))
         return turns
