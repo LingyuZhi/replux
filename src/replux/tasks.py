@@ -1,14 +1,16 @@
 """Conversation-local ownership and delivery of delegated tasks."""
 
 import asyncio
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 import json
 from typing import Any
 
 from replux.events import RequestUsage, TaskNotification, TurnReason
 from replux.tools.agent import AgentTask
 from replux.tools.base import ToolResult, error_result
+from replux.tracing import TaskTrace, TraceRegistry
 
 
 MAX_ACTIVE_TASKS = 4
@@ -41,25 +43,46 @@ class TaskReport(ToolResult):
     """Keep runtime data out of the model's text and available to the preview budget."""
 
     reports: tuple[AgentResult, ...]
+    cancelled_during_wait: bool = False
 
     @classmethod
-    def deliver(cls, reports: tuple[AgentResult, ...], *, waited: tuple[AgentResult, ...] = ()) -> "TaskReport":
+    def deliver(
+        cls, reports: tuple[AgentResult, ...], *, waited: tuple[AgentResult, ...] = (), waiting: bool = False,
+    ) -> "TaskReport":
         details: dict[str, object] = {"tasks": [r.identity for r in waited]} if waited else reports[0].identity
         output = "\n\n".join(result.report for result in reports)
         states = {result.status for result in waited or reports}
         if "failed" in states or "step_limit" in states:
             error = "agent_failed" if "failed" in states else "step_limit"
             return cls("error", output, error, details, reports=reports)
-        return cls("cancelled" if "cancelled" in states else "success", output, details=details, reports=reports)
+        return cls(
+            "cancelled" if "cancelled" in states else "success", output, details=details, reports=reports,
+            cancelled_during_wait=waiting and states == {"cancelled"},
+        )
 
 
 @dataclass
 class Task:
     request: AgentTask
-    turn_id: int
-    call_id: str
+    trace: TaskTrace
     worker: asyncio.Task[AgentResult]
     delivered: bool = False
+
+    @property
+    def status(self) -> str:
+        if self.worker.done():
+            return self.result.status
+        return "cancelling" if self.worker.cancelling() else "running"
+
+    @property
+    def duration_ms(self) -> int:
+        return self.result.duration_ms if self.worker.done() else self.trace.elapsed_ms
+
+    @property
+    def ended_at(self) -> datetime | None:
+        if not self.worker.done():
+            return None
+        return self.trace.started_at + timedelta(milliseconds=self.result.duration_ms)
 
     @property
     def result(self) -> AgentResult:
@@ -70,7 +93,7 @@ class Task:
 
     def notification(self, preview: ToolResult) -> TaskNotification:
         data = {
-            "parent_turn_id": self.turn_id, "call_id": self.call_id, "prompt": self.request.prompt,
+            "parent_turn_id": self.trace.turn_id, "call_id": self.trace.call_id, "prompt": self.request.prompt,
             **preview.details, "result": preview.output,
         }
         context = (
@@ -84,6 +107,7 @@ class TaskManager:
     """Keep running workers and their terminal results across main Turns."""
 
     def __init__(self, abort_turn: Callable[[], None]) -> None:
+        self.traces = TraceRegistry()
         self._tasks: dict[str, Task] = {}
         self._abort_turn = abort_turn
         self._failure: BaseException | None = None
@@ -110,6 +134,10 @@ class TaskManager:
             raise error
 
     @property
+    def all(self) -> Mapping[str, Task]:
+        return self._tasks
+
+    @property
     def active(self) -> list[Task]:
         return [task for task in self._tasks.values() if not task.worker.done()]
 
@@ -129,12 +157,13 @@ class TaskManager:
         return None
 
     async def spawn(
-        self, request: AgentTask, turn_id: int, call_id: str, run: Callable[[], Coroutine[Any, Any, AgentResult]],
+        self, request: AgentTask, trace: TaskTrace, run: Callable[[], Coroutine[Any, Any, AgentResult]],
     ) -> ToolResult:
         if error := self.capacity_error():
             return error
+        self.traces.tasks[request.task_id] = trace
         worker = asyncio.create_task(run(), name=request.task_id)
-        task = Task(request, turn_id, call_id, worker)
+        task = Task(request, trace, worker)
         self._tasks[request.task_id] = task
         if request.background:
             worker.add_done_callback(self._background_done)
@@ -143,7 +172,7 @@ class TaskManager:
             })
         result = await worker
         task.delivered = True
-        return TaskReport.deliver((result,))
+        return TaskReport.deliver((result,), waiting=True)
 
     async def wait(self, task_ids: tuple[str, ...]) -> ToolResult:
         for task_id in task_ids:
@@ -151,16 +180,22 @@ class TaskManager:
                 return error_result("unknown_task", f"Unknown Task ID in this Conversation: {task_id}.")
         tasks = [self._tasks[task_id] for task_id in task_ids]
         # Stopping a wait must not cancel work started in a previous Turn.
+        waiting = any(not task.worker.done() for task in tasks)
         await asyncio.wait([task.worker for task in tasks])
         reports = tuple(task.result for task in tasks if not task.delivered)
         for task in tasks:
             task.delivered = True
-        return TaskReport.deliver(reports, waited=tuple(task.result for task in tasks))
+        return TaskReport.deliver(reports, waited=tuple(task.result for task in tasks), waiting=waiting)
+
+    def cancel_task(self, task_id: str) -> None:
+        worker = self._tasks[task_id].worker
+        if not worker.cancelling():
+            worker.cancel()
 
     async def cancel(self, turn_id: int | None = None) -> None:
         workers = [
             task.worker for task in self.active
-            if turn_id is None or task.turn_id == turn_id or self._failure is not None
+            if turn_id is None or task.trace.turn_id == turn_id or self._failure is not None
         ]
         for worker in workers:
             if not worker.cancelling():

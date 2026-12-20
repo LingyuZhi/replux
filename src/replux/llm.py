@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterable, M
 from contextlib import aclosing
 from copy import copy
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 import json
 from pathlib import Path
 from types import TracebackType
@@ -30,8 +31,10 @@ from replux.events import (
     ToolFinished as ToolFinished, ToolStarted as ToolStarted,
 )
 from replux.permissions import PermissionMode, PermissionResolution
+from replux.tasks import TaskManager
 from replux.tools import ToolDefinition, ToolResult
 from replux.tools.request_plan_approval import RequestPlanApprovalTool
+from replux.tracing import AgentTrace, ModelRequest
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
@@ -350,6 +353,13 @@ class LLMClient(ABC):
     def context_budget(self, draft: str = "") -> ContextBudget:
         """The active Step's budget, or the next request's estimate including an idle draft."""
 
+    @cached_property
+    def tasks(self) -> TaskManager:
+        return TaskManager(self.cancel)
+
+    def cancel_task(self, task_id: str) -> None:
+        self.tasks.cancel_task(task_id)
+
     @abstractmethod
     def cancel(self) -> None:
         """Request cancellation without waiting for event consumption."""
@@ -380,7 +390,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
 
     _config: ProviderConfig
     _last_input: RequestInput | None = None
-    record_usage: Callable[[RequestUsage], None] | None = None
+    trace: AgentTrace | None = None
+
+    def _trace_request(self, config: ProviderConfig, purpose: RequestPurpose, recovery: bool) -> ModelRequest:
+        label = ("retry" if purpose == "decision" else "recovery") if recovery else purpose
+        request = ModelRequest(config.model, label, config.protocol)
+        if self.trace is not None and purpose != "memory":
+            self.trace.requests.append(request)
+        return request
 
     @property
     def protocol(self) -> str:
@@ -496,13 +513,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     def stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
         system_prompt: str | None = None, purpose: Literal["decision", "summary"] = "decision",
+        recovery: bool = False,
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
         """Yield deltas and cumulative cache reads, then ModelResponse after the stream is complete and closed.
 
         Summaries reuse decision settings and leave replay state unchanged.
         """
         return self._stream_response(
-            context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt, purpose=purpose,
+            context, tools, tools_allowed=tools_allowed, system_prompt=system_prompt, purpose=purpose, recovery=recovery,
         )
 
     async def isolated_text(
@@ -544,7 +562,7 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     @abstractmethod
     def _stream_response(
         self, context: list[ContextItem], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, purpose: RequestPurpose,
+        system_prompt: str | None, purpose: RequestPurpose, recovery: bool = False,
     ) -> AsyncGenerator[ResponseEvent[ContextItem], None]:
         """Stream one provider response using the request's generation settings."""
 
@@ -638,7 +656,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
 
     async def _stream_response(
         self, context: list[MessageParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, purpose: RequestPurpose,
+        system_prompt: str | None, purpose: RequestPurpose, recovery: bool = False,
     ) -> AsyncGenerator[ResponseEvent[MessageParam], None]:
         classifier = purpose == "classifier"
         config = self._request_config(purpose)
@@ -657,6 +675,7 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
             definitions = self._definitions(tools)
             messages = self._replay(context, tools) if bound else context
             official_api = str(self._sdk.base_url).rstrip("/") == "https://api.anthropic.com"
+            request = self._trace_request(config, purpose, recovery)
             async with await self._sdk.messages.create(
                 model=config.model,
                 max_tokens=config.max_output_tokens or DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS,
@@ -710,6 +729,9 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
                             cache_creation = created
                         if (reported := getattr(usage, "cost", None)) is not None:
                             cost = reported
+                        request.update(RequestUsage(
+                            input_tokens, getattr(usage, "output_tokens", None), cache_read, cache_creation, cost,
+                        ))
                         if purpose in _SUMMARY_REQUESTS:
                             yield RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost)
                         elif cached is not None or created is not None:
@@ -762,9 +784,6 @@ class AnthropicAdapter(ProtocolAdapter[MessageParam]):
         except (APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking is not None or config.thinking_effort is not None) from error
-        finally:
-            if self.record_usage is not None:
-                self.record_usage(RequestUsage(input_tokens, output_tokens, cache_read, cache_creation, cost))
 
     def _tool_content(self, result: ToolResult) -> str | list[ResultContent]:
         content = result.model_content(image_input=self.image_input)
@@ -832,7 +851,7 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
 
     async def _stream_response(
         self, context: list[ResponseInputItemParam], tools: Sequence[ToolDefinition], *, tools_allowed: bool,
-        system_prompt: str | None, purpose: RequestPurpose,
+        system_prompt: str | None, purpose: RequestPurpose, recovery: bool = False,
     ) -> AsyncGenerator[ResponseEvent[ResponseInputItemParam], None]:
         classifier = purpose == "classifier"
         config = self._request_config(purpose)
@@ -840,11 +859,11 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         # GPT-4.1 and GPT-4o are non-reasoning models. They reject reasoning options.
         if classifier and not config.model.startswith(("gpt-4.1", "gpt-4o")):
             effort = "none"
-        counters = RequestUsage()
         try:
             arguments: dict[int, _ToolArguments] = {}
             final: Response | None = None
             definitions = self._definitions(tools)
+            request = self._trace_request(config, purpose, recovery)
             async with await self._sdk.responses.create(
                 model=config.model,
                 max_output_tokens=config.max_output_tokens if config.max_output_tokens is not None else openai.omit,
@@ -858,8 +877,10 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
             ) as stream:
                 async for event in stream:
                     _raise_if_cancelled()
-                    if event.type in {"response.completed", "response.incomplete", "response.failed"}:
-                        usage = event.response.usage
+                    if event.type in {
+                        "response.created", "response.in_progress", "response.completed", "response.incomplete", "response.failed",
+                    }:
+                        usage = getattr(event.response, "usage", None)
                         details = getattr(usage, "input_tokens_details", None)
                         cached = getattr(details, "cached_tokens", None)
                         created = getattr(details, "cache_write_tokens", None)
@@ -867,6 +888,9 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
                             getattr(usage, "input_tokens", None), getattr(usage, "output_tokens", None),
                             cached, created, getattr(usage, "cost", None),
                         )
+                        request.update(counters)
+                        if event.type in {"response.created", "response.in_progress"}:
+                            continue
                         if purpose in _SUMMARY_REQUESTS:
                             yield counters
                         elif event.type == "response.completed" and (cached is not None or created is not None):
@@ -939,9 +963,6 @@ class OpenAIAdapter(ProtocolAdapter[ResponseInputItemParam]):
         except (openai.APIError, httpx.HTTPError) as error:
             _raise_if_cancelled()
             raise _request_error(error, thinking=config.thinking_effort is not None) from error
-        finally:
-            if self.record_usage is not None:
-                self.record_usage(counters)
 
     def _tool_content(self, result: ToolResult) -> str | ResponseFunctionCallOutputItemListParam:
         content = result.model_content(image_input=self.image_input)

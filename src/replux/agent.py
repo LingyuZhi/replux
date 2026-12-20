@@ -44,6 +44,7 @@ from replux.permissions import (
 )
 from replux.permissions.classifier import AutoClassifier
 from replux.tasks import AgentResult, TaskManager, TaskReport
+from replux.tracing import TaskTrace, ToolActivity
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
 from replux.tools.agent import AgentTask, AgentTool, AgentWait
@@ -79,6 +80,7 @@ COMPACTION_PAUSED = "Auto-Compact and model-initiated compaction are paused. Use
 class _PendingPermission:
     future: asyncio.Future[PermissionResolution]
     allowed_decisions: tuple[PermissionResolution, ...]
+    task_id: str | None
 
 
 @dataclass(frozen=True)
@@ -331,6 +333,7 @@ class _ToolBatch:
     step: int
     groups: tuple[ExecutionGroup, ...]
     finished: dict[str, ToolFinished] = field(default_factory=dict)
+    activities: dict[str, ToolActivity] = field(default_factory=dict)
 
     def record(
         self, call: ToolCall, result: ToolResult, duration: float | None = None, summary: str | None = None,
@@ -338,6 +341,8 @@ class _ToolBatch:
         """Persist each outcome before event delivery can block or be cancelled."""
         if self.session is not None:
             self.session.tool_result(self.turn_id, self.step, call.id, result, duration)
+        if activity := self.activities.get(call.id):
+            activity.finish(result, duration)
         if summary is None:
             summary = summarize_arguments(call.arguments)
         event = ToolFinished(
@@ -423,6 +428,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._memory_updates.pending.put_nowait(self.session)
         self.session = session
         self.tasks = TaskManager(self.cancel)
+        adapter.trace = self.tasks.traces.main
         self._adapter = adapter
         instructions, self._session_warnings = load_instructions(root, project_root)
         selectors: frozenset[str] = frozenset()
@@ -611,12 +617,15 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._pending_permissions.pop(request_id, None)
         pending.future.set_result(validated)
 
-    def _cancel_pending_permissions(self) -> None:
-        pending = list(self._pending_permissions.values())
-        self._pending_permissions.clear()
-        for item in pending:
-            if not item.future.done():
+    def _cancel_pending_permissions(self, task_id: str | None = None) -> None:
+        for key, item in list(self._pending_permissions.items()):
+            if task_id is None or item.task_id == task_id:
+                self._pending_permissions.pop(key)
                 item.future.cancel()
+
+    def cancel_task(self, task_id: str) -> None:
+        super().cancel_task(task_id)
+        self._cancel_pending_permissions(task_id)
 
     @property
     def is_idle(self) -> bool:
@@ -960,7 +969,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 recent.appendleft(adapter.after_prefix_change(chat.messages[start.offset:cut.offset]))
             usage = CompactionUsage()
             response: ModelResponse[ContextItem] | None = None
-            async with aclosing(adapter.stream_response(**payload, purpose="summary")) as stream:
+            request_stream = adapter.stream_response(**payload, purpose="summary", recovery=started.source == "recovery")
+            async with aclosing(request_stream) as stream:
                 async for event in stream:
                     if isinstance(event, RequestUsage):
                         usage = CompactionUsage(**asdict(event))
@@ -1343,11 +1353,9 @@ class Agent(LLMClient, Generic[ContextItem]):
         parent_step: int,
     ) -> AgentResult:
         """RunToCompletion: execute one delegated subagent in its own loop, context, and Step budget."""
-        started = time.monotonic()
-        model = parent.adapter.model if task.role.model == "inherit" else task.role.model
-        child_adapter = parent.adapter.for_model(model)
-        usage: list[RequestUsage] = []
-        child_adapter.record_usage = usage.append
+        trace = self.tasks.traces.tasks[task.task_id]
+        child_adapter = parent.adapter.for_model(trace.model)
+        child_adapter.trace = trace
         tools = parent.chat.tools.fork(TASK_TOOLS)
         child_chat = _Conversation[ContextItem](
             self._prefix.copy(), tools, parent.chat.permissions.fork(session=tools.session),
@@ -1359,7 +1367,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             turn=parent.turn,
             chat=child_chat,
             adapter=child_adapter,
-            base_model=model,
+            base_model=trace.model,
             budget=_StepBudget(task.role.max_steps),
             classifier=AutoClassifier(parent.turn.user_input, partial(child_adapter.isolated_text, "classifier")),
             archive=None,
@@ -1390,7 +1398,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         return AgentResult(
             task.task_id, task.role.name, run.reason, run.reply.text if run.reply else "", run.failure,
             operations=tuple(run.operations), steps=child_state.budget.step,
-            duration_ms=round((time.monotonic() - started) * 1000), usage=tuple(usage),
+            duration_ms=trace.elapsed_ms, usage=tuple(r.usage for r in trace.requests),
         )
 
     async def _run_steps(
@@ -1550,7 +1558,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
                     offered = chat.tools.offered_tools(payload["tools"])
-                    request = adapter.stream_response(**payload)
+                    request = adapter.stream_response(**payload, recovery=source == "recovery" and not chat.resuming)
                     chat.resuming = False
                     reminded = chat.resume_reminder is not None
                     chat.resume_reminder = None
@@ -1707,6 +1715,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                     break
                 if stop is not None:
                     raise stop
+                # A local stop needs no follow-up decision. Other results and answers still need processing.
+                if (interview is None or interview.response is None) and all(
+                    isinstance(result, TaskReport) and result.cancelled_during_wait for _, result in paired
+                ):
+                    run.reason = "completed"
+                    break
                 model_focus = "\n".join(result.focus for _, result in paired if isinstance(result, CompactionRequest))
         except asyncio.CancelledError:
             if run.reason not in {"completed", "failed"}:
@@ -1788,7 +1802,8 @@ class Agent(LLMClient, Generic[ContextItem]):
             )
             request_id = f"perm_{secrets.token_hex(8)}"
             future: asyncio.Future[PermissionResolution] = asyncio.get_running_loop().create_future()
-            self._pending_permissions[request_id] = _PendingPermission(future, allowed_decisions)
+            task_id = state.chat.task.task_id if state.chat.task else None
+            self._pending_permissions[request_id] = _PendingPermission(future, allowed_decisions, task_id)
             pending.append(
                 PermissionRequested(
                     request_id=request_id,
@@ -1909,6 +1924,14 @@ class Agent(LLMClient, Generic[ContextItem]):
         step = usage.step
         assert step is not None
         next_input.batch_step = step
+        trace = state.adapter.trace
+        assert trace is not None
+        trace.tool_calls += len(calls)
+        if isinstance(trace, TaskTrace):
+            for call in calls:
+                activity = ToolActivity(step, call.id, call.name, summarize_arguments(call.arguments))
+                trace.tools.append(activity)
+                batch.activities[call.id] = activity
         pending: deque[PermissionRequested | ToolStarted | ToolFinished] = deque()
         shown: set[str] = set()
         try:
@@ -1984,7 +2007,10 @@ class Agent(LLMClient, Generic[ContextItem]):
             # scheduled task enters. Such calls have not started executing.
             if state.is_cancelling(owner):
                 return
-            summary = summarize_arguments(call.arguments)
+            activity = batch.activities.get(call.id)
+            if activity:
+                activity.status = "preparing"
+            summary = activity.summary if activity else summarize_arguments(call.arguments)
             awaiting_permission = False
             try:
                 prepared = await tools.prepare(call.name, call.arguments, scope=scope, offered=offered)
@@ -1995,6 +2021,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                     rules_version = state.chat.permissions.rules_version
                     permission = await self._check_permission(prepared, owner, state)
                     if isinstance(permission, PermissionDecision):
+                        if activity:
+                            activity.status = "approval"
                         permission = await self._await_permission(
                             call, prepared, summary, permission, rules_version, pending, ready, owner, state, scope,
                         )
@@ -2011,6 +2039,8 @@ class Agent(LLMClient, Generic[ContextItem]):
                 result = prepared
             else:
                 started = time.monotonic()
+                if activity:
+                    activity.status = "running"
                 try:
                     if isinstance(prepared.execute, UserInput):
                         async with self._hitl_lock:
@@ -2045,7 +2075,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                                 interview = None
                             return await self._run_to_completion(request, scope=scope, parent=state, parent_step=step)
 
-                        result = await self.tasks.spawn(request, turn.id, call.id, delegate)
+                        trace = TaskTrace(
+                            turn_id=turn.id, call_id=call.id, scope=scope, permission_mode=self.permission_mode,
+                            model=state.adapter.model if request.role.model == "inherit" else request.role.model,
+                        )
+                        result = await self.tasks.spawn(request, trace, delegate)
                 except asyncio.CancelledError:
                     result = ToolResult("cancelled", "Cancelled by the user before the tool call finished.")
                 duration = time.monotonic() - started

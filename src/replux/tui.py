@@ -46,6 +46,7 @@ from replux.session_history import Recovery
 from replux.session_menu import Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.skills import ActivateSkill
+from replux.task_panel import TaskPanel
 from replux.transcript import ThinScrollBarRender, TranscriptScroll
 
 
@@ -546,6 +547,7 @@ class Composer(Vertical):
                 yield Static(self._ui.model, id="current-model", markup=False)
                 yield Static(f" · {self._agent.reasoning_effort} · ", id="reasoning-effort", markup=False)
                 yield WorkingDirectory()
+                yield Static("", id="task-count", markup=False)
             with Horizontal(id="session-info"):
                 yield Static("", id="mode", markup=False)
                 yield Static(" · ", id="mode-separator", markup=False)
@@ -567,11 +569,23 @@ class Composer(Vertical):
         self.stop()
         self.update_modes()
         self.update_budget()
+        self.set_interval(0.2, self.update_tasks)
+
+    def update_tasks(self) -> None:
+        count = len(self._agent.tasks.active)
+        label = self.query_one("#task-count", Static)
+        width = self.size.width
+        hint = "Ctrl+T · " if 80 <= width < 128 or width >= 152 else ""
+        label.display = bool(hint or self._agent.tasks.all)
+        value = f" {hint}{count} task{'s' if count != 1 else ''}"
+        if label.content != value:
+            label.update(value)
 
     def on_resize(self, event: Resize) -> None:
         self._set_width(event.size.width)
 
     def _set_width(self, width: int) -> None:
+        self.update_tasks()
         single_line = width >= 128
         # Reserve room for the model and directory when both warnings are visible.
         self.set_class(width >= (140 if single_line else 72), "show-hint")
@@ -661,7 +675,10 @@ class Composer(Vertical):
 class RepluxApp(App[None]):
     TITLE = "Replux"
     VERTICAL_BREAKPOINTS = [(0, "-short"), (18, "-roomy")]
-    BINDINGS = [Binding("ctrl+c", "cancel_or_quit", "Cancel / Quit", priority=True)]
+    BINDINGS = [
+        Binding("ctrl+c", "cancel_or_quit", "Cancel / Quit", priority=True),
+        Binding("ctrl+t", "tasks", "Tasks", priority=True),
+    ]
     CSS = """
     #transcript, #prompt, ReplyHorizontal {
         scrollbar-size: 1 1;
@@ -700,6 +717,7 @@ class RepluxApp(App[None]):
     #statusline #current-model { max-width: 60%; text-overflow: ellipsis; text-style: bold; }
     #reasoning-effort { color: #c6b8eb; }
     #statusline #current-directory { width: 1fr; }
+    #task-count { color: #c6b8eb; }
     #mode { color: #92cfaa; text-style: bold; }
     #mode.plan { color: #c6b8eb; }
     #context-bar, #context-budget, #commands-hint { margin-left: 2; }
@@ -953,6 +971,26 @@ class RepluxApp(App[None]):
 
     def command_warning(self, message: str) -> None:
         self.notify(message, severity="warning", markup=False)
+
+    def action_tasks(self, task_id: str | None = None) -> None:
+        self.push_screen(TaskPanel(self._agent.tasks, self._stop_task, task_id))
+
+    def show_tasks(self, task_id: str | None = None) -> None:
+        self._composer.prompt.clear()
+        self.action_tasks(task_id)
+
+    def cancel_task(self, task_id: str) -> None:
+        self._composer.prompt.clear()
+        self._stop_task(task_id)
+        self.notify(f"Stopping {task_id}.")
+
+    def _stop_task(self, task_id: str) -> None:
+        self._agent.cancel_task(task_id)
+        if isinstance(self._panel, PermissionPanel):
+            task = self._panel.request.task
+            if task is not None and task.task_id == task_id:
+                self._dismiss_panel()
+                self._show_activity()
 
     def show_result(self, result: CommandResult) -> None:
         if not result.keep_draft:
@@ -1302,6 +1340,8 @@ class RepluxApp(App[None]):
                 else:
                     thinking.update(thinking_text)
             elif isinstance(event, PermissionRequested):
+                if event.task and self._agent.tasks.all[event.task.task_id].status != "running":
+                    return
                 if not self._cancelling:
                     panel = self._panel = PermissionPanel(event)
                     await self._composer.show_permission_request(panel)

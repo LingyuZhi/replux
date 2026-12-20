@@ -121,6 +121,8 @@ class UIController(Protocol):
     def command_warning(self, message: str) -> None: ...
     def show_result(self, result: CommandResult) -> None: ...
     def open_menu(self, menu: Literal["memory", "session"]) -> None: ...
+    def show_tasks(self, task_id: str | None = None) -> None: ...
+    def cancel_task(self, task_id: str) -> None: ...
     async def new_session(self) -> None: ...
     def exit(self) -> None: ...
     def switch_agent_mode(self, mode: AgentMode, task: str) -> None: ...
@@ -208,8 +210,9 @@ def _help(context: CommandContext) -> CommandResult:
     for command in context.registry.complete():
         aliases = ", ".join(f"/{alias}" for alias in command.aliases)
         usage = command.usage + (f" ({aliases})" if aliases else "")
-        lines.append(f"{usage} · idle only" if command.busy_policy == "deny" else usage)
-        lines.append(f"  {command.description}")
+        if command.busy_policy == "deny":
+            usage += " · idle only"
+        lines.append(f"{usage}  {command.description}")
         if command.argument_hint:
             lines.append(f"  {command.argument_hint}")
     lines.extend((
@@ -219,6 +222,7 @@ def _help(context: CommandContext) -> CommandResult:
         "  Tab / click         Fill in a suggestion without submitting",
         "  Enter               Complete a prefix or submit a selection, command or message",
         "  Ctrl+J              Insert a new line",
+        "  Ctrl+T              View tasks and usage",
         "  Tab / Shift+Tab     Move focus when suggestions are closed",
         "  PageUp / PageDown   Scroll the focused view",
         "  Home / End          Jump to the top or bottom",
@@ -249,6 +253,28 @@ async def _status(context: CommandContext) -> CommandResult:
         _mcp_status(agent),
     )
     return CommandResult("\n".join(lines), panel_title="Status")
+
+
+def _task_candidates(context: CommandContext) -> ArgumentCandidates:
+    cancel = context.input.name.casefold() == "taskcancel"
+    ids = tuple(key for key, task in context.agent.tasks.all.items() if not cancel or task.status == "running")
+    return ArgumentCandidates(context.input.arguments.strip(), ids)
+
+
+def _task_command(context: CommandContext) -> None:
+    parts = context.input.arguments.split()
+    if len(parts) != 1:
+        raise InvalidArguments
+    task_id = parts[0]
+    task = context.agent.tasks.all.get(task_id)
+    if task is None:
+        context.ui.command_warning(f"Unknown Task ID: {task_id}. Use /tasks to list tasks.")
+    elif context.input.name.casefold() == "taskinfo":
+        context.ui.show_tasks(task_id)
+    elif task.status != "running":
+        context.ui.command_warning(f"Task {task_id} is already {task.status}.")
+    else:
+        context.ui.cancel_task(task_id)
 
 
 def _compact(context: CommandContext) -> None:
@@ -552,6 +578,20 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
         usage="/skill list | info <name> | reload | off <name>",
         argument_hint="Use list, info <name>, reload or off <name>.", candidates=_skill_candidates,
         type="local", handler=_skill,
+    ))
+    registry.register(Command(
+        name="tasks", description="View tasks and usage (Ctrl+T).", usage="/tasks",
+        type="local.ui", handler=lambda ctx: ctx.ui.show_tasks(), busy_policy="allow",
+    ))
+    registry.register(Command(
+        name="taskinfo", description="View task details and usage.", usage="/taskinfo <id>",
+        type="local.ui", handler=_task_command, busy_policy="allow",
+        argument_hint="Choose a Task ID from /tasks.", candidates=_task_candidates,
+    ))
+    registry.register(Command(
+        name="taskcancel", description="Stop one task.", usage="/taskcancel <id>",
+        type="local.ui", handler=_task_command, busy_policy="allow",
+        argument_hint="Choose a running Task ID from /tasks.", candidates=_task_candidates,
     ))
     for name in catalog:
         if not registry.get(name):
