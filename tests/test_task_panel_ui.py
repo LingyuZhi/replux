@@ -11,10 +11,12 @@ from replux.tui import RepluxApp
 from tests.support import ControlledSSE, RecordingTransport, provider_config, reply_events, request_messages
 from tests.test_background_tasks import background, start_pair
 from tests.test_investigations import FACT
+from tests.test_load_skill_ui import skill_call
 from tests.test_mcp_tool_calls import call
 from tests.test_permission_acceptance import text_response, tool_response
 from tests.test_request_user_input import FORMAT
 from tests.test_sessions_ui import submit
+from tests.test_skills_ui import install
 from tests.test_tool_batch import batch_events, read_call, result_pairs
 from tests.test_write_file import write_call
 from tests.tui_support import screen_text, widget_rows
@@ -102,7 +104,7 @@ async def test_taskinfo_shows_the_saved_report_tool_activity_and_provider_totals
                 task_id, "Count fields.", "foreground", "general-purpose", "completed", "2/100 Steps",
                 "Turn 1", "Tool Call count", "custom-model-20261001", "Permissions", "default", "Started", "Ended",
                 "lookup", "read_file", "source.csv", "name,price", "success", "Two columns found.",
-                "2 requests", "2 Steps", "1 tool call", "Input 30", "Output 25", "Cache read 5",
+                "2 requests", "2 Steps", "1 tool call", "Input 30 + ?", "Output 25", "Cache read 5",
                 "Cache write 3 + ?", "Cost 0 + ?", "decision",
             ):
                 assert value in screen, screen
@@ -175,6 +177,10 @@ async def test_taskcancel_and_list_stop_target_only_the_selected_background_task
         await submit(app, pilot, "Inspect both.")
         results = dict(pair for r in transport.requests for pair in result_pairs("anthropic", r))
         task_id = results["formats"]["details"]["task_id"]
+        await submit(app, pilot, "/permission strict")
+        await submit(app, pilot, f"/taskinfo {task_id}")
+        assert "Permissions read-only · strict" in screen_text(app)
+        await pilot.press("escape")
         first.release_close.clear()
         try:
             await submit(app, pilot, f"/taskcancel {task_id}")
@@ -186,7 +192,10 @@ async def test_taskcancel_and_list_stop_target_only_the_selected_background_task
             first.release_close.set()
         await pilot.pause(0.25)
         assert "1 active" in screen_text(app) and "cancelled" in screen_text(app) and not second.closed
-        await pilot.press("down", "x")
+        assert "x stop" not in screen_text(app)
+        await pilot.press("down")
+        assert "x stop" in screen_text(app)
+        await pilot.press("x")
         await pilot.pause(0.25)
         assert second.closed and "0 active" in screen_text(app)
         await pilot.press("escape")
@@ -210,3 +219,19 @@ async def test_small_terminal_keeps_the_selected_task_visible_and_usage_accessib
         assert "Overall" in screen_text(app) and "Cost —" in screen_text(app)
         await pilot.press("escape")
         assert app.query_one("#prompt", TextArea).has_focus
+
+
+async def test_task_model_follows_inline_skill_without_losing_the_first_request() -> None:
+    install(Path(".replux/skills/format.md"), "name: format\ndescription: Format output.\nmodel: formatter")
+    transport = RecordingTransport([
+        tool_response("anthropic", call("job", "agent", subagent_type="general-purpose", prompt="Format this.")),
+        tool_response("anthropic", skill_call("style", "format")),
+        text_response("anthropic", "Formatted."), text_response("anthropic", "Done."),
+    ])
+    app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
+    async with app.run_test(size=(112, 34)) as pilot:
+        await submit(app, pilot, "Format the report.")
+        await pilot.press("ctrl+t", "enter")
+        screen = screen_text(app)
+        assert "Model formatter" in screen
+        assert "1. decision · custom-model-20261001" in screen and "2. decision · formatter" in screen

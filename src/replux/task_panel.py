@@ -60,7 +60,7 @@ def _progress(task: Task) -> str:
     mode = "background" if request.background else "foreground"
     return (
         f"{request.role.name} · {mode} · {task.status} · "
-        f"{task.trace.usage.steps}/{request.role.max_steps} Steps · {task.duration_ms / 1000:.1f}s"
+        f"{task.trace.steps}/{request.role.max_steps} Steps · {task.duration_ms / 1000:.1f}s"
     )
 
 
@@ -78,7 +78,7 @@ def _details(task: Task) -> str:
     lines = [
         _progress(task), request.prompt, "",
         f"Turn {trace.turn_id} · Tool Call {trace.call_id}",
-        f"Model {trace.model} · Permissions {access} · {trace.permission_mode}",
+        f"Model {trace.decision_model} · Permissions {access} · {trace.permission_mode}",
         f"Started {trace.started_at:%Y-%m-%d %H:%M:%S} · Ended {end.strftime('%Y-%m-%d %H:%M:%S') if end else '—'}",
         "", _usage("Usage", trace.usage),
     ]
@@ -98,7 +98,7 @@ def _details(task: Task) -> str:
         for index, record in enumerate(trace.requests, 1):
             usage = record.usage
             lines.append(
-                f"{index}. {record.purpose} · {record.model} · Input {_number(record.input_tokens)} · "
+                f"{index}. {record.purpose} · {record.model} · Input {_metric(Metric.total(record.input_counts))} · "
                 f"Output {_number(usage.output_tokens)} · Cache read {_number(usage.cache_read_input_tokens)} · "
                 f"Cache write {_number(usage.cache_creation_input_tokens)} · Cost {_number(usage.cost)}"
             )
@@ -166,11 +166,8 @@ class TaskPanel(ModalScreen[None]):
             details = _details(task)
             if self.details.content != details:
                 self.details.update(details)
-            self._set_header(f"Task · {self.task_id}", "↑/↓ scroll", task.status == "running")
+            self._set_header(f"Task · {self.task_id}", "↑/↓ scroll")
             return
-        active = len(self.tasks.active)
-        title = f"Tasks · {active} active" if self.tasks.all else "Tasks · No tasks yet"
-        self._set_header(title, "↑↓ pick · Enter open · Tab usage", bool(active))
         for index, (task_id, task) in enumerate(self.tasks.all.items()):
             row = _row(task, max(20, (self.choices.size.width or self.app.size.width) - 8))
             if index >= self.choices.option_count:
@@ -179,6 +176,7 @@ class TaskPanel(ModalScreen[None]):
                 self.choices.replace_option_prompt_at_index(index, row)
         if self.choices.option_count and self.choices.highlighted is None:
             self.choices.highlighted = 0
+        self._list_header()
         traces = self.tasks.traces
         usage = "\n".join((
             _usage("Main agent", traces.main.usage),
@@ -188,22 +186,33 @@ class TaskPanel(ModalScreen[None]):
         if self.usage.content != usage:
             self.usage.update(usage)
 
-    def _set_header(self, title: str, actions: str, can_stop: bool) -> None:
-        hint = actions + (" · x stop" if can_stop else "") + " · Esc back"
+    def _list_header(self) -> None:
+        title = f"Tasks · {len(self.tasks.active)} active" if self.tasks.all else "Tasks · No tasks yet"
+        self._set_header(title, "↑↓ pick · Enter open · Tab usage")
+
+    def _set_header(self, title: str, actions: str) -> None:
+        hint = actions + (" · x stop" if self._stoppable_id() else "") + " · Esc back"
         if self.heading.content != title:
             self.heading.update(title)
         if self.hint.content != hint:
             self.hint.update(hint)
 
+    def on_option_list_option_highlighted(self) -> None:
+        if self.task_id is None:
+            self._list_header()
+
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.task_id = event.option_id
         self._show_view()
 
-    def action_stop_task(self) -> None:
+    def _stoppable_id(self) -> str | None:
         task_id = self.task_id
         if task_id is None and self.choices.highlighted is not None:
             task_id = self.choices.get_option_at_index(self.choices.highlighted).id
-        if task_id and self.tasks.all[task_id].status == "running":
+        return task_id if task_id and self.tasks.all[task_id].status == "running" else None
+
+    def action_stop_task(self) -> None:
+        if task_id := self._stoppable_id():
             self.stop(task_id)
             self._update_tasks()
 

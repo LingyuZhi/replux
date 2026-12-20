@@ -34,7 +34,7 @@ from replux.permissions import PermissionMode, PermissionResolution
 from replux.tasks import TaskManager
 from replux.tools import ToolDefinition, ToolResult
 from replux.tools.request_plan_approval import RequestPlanApprovalTool
-from replux.tracing import AgentTrace, ModelRequest
+from replux.tracing import AgentTrace, ModelRequest, RequestPurpose, TracePurpose
 
 if TYPE_CHECKING:
     from replux.mcp_client import MCPServerStatus
@@ -106,7 +106,6 @@ class ModelResponse(Generic[ContextItem]):
             raise IncompleteReplyError("Reply incomplete: tool calls have missing or duplicate IDs.")
 
 
-RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
 _SUMMARY_REQUESTS = ("summary", "memory")
 ResponseEvent = TextDelta | PlanDelta | ThinkingDelta | StepCacheUsage | RequestUsage | ModelResponse[ContextItem]
 
@@ -393,9 +392,9 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
     trace: AgentTrace | None = None
 
     def _trace_request(self, config: ProviderConfig, purpose: RequestPurpose, recovery: bool) -> ModelRequest:
-        label = ("retry" if purpose == "decision" else "recovery") if recovery else purpose
+        label: TracePurpose = ("retry" if purpose == "decision" else "recovery") if recovery else purpose
         request = ModelRequest(config.model, label, config.protocol)
-        if self.trace is not None and purpose != "memory":
+        if self.trace is not None:
             self.trace.requests.append(request)
         return request
 

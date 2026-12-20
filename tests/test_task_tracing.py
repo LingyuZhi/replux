@@ -14,6 +14,7 @@ from tests.test_background_tasks import background, start_pair
 from tests.test_compaction_recovery import overflow
 from tests.test_manual_compaction import OLD_REPLY, RESPONSE
 from tests.test_mcp_tool_calls import call
+from tests.test_memories import extraction, metered_response
 from tests.test_permission_acceptance import complete_turn, text_response, tool_response
 from tests.test_run_command import command_call
 from tests.test_skills_ui import install
@@ -102,10 +103,17 @@ async def test_worker_classifier_recovery_and_retry_match_actual_requests_and_st
         assert usage.output_tokens.value == (55 if protocol == "anthropic" else 25)
 
 
-async def test_cancelling_a_foreground_task_withdraws_its_approval_and_keeps_earlier_writes() -> None:
+@pytest.mark.parametrize("limit", [1, 100])
+async def test_cancelling_a_foreground_task_withdraws_its_approval_and_keeps_earlier_writes(
+    limit: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("replux.agent.MAX_STEPS", limit)
+    job = call("job", "agent", subagent_type="general-purpose", prompt="Save both.")
+    batch = (job,) if limit == 1 else (job, command_call("later", "printf pending"))
     transport = RecordingTransport([
-        tool_response("anthropic", call("job", "agent", subagent_type="general-purpose", prompt="Save both.")),
+        tool_response("anthropic", *batch),
         tool_response("anthropic", write_call("save", "first", "saved"), write_call("skip", "second", "pending")),
+        text_response("anthropic", "The first file was saved."),
     ])
     async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
         events = []
@@ -120,15 +128,15 @@ async def test_cancelling_a_foreground_task_withdraws_its_approval_and_keeps_ear
                     agent.cancel_task(task_id)
                     with pytest.raises(ValueError, match="Unknown"):
                         agent.resolve_permission(event.request_id, "allow_once")
-        assert isinstance(events[-1], TurnFinished)
+        assert events[-1] == TurnFinished("step_limit" if limit == 1 else "completed", turn_id=1, step=1)
         assert len(transport.requests) == 2
-        [result] = [e.result for e in events if isinstance(e, ToolFinished)]
+        result, *later = [e.result for e in events if isinstance(e, ToolFinished)]
+        assert [r.status for r in later] == ([] if limit == 1 else ["skipped"])
         assert result.status == "cancelled" and "first" in result.output
         assert Path("first").read_text() == "saved" and not Path("second").exists()
         trace = agent.tasks.traces.tasks[task_id]
         assert [(t.call_id, t.status) for t in trace.tools] == [("save", "success"), ("skip", "skipped")]
         assert "first" in trace.tools[0].result and "permission" in trace.tools[1].result
-        transport.enqueue(text_response("anthropic", "The first file was saved."))
         await complete_turn(agent, "What changed?")
         saved = dict(result_pairs("anthropic", transport.requests[-1]))["job"]
         assert saved["status"] == "cancelled" and "first" in saved["output"]
@@ -186,3 +194,55 @@ async def test_closed_consumer_keeps_reported_usage_including_the_summary_and_pa
         assert (main.usage.requests, main.usage.steps, main.usage.tool_calls) == (4, 3, 1)
         assert main.usage.input_tokens.value == 46 and main.usage.cache_read.value == 2
         assert main.usage.cost.value == 0.03 and main.usage.cost.partial and pending.closed
+
+
+async def test_anthropic_cache_only_usage_preserves_the_known_input_lower_bound() -> None:
+    reply = reply_events()
+    reply[0]["message"]["usage"] = {"cache_read_input_tokens": 6, "cache_creation_input_tokens": 2}
+    transport = RecordingTransport(ControlledSSE(reply))
+    async with create_agent(provider_config(), transport=transport) as agent:
+        await complete_turn(agent, "Hello.")
+        total = agent.tasks.traces.overall
+        assert total.input_tokens.value == 8 and total.input_tokens.partial
+        assert not total.cache_read.partial and not total.cache_write.partial
+
+
+async def test_memory_requests_count_only_in_the_conversation_that_produced_them() -> None:
+    config = replace(provider_config(), memory_model="notes")
+    extracted = asyncio.Event()
+    transport = RecordingTransport([
+        metered_response("anthropic", "One.", 1), metered_response("anthropic", extraction(None, None), 0.125),
+        text_response("anthropic", "Two."), metered_response("anthropic", extraction(None, None), 0.5),
+    ])
+    async with create_agent(config, transport=transport) as agent, asyncio.timeout(5):
+        agent.start_memory_updates(lambda _: extracted.set())
+        await complete_turn(agent, "Review.")
+        await agent.extract_memories()
+        traces = agent.tasks.traces
+        assert [(r.purpose, r.model) for r in traces.main.requests] == [("decision", config.model), ("memory", "notes")]
+        assert traces.overall.steps == 1 and traces.overall.cost.value == 1.125
+        await complete_turn(agent, "Proceed.")
+        agent.switch_session()
+        await extracted.wait()
+        assert len(transport.requests) == 4 and agent.tasks.traces.overall.requests == 0
+
+
+async def test_stopping_the_only_task_in_a_wait_returns_its_result_without_a_new_decision() -> None:
+    worker = ControlledSSE(gate_after=0)
+    transport = RecordingTransport([
+        tool_response("anthropic", background("formats")), worker, text_response("anthropic", "Started."),
+    ])
+    async with create_agent(provider_config(), transport=transport) as agent, asyncio.timeout(5):
+        events = await complete_turn(agent, "Inspect formats.")
+        [task_id] = [e.result.details["task_id"] for e in events if isinstance(e, ToolFinished)]
+        assert isinstance(task_id, str)
+        transport.enqueue(tool_response("anthropic", call("join", "agent", action="wait", task_ids=[task_id])))
+        results = []
+        async for event in agent.stream_reply("Wait for formats."):
+            if isinstance(event, ToolStarted) and event.call_id == "join":
+                agent.cancel_task(task_id)
+            if isinstance(event, ToolFinished):
+                results.append(event.result)
+        [waited] = results
+        assert waited.status == "cancelled" and task_id in waited.output
+        assert worker.closed and len(transport.requests) == 4 and not agent.tasks.pending

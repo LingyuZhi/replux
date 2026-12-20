@@ -484,7 +484,7 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Wait for the active Turn to finish before extracting memories.")
         self._refresh_session()
         if self._memory_updates is not None:
-            return await self._memory_updates.extract(self.session)
+            return await self._memory_updates.extract(self.session, trace=self.tasks.traces.main)
         return await extract_memories(self.session, self._adapter)
 
     def _restore_response(self, step: SavedStep) -> list[ContextItem]:
@@ -604,6 +604,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         validated = validate_permission_mode(mode)
         self._require_idle("Cancel the active Turn and wait for cleanup before switching permission modes.")
         self._permission_mode = validated
+        for task in self.tasks.active:
+            task.trace.permission_mode = validated
 
     def resolve_permission(self, request_id: str, decision: PermissionResolution) -> None:
         if self._closed:
@@ -1558,7 +1560,10 @@ class Agent(LLMClient, Generic[ContextItem]):
                     text.clear()
                     # A server can reconnect while the model is deciding or the user is approving.
                     offered = chat.tools.offered_tools(payload["tools"])
-                    request = adapter.stream_response(**payload, recovery=source == "recovery" and not chat.resuming)
+                    if source == "recovery" and not chat.resuming:
+                        request = adapter.stream_response(**payload, recovery=True)
+                    else:
+                        request = adapter.stream_response(**payload)
                     chat.resuming = False
                     reminded = chat.resume_reminder is not None
                     chat.resume_reminder = None
@@ -1715,9 +1720,12 @@ class Agent(LLMClient, Generic[ContextItem]):
                     break
                 if stop is not None:
                     raise stop
+                if state.budget.step == state.budget.max_steps:
+                    break
                 # A local stop needs no follow-up decision. Other results and answers still need processing.
                 if (interview is None or interview.response is None) and all(
-                    isinstance(result, TaskReport) and result.cancelled_during_wait for _, result in paired
+                    isinstance(result, TaskReport) and result.cancelled_during_wait
+                    for _, result in paired if result.status != "skipped"
                 ):
                     run.reason = "completed"
                     break

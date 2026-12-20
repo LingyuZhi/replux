@@ -4,6 +4,7 @@ import asyncio
 from bisect import bisect_right
 from collections.abc import Callable, Iterator
 from contextlib import suppress
+from copy import copy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 import json
@@ -16,6 +17,7 @@ from replux.context_budget import TEXT_BYTES_PER_TOKEN, text_tokens
 from replux.llm import ContextItem, LLMError, ProtocolAdapter
 from replux.sessions import ExtractionPosition, SavedTurn, Session, SessionChanged
 from replux.tools.commit import commit_file
+from replux.tracing import AgentTrace
 
 
 PROJECT_LIMIT = 4_000
@@ -274,12 +276,15 @@ class MemoryUpdates(Generic[ContextItem]):
         self.lock = asyncio.Lock()
         self.task = asyncio.create_task(self._run(current), name="memory-updates")
 
-    async def extract(self, session: Session) -> ExtractionResult:
+    async def extract(self, session: Session, *, trace: AgentTrace | None = None) -> ExtractionResult:
         async with self.lock:
             if not session.has_pending_records():
                 return "empty"
             with session.extracting():
-                return await extract_memories(session, self.adapter)
+                # Queued extractions belong to previous sessions, even when they share the current client.
+                adapter = copy(self.adapter)
+                adapter.trace = trace
+                return await extract_memories(session, adapter)
 
     async def _run(self, current: Session) -> None:
         sessions, warnings = await asyncio.to_thread(current.pending_extractions)

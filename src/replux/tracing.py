@@ -4,15 +4,20 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 import time
+from typing import Literal
 
 from replux.events import RequestUsage
 from replux.tools.base import ToolResult
 
 
+RequestPurpose = Literal["decision", "summary", "classifier", "memory"]
+TracePurpose = Literal[RequestPurpose, "retry", "recovery"]
+
+
 @dataclass
 class ModelRequest:
     model: str
-    purpose: str
+    purpose: TracePurpose
     protocol: str
     usage: RequestUsage = RequestUsage()
 
@@ -21,11 +26,15 @@ class ModelRequest:
         self.usage = replace(self.usage, **{k: v for k, v in vars(counters).items() if v is not None})
 
     @property
-    def input_tokens(self) -> int | None:
+    def is_decision(self) -> bool:
+        return self.purpose in {"decision", "retry"}
+
+    @property
+    def input_counts(self) -> tuple[int | None, ...]:
         usage = self.usage
-        if self.protocol == "anthropic" and usage.input_tokens is not None:
-            return usage.input_tokens + (usage.cache_read_input_tokens or 0) + (usage.cache_creation_input_tokens or 0)
-        return usage.input_tokens
+        if self.protocol == "anthropic":
+            return usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens
+        return (usage.input_tokens,)
 
 
 @dataclass(frozen=True)
@@ -59,13 +68,14 @@ class Usage:
     @classmethod
     def combine(cls, traces: Iterable["AgentTrace"]) -> "Usage":
         requests = []
-        tools = 0
+        steps = tools = 0
         for trace in traces:
             requests.extend(trace.requests)
+            steps += trace.steps
             tools += trace.tool_calls
         return cls(
-            len(requests), sum(r.purpose in {"decision", "retry"} for r in requests), tools,
-            Metric.total(r.input_tokens for r in requests),
+            len(requests), steps, tools,
+            Metric.total(count for r in requests for count in r.input_counts),
             Metric.total(r.usage.output_tokens for r in requests),
             Metric.total(r.usage.cache_read_input_tokens for r in requests),
             Metric.total(r.usage.cache_creation_input_tokens for r in requests),
@@ -98,6 +108,10 @@ class AgentTrace:
     tool_calls: int = 0
 
     @property
+    def steps(self) -> int:
+        return sum(r.is_decision for r in self.requests)
+
+    @property
     def usage(self) -> Usage:
         return Usage.combine((self,))
 
@@ -112,6 +126,10 @@ class TaskTrace(AgentTrace):
     started_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
     started: float = field(default_factory=time.monotonic)
     tools: list[ToolActivity] = field(default_factory=list)
+
+    @property
+    def decision_model(self) -> str:
+        return next((r.model for r in reversed(self.requests) if r.is_decision), self.model)
 
     @property
     def elapsed_ms(self) -> int:
