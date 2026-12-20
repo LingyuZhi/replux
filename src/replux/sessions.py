@@ -262,12 +262,15 @@ class Session:
             self.meta.message_count += 1
         self._save_meta()
 
-    def accept(self, turn_id: int, text: str, mode: AgentMode, model: str) -> None:
+    def accept(self, turn_id: int, text: str | None, mode: AgentMode, model: str) -> None:
         self._live_turn = (self.path / "messages.jsonl").open("rb")
         fcntl.flock(self._live_turn, fcntl.LOCK_SH)
+        self.meta.model = model
+        if text is None:
+            self._append(turn_id, 1, type="task_turn", mode=mode)
+            return
         if not self.meta.message_count and not self.meta.manual_title:
             self.meta.title = next((line.strip() for line in text.splitlines() if line.strip()), self.meta.title)
-        self.meta.model = model
         self._append(turn_id, 1, type="message", role="user", content=text, mode=mode)
 
     def reply(
@@ -341,5 +344,4 @@ class Session:
                     index = bisect_right(turns, after, key=lambda turn: turn.seq)
                     turn = turns[max(0, index - 1)]
                     turn.task_reports.append((after, data["context"]))
-                    self.recovery.notes.setdefault((turn.turn_id, None), []).append(data["content"])
         return turns

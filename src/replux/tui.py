@@ -32,7 +32,7 @@ from replux.context_budget import ContextBudget
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, CompactionUsage, MCPWaitChanged,
     PermissionRequested, PlanCompleted, PlanDelta, ReplyCompleted, StepCacheUsage, TextDelta, ThinkingDelta, ToolFinished,
-    ToolStarted, TurnFinished, TurnReason, UserInputRequested,
+    TaskNotification, ToolStarted, TurnFinished, TurnReason, UserInputRequested,
 )
 from replux.llm import AgentMode, IncompleteReplyError, LLMClient
 from replux.memory_menu import MemoryMenu
@@ -121,6 +121,16 @@ def _skill_summary_usage(event: CompactionUsage) -> str:
     return f"History summary for {event.skill} · " + (" · ".join(parts) or "Usage unavailable")
 
 
+def _task_card(context: str) -> Static:
+    report = json.loads(context.partition("<task-notification>")[2].removesuffix("</task-notification>"))
+    source = f"Task notification · Turn {report['parent_turn_id']} · Tool Call {report['call_id']}"
+    identity = f"{report['agent_type']} · {report['task_id']} · {report['status']}"
+    body = report["result"].removeprefix(identity).lstrip()
+    path = report.get("result_path")
+    text = "\n".join(filter(None, (source, identity, body, f"Full report: {path}" if path else "")))
+    return Static(text, classes="task-notification", markup=False)
+
+
 async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Recovery) -> None:
     async def show_notes(turn_id: int, step: int | None) -> None:
         for note in recovery.notes.get((turn_id, step), ()):
@@ -131,9 +141,13 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
 
     await show_notes(0, None)
     for turn in turns:
-        await content.mount(UserMessage(turn.user_input))
+        if turn.user_input is not None:
+            await content.mount(UserMessage(turn.user_input))
         await show_notes(turn.turn_id, 0)
         for step in turn.steps:
+            if turn.committed:
+                for context in step.notifications:
+                    await content.mount(_task_card(context))
             if step.fork_result:
                 await content.mount(Static(step.fork_result, classes="turn-status", markup=False))
             if step.thinking.strip():
@@ -166,6 +180,8 @@ async def _show_history(content: Vertical, turns: list[SavedTurn], recovery: Rec
         if turn.duration_seconds is not None:
             await _show_outcome(content, turn.reason, turn.duration_seconds)
         await show_notes(turn.turn_id, None)
+        for _, context in turn.task_reports:
+            await content.mount(_task_card(context))
     if recovery.invalid or recovery.unknown or recovery.interrupted:
         report = (
             f"Recovered {len(turns)} Turn{'s' if len(turns) != 1 else ''} · "
@@ -569,7 +585,6 @@ class Composer(Vertical):
         self.stop()
         self.update_modes()
         self.update_budget()
-        self.set_interval(0.2, self.update_tasks)
 
     def update_tasks(self) -> None:
         count = len(self._agent.tasks.active)
@@ -773,6 +788,7 @@ class RepluxApp(App[None]):
     .thinking > Contents { padding: 0; }
     .thinking-content { color: $text-muted; }
     .turn-status { margin-top: 1; color: $warning; }
+    .task-notification { height: auto; margin-top: 1; border-left: solid #92cfaa; padding: 0 1; }
     .turn-outcome { margin: 1 0 0 2; color: $text-muted; }
     .tool-call { height: auto; margin-top: 1; }
     .tool-heading { height: 1; pointer: pointer; }
@@ -831,8 +847,20 @@ class RepluxApp(App[None]):
         self.query_one("#prompt", TextArea).focus()
         self._agent.start(on_skills_changed=self._skills_changed)
         self._agent.start_memory_updates(self._memory_updated)
+        self._composer.set_interval(0.2, self._update_tasks)
         if self._agent.mcp_servers:
             self._show_discovered_budget()
+
+    def _update_tasks(self) -> None:
+        if not self.is_running:
+            return
+        self._composer.update_tasks()
+        if self.is_busy or self._panel is not None or self._after_compaction is not None:
+            return
+        if self.screen is not self.default_screen and not isinstance(self.screen, TaskPanel):
+            return
+        if self._agent.tasks.take_wakeup():
+            self._start_request(None, self._composer.prompt.text)
 
     def _memory_updated(self, error: str) -> None:
         if error:
@@ -1109,7 +1137,7 @@ class RepluxApp(App[None]):
         prompt.clear()
         self._start_request(text, draft, kind=kind)
 
-    def _start_request(self, text: str, draft: str, *, kind: TaskKind = "reply") -> None:
+    def _start_request(self, text: str | None, draft: str, *, kind: TaskKind = "reply") -> None:
         self._generating = True
         self._composer.start()
         self._run_request(text, draft, kind=kind)
@@ -1202,10 +1230,12 @@ class RepluxApp(App[None]):
         self._composer.show_action(action, can_escape=self._panel is None)
 
     @work(name="request", description="Show Agent activity")
-    async def _run_request(self, text: str, draft: str, *, kind: TaskKind) -> None:
-        operation = self._show_compaction(text) if kind == "compact" else self._show_reply(
-            text, draft, kind=kind,
-        )
+    async def _run_request(self, text: str | None, draft: str, *, kind: TaskKind) -> None:
+        if kind == "compact":
+            assert text is not None
+            operation = self._show_compaction(text)
+        else:
+            operation = self._show_reply(text, draft, kind=kind)
         task = self._activity_task = asyncio.create_task(operation)
         try:
             await asyncio.shield(task)
@@ -1271,9 +1301,9 @@ class RepluxApp(App[None]):
                 Static(message, classes="turn-outcome", markup=False),
             )
 
-    async def _show_reply(self, user_input: str, draft: str, *, kind: TaskKind) -> None:
+    async def _show_reply(self, user_input: str | None, draft: str, *, kind: TaskKind) -> None:
         transcript = self.query_one("#transcript-content", Vertical)
-        user = UserMessage(user_input)
+        user = UserMessage(user_input) if user_input is not None else None
         reply: ReplyMessage | None = None
         text = ""
         thinking_text = ""
@@ -1407,6 +1437,8 @@ class RepluxApp(App[None]):
                 self._show_activity(next(reversed(running_tools.values()), "Working…"))
                 reply = None
                 text = ""
+            elif isinstance(event, TaskNotification):
+                await transcript.mount(_task_card(event.context))
             elif isinstance(event, AgentNotification):
                 await transcript.mount(Static(event.message, classes="turn-status", markup=False))
             elif isinstance(event, AgentFailed):
@@ -1423,15 +1455,17 @@ class RepluxApp(App[None]):
 
         try:
             self._follow_transcript()
-            await transcript.mount(user)
+            if user is not None:
+                await transcript.mount(user)
             if self._cancelling:
                 raise asyncio.CancelledError
             try:
                 skill = kind if isinstance(kind, ActivateSkill) else None
                 events = self._agent.stream_reply(user_input, skill=skill)
             except SessionChanged as error:
-                await user.remove()
-                self.query_one("#prompt", TextArea).load_text(draft)
+                if user is not None:
+                    await user.remove()
+                    self.query_one("#prompt", TextArea).load_text(draft)
                 self.notify(str(error), severity="warning", markup=False)
                 return
             async with aclosing(events):

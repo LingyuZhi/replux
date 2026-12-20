@@ -73,9 +73,9 @@ async def test_escape_hands_off_all_foreground_reads_only_after_closing_question
         await pilot.press("escape")
         first.release.set()
         second.release.set()
-        while agent.tasks.active:
+        while "Reports received." not in screen_text(app):
             await pilot.pause()
-        await submit(app, pilot, "Review the results.")
+        assert prompt.text == "/s"
         final = transport.requests[-1]
         assert final.content.count(b"CSV is supported.") == final.content.count(b"Allow TSV too.") == 1
         assert final.content.count(b"<task-notification>") == 2
@@ -220,6 +220,7 @@ async def test_escape_interrupts_only_the_wait_and_keeps_early_and_late_reports(
         if via_skill:
             transport.enqueue(tool_response(protocol, skill_call("collect", "collect")))
         transport.enqueue(tool_response(protocol, call("join", "agent", action="wait", task_ids=ids)),
+                          text_response(protocol, "First finding received."),
                           text_response(protocol, "Both findings received."))
         app.query_one("#prompt", TextArea).text = "Wait for both."
         await pilot.press("enter")
@@ -229,16 +230,22 @@ async def test_escape_interrupts_only_the_wait_and_keeps_early_and_late_reports(
         assert "Esc to stop waiting · Ctrl+C to cancel" in screen_text(app), screen_text(app)
         await pilot.press("ctrl+t", "escape", "escape")
         await app.workers.wait_for_complete()
-        await pilot.pause()
-        assert "Wait interrupted" in screen_text(app)
-        assert agent.is_idle and not second.closed and len(transport.requests) == (6 if via_skill else 5)
-        second.release.set()
-        while agent.tasks.active:
+        while "First finding received." not in screen_text(app):
             await pilot.pause()
-        await submit(app, pilot, "What did they find?")
+        await app.workers.wait_for_complete()
+        assert "Wait interrupted" in screen_text(app)
+        assert agent.is_idle and not second.closed and len(transport.requests) == (7 if via_skill else 6)
+        assert transport.requests[-1].content.count(b"<task-notification>") == 1
+        second.release.set()
+        while "Both findings received." not in screen_text(app):
+            await pilot.pause()
+        await app.workers.wait_for_complete()
         final = transport.requests[-1]
         outer = "collect" if via_skill else "join"
         assert_tool_pairs(protocol, final, ["formats", "options", outer])
         assert dict(result_pairs(protocol, final))[outer]["error_code"] == "wait_interrupted"
         assert final.content.count(b"First finding.") == final.content.count(b"Second finding.") == 1
         assert final.content.count(b"<task-notification>") == 2
+        turns = agent.session.read_turns()
+        assert [t.user_input for t in turns] == ["Investigate both.", "Wait for both.", None, None]
+        assert all(t.reason == "completed" and not t.damaged for t in turns)

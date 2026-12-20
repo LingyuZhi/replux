@@ -37,6 +37,7 @@ async def test_shortcut_during_generation_keeps_the_draft_and_tracks_same_role_t
 
     transport = RecordingTransport([
         tool_response("anthropic", background("formats"), background("options")), respond, respond, respond,
+        text_response("anthropic", "Second result received."),
     ])
     agent = create_agent(provider_config(), transport=transport)
     app = RepluxApp(agent, model="test")
@@ -70,6 +71,10 @@ async def test_shortcut_during_generation_keeps_the_draft_and_tracks_same_role_t
         assert first.blocked.is_set() and not first.closed and "Started both." in screen_text(app)
         assert prompt.has_focus and prompt.text == "Next question" and prompt.cursor_location == cursor
         assert "1 task" in " ".join(widget_rows(app, "#statusline"))
+        while "Second result received." not in screen_text(app):
+            await pilot.pause()
+        await app.workers.wait_for_complete()
+        assert len(transport.requests) == 5 and transport.requests[-1].content.count(b"Second result.") == 1
         await pilot.press("ctrl+t", "escape")
         assert prompt.has_focus and prompt.text == "Next question" and prompt.cursor_location == cursor
         prompt.clear()
@@ -77,7 +82,8 @@ async def test_shortcut_during_generation_keeps_the_draft_and_tracks_same_role_t
         assert "1 active" in screen_text(app)
         await pilot.press("escape")
         assert prompt.has_focus and not prompt.text
-        assert len(transport.requests) == 4 and [t.user_input for t in agent.session.read_turns()] == ["Start both."]
+        assert len(transport.requests) == 5
+        assert [t.user_input for t in agent.session.read_turns()] == ["Start both.", None]
 
 
 async def test_taskinfo_shows_the_saved_report_tool_activity_and_provider_totals_without_rebilling() -> None:

@@ -15,6 +15,7 @@ from replux.plan import PlanDelivery, parse_legacy_plan
 from replux.tools import ToolResult
 from replux.tools.agent import AgentTool
 from replux.tools.base import CommandLog
+from replux.tools.load_skill import LoadSkillTool
 
 
 @dataclass
@@ -103,7 +104,7 @@ class SavedStep:
 @dataclass
 class SavedTurn:
     turn_id: int
-    user_input: str
+    user_input: str | None
     mode: AgentMode
     steps: list[SavedStep]
     seq: int
@@ -275,11 +276,15 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
         if last is None or not last.native or last.step != step:
             raise ValueError("Missing final response")
         if last.calls and row.get("plan") is None:
-            # Stopping the only tasks being awaited ends the Turn without another decision.
+            # An interrupted wait also ends its enclosing Fork Skill without another decision.
+            interrupted = any(
+                call.name in {AgentTool.name, LoadSkillTool.name} and saved.result.error_code == "wait_interrupted"
+                for call, saved in last.pairs()
+            )
             outcomes = {
                 (call.name, saved.result.status) for call, saved in last.pairs() if saved.result.status != "skipped"
             }
-            _require(outcomes == {(AgentTool.name, "cancelled")})
+            _require(interrupted or outcomes == {(AgentTool.name, "cancelled")})
         elif last.calls:
             [call] = last.calls
             body = _text(row, "plan")
@@ -443,9 +448,10 @@ class Recovery:
         if kind == "compaction":
             self._compaction(turn, row)
             return turn
-        if kind == "message" and row["role"] == "user":
+        if kind == "task_turn" or (kind == "message" and row["role"] == "user"):
             _require(step == 1 and turn_id > self.last_turn_id and row["mode"] in get_args(AgentMode))
-            turn = SavedTurn(turn_id, _text(row, "content"), row["mode"], [], row["seq"], timestamp)
+            user_input = None if kind == "task_turn" else _text(row, "content")
+            turn = SavedTurn(turn_id, user_input, row["mode"], [], row["seq"], timestamp)
             turns.append(turn)
             self.last_turn_id = turn_id
             return turn

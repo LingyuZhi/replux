@@ -186,6 +186,7 @@ async def test_new_session_implementation_keeps_the_review_until_stopping_tasks_
         assert agent.session is not original and agent.mode == "work" and not agent.tasks.all
         assert "Implemented." in screen_text(app) and prompt.text == "Keep the draft."
         [implementation] = agent.session.read_turns()
+        assert implementation.user_input is not None
         assert implementation.user_input.endswith(PLAN) and "Inspect evidence." not in implementation.user_input
 
 

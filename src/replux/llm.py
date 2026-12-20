@@ -332,10 +332,10 @@ class LLMClient(ABC):
         """Whether another Turn may start; cleanup counts as active work."""
 
     @abstractmethod
-    def stream_reply(self, user_input: str, *, skill: "ActivateSkill | None" = None) -> ReplyStream:
+    def stream_reply(self, user_input: str | None = None, *, skill: "ActivateSkill | None" = None) -> ReplyStream:
         """Yield located Turn events, reporting known failures before a failed terminal event.
 
-        The caller must close an abandoned stream and let tool cleanup finish.
+        Omit user_input to handle pending task notifications. Close an abandoned stream to join cleanup.
         """
 
     @abstractmethod

@@ -103,7 +103,8 @@ def _excerpt(text: str, chars: int) -> str:
 
 
 def _evidence(turn: SavedTurn) -> Iterator[dict[str, object]]:
-    yield {"turn": turn.turn_id, "user": turn.user_input, "turn_status": turn.reason}
+    source = {"trigger": "task_notification"} if turn.user_input is None else {"user": turn.user_input}
+    yield {"turn": turn.turn_id, **source, "turn_status": turn.reason}
     # Skipped calls and older Plans can be visible outside Conversation Context.
     steps = turn.context_steps() if turn.committed else (
         step for step in turn.steps if step.calls or step.plan.text is not None
