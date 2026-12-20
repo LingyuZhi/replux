@@ -5,7 +5,7 @@ from collections.abc import Callable, Coroutine, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
-from typing import Any
+from typing import Any, Protocol
 
 from replux.events import RequestUsage, TaskNotification, TurnReason
 from replux.tools.agent import AgentTask
@@ -61,12 +61,21 @@ class TaskReport(ToolResult):
         )
 
 
+class WorkAccess(Protocol):
+    """Live tool access of a worker started in Work Mode."""
+
+    def can_write(self) -> bool: ...
+
+    def keep_read_tools(self) -> None: ...
+
+
 @dataclass
 class Task:
     request: AgentTask
     trace: TaskTrace
     worker: asyncio.Task[AgentResult]
     delivered: bool = False
+    work_access: WorkAccess | None = None
 
     @property
     def status(self) -> str:
@@ -120,9 +129,7 @@ class TaskManager:
             self._failure = error
             self._abort_turn()
             # The parent Turn may already have finished. Stop detached siblings immediately.
-            for task in self.active:
-                if task.request.background:
-                    task.worker.cancel()
+            self.stop_background()
 
     @property
     def failed(self) -> bool:
@@ -142,11 +149,16 @@ class TaskManager:
         return [task for task in self._tasks.values() if not task.worker.done()]
 
     @property
-    def pending(self) -> list[Task]:
+    def undelivered(self) -> list[Task]:
         return [
             task for task in self._tasks.values()
-            if task.request.background and not task.delivered and task.worker.done() and task.result.status != "cancelled"
+            if task.request.background and not task.delivered and task.worker.done()
+            and (task.worker.cancelled() or task.worker.exception() is None)
         ]
+
+    @property
+    def pending(self) -> list[Task]:
+        return [task for task in self.undelivered if task.result.status != "cancelled"]
 
     def mark_delivered(self, task_id: str) -> None:
         self._tasks[task_id].delivered = True
@@ -191,6 +203,12 @@ class TaskManager:
         worker = self._tasks[task_id].worker
         if not worker.cancelling():
             worker.cancel()
+
+    def stop_background(self, turn_id: int | None = None) -> None:
+        """Signal detached workers now, before joining the Turn's own model and tools."""
+        for task in self.active:
+            if task.request.background and (turn_id is None or task.trace.turn_id == turn_id):
+                self.cancel_task(task.request.task_id)
 
     async def cancel(self, turn_id: int | None = None) -> None:
         workers = [

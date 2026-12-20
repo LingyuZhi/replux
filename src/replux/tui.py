@@ -43,7 +43,7 @@ from replux.tools import ToolResult
 from replux.tools.request_plan_approval import RequestPlanApprovalTool
 from replux.reply import PlanHeading, ReplyMessage
 from replux.session_history import Recovery
-from replux.session_menu import Selection, SessionMenu
+from replux.session_menu import ConfirmSessionChange, Selection, SessionMenu
 from replux.sessions import SavedTurn, Session, SessionChanged
 from replux.skills import ActivateSkill
 from replux.task_panel import TaskPanel
@@ -911,6 +911,9 @@ class RepluxApp(App[None]):
                 await self._implement_plan(approval)
 
     async def _implement_plan(self, approval: PlanApproval) -> None:
+        if approval.new_session and self._agent.tasks.active:
+            self._confirm_session_change(approval)
+            return
         try:
             task = self._agent.approve_plan(approval.plan, new_session=approval.new_session)
         except SessionChanged as error:
@@ -1107,14 +1110,33 @@ class RepluxApp(App[None]):
     async def new_session(self) -> None:
         await self._select_session("new")
 
+    def _confirm_session_change(self, selected: Selection | PlanApproval) -> None:
+        async def choose(confirmed: bool | None) -> None:
+            if isinstance(selected, PlanApproval):
+                if confirmed:
+                    await self._implement_plan(selected)
+                else:
+                    self._update_plan_headings()
+                    await self._offer_panel(PlanReview(selected.plan), focus=True)
+            elif confirmed:
+                await self._select_session(selected)
+
+        self.push_screen(ConfirmSessionChange(self._agent.tasks, delete=selected == "delete"), choose)
+
     async def _select_session(self, selected: Selection) -> None:
         prompt = self.query_one("#prompt", TextArea)
         prompt.focus()
         if selected is None:
             return
+        if self._agent.tasks.active:
+            self._confirm_session_change(selected)
+            return
         self._dismiss_panel()
         try:
-            turns = self._agent.switch_session(None if selected == "new" else selected.meta.id)
+            previous = self._agent.session
+            turns = self._agent.switch_session(selected.meta.id if isinstance(selected, Session) else None)
+            if selected == "delete":
+                previous.delete()
         except SessionChanged as error:
             self.command_warning(str(error))
             return

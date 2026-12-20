@@ -55,9 +55,10 @@ class AgentTool(Tool[AgentParams]):
     def describe(self, limits: set[str] | None = None) -> str:
         roles = (role for role in self.roles.values() if limits is None or agent_selector(role.name) in limits)
         return (
-            "Honor explicit instructions requiring or forbidding delegation. Do simple reads and local edits directly. "
-            "Spawn in a fresh context with subagent_type and prompt (goal, scope, deliverable). Four active tasks max. "
-            "For read-only tasks, batch calls or use run_in_background for IDs. Wait with task_ids for undelivered reports. "
+            "Honor explicit requests to delegate or forbid it. Do simple reads and local edits directly. "
+            "Spawn up to four tasks in fresh contexts with subagent_type and prompt (goal, scope, result). "
+            "Batch run_in_background calls for IDs. Assign separate files in the shared workspace. "
+            "No isolation, merge or rollback. Wait with task_ids. Review blocked work against the user's request. "
             "Research first. Ask independent questions via request_user_input alone each round. Await evidence and answers.\n"
             + "\n".join(f"- {role.name}: {role.description}" for role in roles)
         )
@@ -80,8 +81,6 @@ class AgentTool(Tool[AgentParams]):
             if name in self.errors:
                 return error_result("invalid_agent", self.errors[name])
             return error_result("unknown_agent", f"Unknown agent role: {name}.")
-        if prepared.params["run_in_background"] and not self.roles[name].read_only:
-            return error_result("invalid_arguments", "Background tasks require a read-only role.")
         return prepared
 
     async def execute(self, params: AgentParams) -> AgentTask | AgentWait:

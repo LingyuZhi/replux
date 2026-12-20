@@ -13,13 +13,54 @@ from textual.widget import Widget
 from textual.widgets import Input, OptionList, Static
 
 from replux.sessions import Session
+from replux.tasks import TaskManager
 
 
-Selection = Session | Literal["new"] | None
+Selection = Session | Literal["new", "delete"] | None
 
 
 def _title(text: str) -> str:
     return text[:60] + "…" if len(text) > 60 else text
+
+
+class ConfirmSessionChange(ModalScreen[bool]):
+    """Keep the old Conversation on screen until all of its workers have stopped."""
+
+    BINDINGS = [Binding("escape", "stay", "Stay", priority=True)]
+    DEFAULT_CSS = """
+    ConfirmSessionChange { align: center middle; }
+    ConfirmSessionChange > Vertical {
+        width: 92%; max-width: 96; height: auto;
+        border: round #c6b8eb; background: $surface; padding: 0 1;
+    }
+    ConfirmSessionChange OptionList { height: auto; margin-top: 1; }
+    """
+
+    def __init__(self, tasks: TaskManager, *, delete: bool) -> None:
+        super().__init__()
+        self.tasks = tasks
+        self.delete = delete
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Static("Leaving this session will stop these background tasks:")
+            for task in self.tasks.active:
+                request = task.request
+                title = _title(" ".join(request.prompt.split()))
+                yield Static(f"{request.task_id} · {request.role.name} · {title}", markup=False)
+            action = "delete this session" if self.delete else "switch sessions"
+            yield OptionList("Stay in this session", f"Stop tasks and {action}", compact=True)
+
+    def action_stay(self) -> None:
+        self.dismiss(False)
+
+    async def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+        if event.option_index == 0:
+            self.action_stay()
+            return
+        event.option_list.set_options(["Stopping tasks…"])
+        await self.tasks.cancel()
+        self.dismiss(True)
 
 
 class SessionMenu(ModalScreen[Selection]):
@@ -122,10 +163,10 @@ class SessionMenu(ModalScreen[Selection]):
             if index == 0:
                 self._show_actions()
                 return
-            selected.delete()
             if selected is self.current:
-                self.dismiss("new")
+                self.dismiss("delete")
             else:
+                selected.delete()
                 self.sessions.remove(selected)
                 self._show_sessions()
         elif event.option_list is self.choices or index == 0:

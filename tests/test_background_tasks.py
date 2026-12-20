@@ -177,7 +177,7 @@ async def test_approving_wait_does_not_offer_a_rule_that_grants_spawn() -> None:
     assert not results["join"]["output"] and results["write"]["error_code"] == "permission_denied"
 
 
-async def test_clear_while_an_investigation_runs_keeps_the_conversation_and_explains_why() -> None:
+async def test_abandoning_clear_keeps_the_conversation_and_the_running_investigation() -> None:
     worker = ControlledSSE(gate_after=0)
     transport = RecordingTransport([
         tool_response("anthropic", background("formats")), worker, text_response("anthropic", "Started."),
@@ -187,8 +187,11 @@ async def test_clear_while_an_investigation_runs_keeps_the_conversation_and_expl
     async with app.run_test(size=(118, 32), notifications=True) as pilot:
         await submit(app, pilot, "Check formats.")
         await submit(app, pilot, "/clear")
-        assert "background tasks" in screen_text(app) and not worker.closed
+        screen = screen_text(app)
+        assert "background tasks" in screen and "Inspect formats." in screen and not worker.closed
+        await pilot.press("escape")
         await submit(app, pilot, "Any news?")
+        assert not worker.closed
         assert_tool_pairs("anthropic", transport.requests[-1], ["formats"])
 
 

@@ -114,6 +114,7 @@ class SavedTurn:
     committed: bool = False
     damaged: bool = False
     rejected_step: int | None = None
+    task_reports: list[tuple[int, str]] = field(default_factory=list)
 
     def recover_results(self) -> int:
         unknown = 0
@@ -273,7 +274,13 @@ def _end_turn(turn: SavedTurn, row: dict[str, Any]) -> None:
     if reason == "completed":
         if last is None or not last.native or last.step != step:
             raise ValueError("Missing final response")
-        if last.calls:
+        if last.calls and row.get("plan") is None:
+            # Stopping the only tasks being awaited ends the Turn without another decision.
+            outcomes = {
+                (call.name, saved.result.status) for call, saved in last.pairs() if saved.result.status != "skipped"
+            }
+            _require(outcomes == {(AgentTool.name, "cancelled")})
+        elif last.calls:
             [call] = last.calls
             body = _text(row, "plan")
             _require(turn.mode == "plan" and call.name == "request_plan_approval"

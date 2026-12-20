@@ -27,13 +27,16 @@ class TurnEvents:
     after the task stops, then observes any error raised by the task.
     """
 
-    def __init__(self, produce: Callable[["TurnEvents"], Awaitable[None]]) -> None:
+    def __init__(
+        self, produce: Callable[["TurnEvents"], Awaitable[None]], *, on_cancel: Callable[[], None] | None = None,
+    ) -> None:
         self._queue: asyncio.Queue[AgentEvent] = asyncio.Queue(EVENT_QUEUE_CAPACITY)
         self._ready = asyncio.Event()
         self._closed = False
         self._reading = False
         self._started = False
         self._cancel_requested = False
+        self._on_cancel = on_cancel
         self._signalled = False
         self._error_reported = False
         self.final: deque[AgentEvent] = deque()
@@ -55,13 +58,18 @@ class TurnEvents:
         if self._cancel_requested or self.done:
             return
         self._cancel_requested = True
+        if self._on_cancel is not None:
+            self._on_cancel()
         if self._started:
             self._signalled = True
             self._task.cancel()
 
     async def _run(self, produce: Callable[["TurnEvents"], Awaitable[None]]) -> None:
         self._started = True
-        await produce(self)
+        try:
+            await produce(self)
+        finally:
+            self._on_cancel = None
 
     async def emit(self, event: AgentEvent) -> None:
         """Apply the same backpressure to every decision, including nested Skills."""

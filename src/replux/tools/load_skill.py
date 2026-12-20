@@ -79,6 +79,19 @@ class LoadSkillTool(Tool[LoadSkillParams]):
             + "\n".join(summaries)
         )
 
+    def inline_scripts(self) -> set[str]:
+        """Use the same on-disk definitions a load request would activate."""
+        scripts = set()
+        for entries in self.catalog.values():
+            entry = self._resolve(entries[0])
+            skill = entry.skill
+            if skill is None or entry.model_error or skill.mode != "inline":
+                continue
+            for tool in entry.tools:
+                if "allowed_tools" not in skill.model_fields_set or tool.name in skill.allowed_tools:
+                    scripts.add(tool.name)
+        return scripts
+
     async def execute(self, params: LoadSkillParams) -> ToolResult:
         entries = self.catalog.get(params.name)
         if not entries:

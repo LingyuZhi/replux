@@ -43,7 +43,7 @@ from replux.permissions import (
     validate_permission_resolution,
 )
 from replux.permissions.classifier import AutoClassifier
-from replux.tasks import AgentResult, TaskManager, TaskReport
+from replux.tasks import AgentResult, Task, TaskManager, TaskReport
 from replux.tracing import TaskTrace, ToolActivity
 from replux.tool_budget import budget_tool_results, result_index_entries
 from replux.tools import PreparedToolCall, ToolRegistry, ToolResult, create_default_registry, summarize_arguments
@@ -121,7 +121,7 @@ class _Conversation(Generic[ContextItem]):
     resuming: bool = False
     resume_reminder: str | None = None
     budget: ContextBudget | None = None
-    uncommitted_notifications: list[str] = field(default_factory=list)
+    uncommitted_notifications: list[TaskNotification] = field(default_factory=list)
 
     @property
     def compaction_paused(self) -> bool:
@@ -145,6 +145,25 @@ class _Conversation(Generic[ContextItem]):
         if limits is not None:
             available &= limits
         return self.task.role.restrict_tools(self.permissions.filter_tools(available))
+
+    def can_write(self) -> bool:
+        """Include executable tools the worker can load in a later Step."""
+        names = self.task_tools(set(self.tools.registered_names))
+        for name in names:
+            tool = self.tools.get(name)
+            if tool.category in {"write", "execute"} and (tool.loaded or "load_mcp_tools" in names):
+                return True
+        if LoadSkillTool.name in names:
+            loader = self.tools.get(LoadSkillTool.name)
+            assert isinstance(loader, LoadSkillTool)
+            return loader.loaded and bool(self.task_tools(loader.inline_scripts()))
+        return False
+
+    def keep_read_tools(self) -> None:
+        """A later Skill reload or MCP reconnect must not introduce writes in Plan Mode."""
+        self.inherited_limits = {
+            name for name in self.task_tools(set(self.tools.registered_names)) if self.tools.get(name).category == "read"
+        }
 
     def skill_model(self, default: str, skill: Skill | None = None) -> str:
         if skill is not None and skill.model != "inherit":
@@ -415,6 +434,8 @@ class Agent(LLMClient, Generic[ContextItem]):
         """Start in Work Mode and return the Transcript for the selected Conversation."""
         self._require_idle("Wait for the active Turn to finish before switching sessions.")
         self._require_finished_tasks()
+        if self._active_stream is not None:
+            self._save_task_reports()
         adapter = self._base_adapter
         root = self._root
         if callable(self._permission_source):
@@ -507,8 +528,6 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._chat.messages = self._summary_prefix(summary.summary)
             self._chat.retained = len(summary.retained_steps)
         for turn in turns:
-            if not turn.committed:
-                continue
             for index, step in enumerate(turn.context_steps()):
                 if index == 0:
                     request = self._request_messages(turn.user_input, turn.mode, review=step.review_context is not None)
@@ -535,8 +554,11 @@ class Agent(LLMClient, Generic[ContextItem]):
                 self._chat.commit(step.seq, items)
                 if pinned:
                     self._chat.pinned_plan = _PinnedMessages(step.seq, response)
-            if turn.reason == "completed" and not turn.damaged:
+            if turn.committed and turn.reason == "completed" and not turn.damaged:
                 self._chat.complete_turn()
+            for seq, context in turn.task_reports:
+                if summary is None or seq >= summary.retained_steps[0]:
+                    self._chat.messages.append(adapter.task_notification(context))
 
     def _main_compaction_target(self) -> _CompactionTarget[ContextItem]:
         return _CompactionTarget(self._chat, self._adapter, self._tools.session, not self._chat.chain)
@@ -591,9 +613,22 @@ class Agent(LLMClient, Generic[ContextItem]):
         self._require_idle("Cancel the active Turn and wait for cleanup before switching modes.")
         if mode == "work":
             self._pending_plan = None
-        elif self._mode == "work" and self._chat.pinned_plan is not None:
-            self.session.release_plan()
-            self._chat.pinned_plan = None
+        elif self._mode == "work":
+            writers = [
+                f"{task.request.task_id} ({task.request.role.name})" for task in self.tasks.active
+                if task.work_access and task.work_access.can_write()
+            ]
+            if writers:
+                raise SessionChanged(
+                    f"Cannot enter Plan Mode while these tasks can write: {', '.join(writers)}. "
+                    "Wait for them to finish or cancel them with /taskcancel <id>."
+                )
+            if self._chat.pinned_plan is not None:
+                self.session.release_plan()
+                self._chat.pinned_plan = None
+            for task in self.tasks.active:
+                if task.work_access:
+                    task.work_access.keep_read_tools()
         self._mode = mode
 
     @property
@@ -778,7 +813,10 @@ class Agent(LLMClient, Generic[ContextItem]):
         self.start()
         self._refresh_session()
         self._turn_id += 1
-        self._active_stream = TurnEvents(partial(self._reply, user_input, self._turn_id, skill=skill))
+        self._active_stream = TurnEvents(
+            partial(self._reply, user_input, self._turn_id, skill=skill),
+            on_cancel=partial(self.tasks.stop_background, self._turn_id),
+        )
         self._streams.add(self._active_stream)
         return self._active_stream
 
@@ -1379,6 +1417,11 @@ class Agent(LLMClient, Generic[ContextItem]):
         )
         run = _Run[ContextItem]()
         restriction = " This task is read-only. Do not run tests or change files." if task.role.read_only else ""
+        if task.background:
+            restriction += (
+                " Background tasks cannot request approval. Try permitted alternatives. "
+                "Report changes, any operations still blocked and the reasons."
+            )
         reminder = (
             f"<system-reminder>{scope.title()} Mode is active. You are the {task.role.name} subagent.{restriction}\n"
             f"{task.role.instructions}\nReturn a concise Markdown report. Include findings with evidence, changes, "
@@ -1390,11 +1433,17 @@ class Agent(LLMClient, Generic[ContextItem]):
             self._mcp.task_selection(tools, child_chat.task_tools)
             if self._mcp is not None and not task.role.read_only else nullcontext()
         )
-        with selection:
-            await self._run_steps(
-                child_state, run, "investigation" if task.role.read_only else scope, None,
-                user_input=task.prompt, initial_messages=messages,
-            )
+        active = self.tasks.all[task.task_id]
+        if scope == "work" and not task.role.read_only:
+            active.work_access = child_chat
+        try:
+            with selection:
+                await self._run_steps(
+                    child_state, run, "investigation" if task.role.read_only else scope, None,
+                    user_input=task.prompt, initial_messages=messages,
+                )
+        finally:
+            active.work_access = None
         if run.reason != "completed":
             run.operations.extend(run.last_reads)
         return AgentResult(
@@ -1402,6 +1451,30 @@ class Agent(LLMClient, Generic[ContextItem]):
             operations=tuple(run.operations), steps=child_state.budget.step,
             duration_ms=trace.elapsed_ms, usage=tuple(r.usage for r in trace.requests),
         )
+
+    def _task_notifications(
+        self, tasks: list[Task], entries: list[dict[str, object]], *, turn_id: int, step: int,
+    ) -> list[TaskNotification]:
+        # Use the same preview limits and result files as a batch, without replaying any Tool Call.
+        previews = budget_tool_results(self._adapter, self._chat.messages, [
+            (ToolCall(task.request.task_id, "task-notification", ""), TaskReport.deliver((task.result,)))
+            for task in tasks
+        ], self._tools.session, self._adapter.context_window)
+        entries.extend(result_index_entries(previews, turn_id=turn_id, step=step))
+        return [task.notification(preview) for task, (_, preview) in zip(tasks, previews, strict=True)]
+
+    def _save_task_reports(self) -> None:
+        """Keep undispatched outcomes when no further decision can commit them."""
+        pending = self.tasks.undelivered
+        if not self.session.path.exists():
+            return
+        entries: list[dict[str, object]] = []
+        reports = self._chat.uncommitted_notifications.copy()
+        if pending:
+            reports.extend(self._task_notifications(pending, entries, turn_id=self._turn_id, step=0))
+        if reports:
+            self.session.save_task_reports(reports)
+        self._tools.session.append_results(entries)
 
     async def _run_steps(
         self,
@@ -1436,7 +1509,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             model_focus = ""
             pending_entries: list[dict[str, object]] = []
             # A retry or cancellation may discard a decision after its notifications were shown.
-            notice_contexts = chat.uncommitted_notifications.copy()
+            notice_contexts = [notice.context for notice in chat.uncommitted_notifications]
             next_input.messages[:0] = [adapter.task_notification(context) for context in notice_contexts]
             notices: deque[TaskNotification] = deque()
 
@@ -1447,14 +1520,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 tasks = [task for task in self.tasks.pending if task.request.task_id not in included]
                 if not tasks:
                     return False
-                # Use the same preview limits and result files as a batch, without replaying any Tool Call.
-                previews = budget_tool_results(adapter, chat.messages, [
-                    (ToolCall(task.request.task_id, "task-notification", ""), TaskReport.deliver((task.result,)))
-                    for task in tasks
-                ], state.session, adapter.context_window)
-                pending_entries.extend(result_index_entries(previews, turn_id=turn_id, step=turn.archive_step + 1))
-                for task, (_, preview) in zip(tasks, previews, strict=True):
-                    notice = task.notification(preview)
+                for notice in self._task_notifications(
+                    tasks, pending_entries, turn_id=turn_id, step=turn.archive_step + 1,
+                ):
                     next_input.messages.insert(len(notice_contexts), adapter.task_notification(notice.context))
                     notice_contexts.append(notice.context)
                     notices.append(notice)
@@ -1553,7 +1621,7 @@ class Agent(LLMClient, Generic[ContextItem]):
                         turn.archive_step += 1
                         while notices:
                             notice = notices.popleft()
-                            chat.uncommitted_notifications.append(notice.context)
+                            chat.uncommitted_notifications.append(notice)
                             self.tasks.mark_delivered(notice.task_id)
                             await stream.emit(replace(notice, turn_id=turn_id, step=step))
                     thinking.clear()
@@ -1723,9 +1791,9 @@ class Agent(LLMClient, Generic[ContextItem]):
                 if state.budget.step == state.budget.max_steps:
                     break
                 # A local stop needs no follow-up decision. Other results and answers still need processing.
-                if (interview is None or interview.response is None) and all(
-                    isinstance(result, TaskReport) and result.cancelled_during_wait
-                    for _, result in paired if result.status != "skipped"
+                outcomes = [result for _, result in paired if result.status != "skipped"]
+                if outcomes and (interview is None or interview.response is None) and all(
+                    isinstance(result, TaskReport) and result.cancelled_during_wait for result in outcomes
                 ):
                     run.reason = "completed"
                     break
@@ -1776,7 +1844,9 @@ class Agent(LLMClient, Generic[ContextItem]):
             if spawning and (error := self.tasks.capacity_error()):
                 return error
             if state.chat.task is not None and state.chat.task.background:
-                return self._permission_denied("background", "Background tasks cannot ask for approval.", decision.reason)
+                return self._permission_denied(
+                    "background", f"{decision.reason} Background tasks cannot ask for approval.", decision.reason,
+                )
             return decision
         raise RuntimeError(f"Unsupported permission decision effect: {decision.effect!r}.")
 
@@ -2151,6 +2221,7 @@ class Agent(LLMClient, Generic[ContextItem]):
     async def aclose(self) -> None:
         self._closed = True
         self.cancel()
+        self.tasks.stop_background()
         if self._closing is None:
             self._closing = asyncio.create_task(self._close_resources(), name="agent-close")
         cancelled = False
@@ -2172,6 +2243,7 @@ class Agent(LLMClient, Generic[ContextItem]):
             if self._mcp is not None:
                 cleanup.push_async_callback(self._mcp.aclose)
             cleanup.callback(self.session.release_turn)
+            cleanup.callback(self._save_task_reports)
             cleanup.push_async_callback(self.tasks.cancel)
             for stream in tuple(self._streams):
                 cleanup.push_async_callback(stream.aclose)

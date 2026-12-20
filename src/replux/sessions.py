@@ -1,5 +1,6 @@
 """Append-only Conversation records and the small overview used by the session menu."""
 
+from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -14,7 +15,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel
 
-from replux.events import RequestUsage, TurnReason
+from replux.events import RequestUsage, TaskNotification, TurnReason
 from replux.llm import AgentMode, ToolCall
 from replux.session_history import ExecutionGroup, Recovery, SavedCompaction, SavedTurn as SavedTurn
 from replux.tools import ToolResult
@@ -286,6 +287,14 @@ class Session:
     def compact(self, turn_id: int, step: int, summary: SavedCompaction) -> None:
         self._append(turn_id, step, type="compaction", **asdict(summary))
 
+    def save_task_reports(self, reports: list[TaskNotification]) -> None:
+        """Detached results must not advance another window's Turn sequence."""
+        after = SessionMeta.load(self.path).last_seq
+        with (self.path / "task_reports.jsonl").open("a", encoding="utf-8") as file:
+            for report in reports:
+                data = {"after": after, "content": report.message, "context": report.context}
+                file.write(json.dumps(data, ensure_ascii=False) + "\n")
+
     def tool_result(
         self, turn_id: int, step: int, call_id: str, result: ToolResult, duration_seconds: float | None,
     ) -> None:
@@ -322,4 +331,15 @@ class Session:
     def read_turns(self) -> list[SavedTurn]:
         self._seq = self.meta.last_seq
         self.recovery = Recovery()
-        return self.recovery.read(self.path / "messages.jsonl", self.meta.protocol, self.meta.last_seq)
+        turns = self.recovery.read(self.path / "messages.jsonl", self.meta.protocol, self.meta.last_seq)
+        path = self.path / "task_reports.jsonl"
+        if turns and path.exists():
+            with path.open(encoding="utf-8") as file:
+                for line in file:
+                    data = json.loads(line)
+                    after = data["after"]
+                    index = bisect_right(turns, after, key=lambda turn: turn.seq)
+                    turn = turns[max(0, index - 1)]
+                    turn.task_reports.append((after, data["context"]))
+                    self.recovery.notes.setdefault((turn.turn_id, None), []).append(data["content"])
+        return turns

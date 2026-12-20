@@ -137,6 +137,9 @@ async def test_cancelling_a_foreground_task_withdraws_its_approval_and_keeps_ear
         trace = agent.tasks.traces.tasks[task_id]
         assert [(t.call_id, t.status) for t in trace.tools] == [("save", "success"), ("skip", "skipped")]
         assert "first" in trace.tools[0].result and "permission" in trace.tools[1].result
+        [archived] = agent.session.read_turns()
+        assert not archived.damaged and archived.reason == events[-1].reason
+        assert "first" in archived.steps[-1].results["job"].result.output
         await complete_turn(agent, "What changed?")
         saved = dict(result_pairs("anthropic", transport.requests[-1]))["job"]
         assert saved["status"] == "cancelled" and "first" in saved["output"]
@@ -246,3 +249,6 @@ async def test_stopping_the_only_task_in_a_wait_returns_its_result_without_a_new
         [waited] = results
         assert waited.status == "cancelled" and task_id in waited.output
         assert worker.closed and len(transport.requests) == 4 and not agent.tasks.pending
+        _, archived = agent.switch_session(agent.session.meta.id)
+        assert not archived.damaged and archived.reason == "completed"
+        assert archived.steps[-1].results["join"].result.status == "cancelled"
