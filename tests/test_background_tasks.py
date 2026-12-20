@@ -6,6 +6,8 @@ from pathlib import Path
 
 import httpx2 as httpx
 import pytest
+from textual.pilot import Pilot
+from textual.widgets import TextArea
 
 from replux.agent import create_agent
 from replux.events import AgentNotification, PermissionRequested, TaskNotification, ToolFinished, ToolStarted, TurnFinished
@@ -43,6 +45,44 @@ def start_pair(
     return RecordingTransport([
         tool_response(protocol, background("formats"), background("options", "Plan")), respond, respond, respond,
     ])
+
+
+@pytest.mark.parametrize("in_background", [True, False])
+async def test_parallel_explore_from_the_terminal_event_loop(in_background: bool) -> None:
+    findings = {"Inspect architecture.": "Entry at cli.py:10.", "Inspect tests.": "Fixtures in support.py."}
+    calls = [
+        call(name, "agent", subagent_type="Explore", prompt=prompt, run_in_background=in_background)
+        for name, prompt in zip(("architecture", "tests"), findings, strict=True)
+    ]
+
+    def respond(request: httpx.Request) -> ControlledSSE:
+        prompt = request_messages("anthropic", request)[-1]["content"]
+        if isinstance(prompt, str) and prompt in findings:
+            return text_response("anthropic", findings[prompt])
+        if b"Read-only investigations are running." in request.content:
+            return text_response("anthropic", "WAIT")
+        results = dict(result_pairs("anthropic", request))
+        if in_background and "join" not in results:
+            ids = [result["details"]["task_id"] for result in results.values()]
+            return tool_response("anthropic", call("join", "agent", action="wait", task_ids=ids))
+        return text_response("anthropic", "Both investigations complete.")
+
+    transport = RecordingTransport([tool_response("anthropic", *calls), respond, respond, respond, respond])
+    app = RepluxApp(create_agent(provider_config(), transport=transport), model="test")
+
+    async def drive(pilot: Pilot[object]) -> None:
+        app.query_one("#prompt", TextArea).text = "Investigate the architecture and tests in parallel."
+        await pilot.press("enter")
+        await asyncio.wait_for(app.workers.wait_for_complete(), 5)
+        await pilot.pause()
+        assert "Both investigations complete." in screen_text(app)
+        app.exit()
+
+    # Textual's terminal entry point enables eager tasks on Python 3.12+. run_test() uses the test loop.
+    await app.run_async(headless=True, auto_pilot=drive)
+    final = transport.requests[-1]
+    assert_tool_pairs("anthropic", final, ["architecture", "tests"] + (["join"] if in_background else []))
+    assert all(final.content.count(finding.encode()) == 1 for finding in findings.values())
 
 
 @pytest.mark.parametrize("protocol", ["anthropic", "openai"])

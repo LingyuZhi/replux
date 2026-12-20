@@ -266,10 +266,18 @@ class TaskManager:
     ) -> ToolResult:
         if error := self.capacity_error():
             return error
+        # An eager task factory can enter the worker before create_task returns.
+        registered = asyncio.Event()
+
+        async def run_registered() -> AgentResult:
+            await registered.wait()
+            return await run()
+
         self.traces.tasks[request.task_id] = trace
-        worker = asyncio.create_task(run(), name=request.task_id)
+        worker = asyncio.create_task(run_registered(), name=request.task_id)
         task = Task(request, trace, worker)
         self._tasks[request.task_id] = task
+        registered.set()
         if not request.background:
             await task.wait_foreground()
         if task.request.background:
