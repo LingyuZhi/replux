@@ -107,7 +107,7 @@ Replux 使用启动时的目录作为工作区。输入 `/status` 查看当前�
 
 ### 04 · 自选模型
 
-支持 Anthropic Messages 和 OpenAI Responses。用 `/model` 切换模型，保留当前对话。
+支持 Anthropic Messages 和 OpenAI Responses。用 `/model` 切换模型和推理强度，保留当前对话。
 
 ### 05 · 掌握操作权限
 

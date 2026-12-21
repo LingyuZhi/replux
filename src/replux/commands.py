@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import re
 from typing import Literal, Protocol
 
+from replux.config import REASONING_EFFORTS, ReasoningEffort
 from replux.environment import current_git_branch
 from replux.llm import AgentMode, LLMClient
 from replux.permissions import PERMISSION_MODES, PermissionMode, validate_permission_mode
@@ -129,7 +130,7 @@ class UIController(Protocol):
     def show_permission_mode(self) -> None: ...
     def switch_permission_mode(self, mode: PermissionMode) -> None: ...
     def show_model_menu(self) -> None: ...
-    def switch_model(self, model: str) -> None: ...
+    def switch_model(self, model: str, effort: ReasoningEffort | None = None) -> None: ...
     def submit_task(self, text: str, *, kind: TaskKind = "reply") -> None: ...
     def queue_compaction(self, focus: str) -> None: ...
 
@@ -285,12 +286,23 @@ def _compact(context: CommandContext) -> None:
         context.ui.submit_task(focus, kind="compact")
 
 
+def _model_candidates(context: CommandContext) -> ArgumentCandidates:
+    parts = re.split(r"\s+", context.input.arguments.lstrip())
+    if len(parts) == 1:
+        return ArgumentCandidates(parts[0], context.agent.model_choices, allow_custom=True)
+    if len(parts) == 2:
+        return ArgumentCandidates(parts[1], REASONING_EFFORTS, preceding=f"{parts[0]} ")
+    return ArgumentCandidates("", ())
+
+
 def _model(context: CommandContext) -> None:
     parts = context.input.arguments.split()
     if not parts:
         context.ui.show_model_menu()
     elif len(parts) == 1:
         context.ui.switch_model(parts[0])
+    elif len(parts) == 2 and parts[1] in REASONING_EFFORTS:
+        context.ui.switch_model(parts[0], parts[1])
     else:
         raise InvalidArguments
 
@@ -550,9 +562,9 @@ def create_command_registry(skills: SkillCatalog | None = None) -> CommandRegist
         type="local.ui", handler=lambda ctx: ctx.ui.open_menu("memory"),
     ))
     registry.register(Command(
-        name="model", description="Switch models and keep this conversation.", usage="/model [id]",
-        type="local.ui", handler=_model, argument_hint="Pick a model or enter its full ID for this run.",
-        candidates=lambda ctx: ArgumentCandidates(ctx.input.arguments, ctx.agent.model_choices, allow_custom=True),
+        name="model", description="Choose a model and reasoning effort for this run.", usage="/model [id [effort]]",
+        type="local.ui", handler=_model, candidates=_model_candidates,
+        argument_hint="Effort: " + ", ".join(REASONING_EFFORTS) + ". Omit it to keep the current setting.",
     ))
     registry.register(Command(
         name="permission", aliases=("permissions",), description="Show or change the permission mode.",

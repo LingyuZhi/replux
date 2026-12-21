@@ -2,8 +2,7 @@
 
 Environment references, pipelines, read-only redirections, and AND lists are supported here.
 Re-quoting parsed words keeps checked argument boundaries identical to execution.
-Command rules follow the Bash, coreutils, grep, ripgrep, find, and Git manuals;
-see PLAN_MODE.md for sources and the supported subset.
+Command rules follow the Bash, coreutils, grep, ripgrep, find, and Git manuals.
 """
 
 import asyncio

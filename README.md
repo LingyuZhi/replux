@@ -107,7 +107,7 @@ Use `/session` to pick up a previous conversation in this directory. Use `/memor
 
 ### 04 · Choose your model
 
-Connect through Anthropic Messages or OpenAI Responses. Use `/model` to switch models without losing your place in the conversation.
+Connect through Anthropic Messages or OpenAI Responses. Switch models and reasoning effort with `/model` without losing your place in the conversation.
 
 ### 05 · Stay in control of permissions
 

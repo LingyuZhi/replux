@@ -246,7 +246,7 @@ async def test_help_lists_current_commands_usage_and_argument_hints(query: str) 
         usages = [
             "/help (/h)", "/status", "/plan [task]", "/work [task]", "/review [focus] · idle only",
             "/compact [focus] (/compress)",
-            "/session (/sessions)", "/memory", "/model [id] · idle only",
+            "/session (/sessions)", "/memory", "/model [id [effort]] · idle only",
             "/permission [mode] (/permissions)", "/mcp",
             "/clear (/new) · idle only", "/exit (/quit) · idle only",
         ]
@@ -298,6 +298,7 @@ async def test_status_uses_the_current_model_and_workspace_after_resuming_a_sess
     ("/sessions new", "Usage: /session"),
     ("/memory extract", "Usage: /memory"),
     ("/model first second", "Usage: /model"),
+    ("/model first high extra", "Usage: /model"),
     ("/permissions strict extra", "Usage: /permission"),
     ("/mcp tools", "Usage: /mcp"),
     ("/mcp reconnect   ", "Usage: /mcp"),

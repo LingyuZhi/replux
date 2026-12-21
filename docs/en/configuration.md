@@ -28,11 +28,12 @@ providers:
 
 ## Change model or reasoning effort
 
-When idle, type `/model`. Use the arrow keys to select a model and press Enter to confirm or Esc to cancel. Set reasoning effort with `thinking` in the configuration file.
+When idle, type `/model`. Use the arrow keys to select a model and press Enter. Select the effort and press Enter again to confirm both choices. To change only the effort, accept the current model first. Esc cancels both selections at either step.
 
 | Command | Effect |
 | --- | --- |
 | `/model <id>` | Change the model and keep the current effort. |
+| `/model <id> <effort>` | Change both for the next turn. |
 | `/status` | Check your model, requested effort and context budget. |
 
 The new settings keep your conversation, endpoint, key and context window. They persist across `/new` and `/session` until restart. A skill can select its own model.
@@ -45,7 +46,7 @@ Effort can be `auto`, `low`, `medium`, `high`, `xhigh` or `max`. Omitting `think
 
 Set `context_window` to a positive token count, default `128000`. This sets the budget Replux uses for estimates, summaries and memory extraction. The regular output limit stays the same.
 
-The status line shows an estimate such as `Context ~64k / 256k`. It includes cached input, counts the draft when idle and shows the active step while running. A warning appears at 80% usage.
+The status line shows an estimate such as `Context ~64k / 256k (25%)`. It includes cached input, counts the draft when idle and shows the active step while running. Percentages appear at 80 columns or wider. A warning appears at 80% usage.
 
 Two optional model IDs use the same provider and credentials.
 

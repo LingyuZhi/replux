@@ -21,7 +21,7 @@ from openai.types.responses.response_input_param import ResponseInputItemParam
 
 from replux.agent_definitions import DEFAULT_MAX_STEPS, agent_directories, agent_selector
 from replux.compaction import compaction_boundary, extract_summary, summary_prompt
-from replux.config import MCPServerConfig, ProviderConfig, load_permissions_config
+from replux.config import MCPServerConfig, ProviderConfig, ReasoningEffort, load_permissions_config
 from replux.context_budget import ContextBudget, message_tokens
 from replux.environment import session_environment
 from replux.event_stream import TurnEvents
@@ -440,7 +440,6 @@ class Agent(LLMClient, Generic[ContextItem]):
     ) -> None:
         self._base_adapter = self._adapter = adapter
         self.model_choices = adapter.model_choices
-        self.reasoning_effort = adapter.reasoning_effort
         self._tools = tools
         self._plugin_roots = plugin_roots
         self._active_stream: TurnEvents | None = None
@@ -740,16 +739,22 @@ class Agent(LLMClient, Generic[ContextItem]):
     def base_model(self) -> str:
         return self._base_adapter.model
 
-    def switch_model(self, model: str) -> None:
+    @property
+    def reasoning_effort(self) -> ReasoningEffort:
+        return self._adapter.reasoning_effort
+
+    def switch_model(self, model: str, effort: ReasoningEffort | None = None) -> None:
         self._require_idle("Wait for the active Turn to finish before switching models.")
-        if model == self._base_adapter.model:
-            return
-        self._base_adapter = self._base_adapter.for_model(model)
-        if model not in self.model_choices:
-            self.model_choices += (model,)
+        if model != self.base_model:
+            self._base_adapter = self._base_adapter.for_model(model)
+            if model not in self.model_choices:
+                self.model_choices += (model,)
+            self._sync_active_skills()
+        if effort is not None and effort != self.reasoning_effort:
+            self._base_adapter = self._base_adapter.with_effort(effort)
+            self._adapter = self._adapter.with_effort(effort)
         if self._memory_updates is not None:
             self._memory_updates.adapter = self._base_adapter
-        self._sync_active_skills()
 
     def skill_model(self, default: str, skill: Skill | None = None) -> str:
         return self._chat.skill_model(default, skill)

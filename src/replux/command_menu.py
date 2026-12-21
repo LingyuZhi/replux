@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import OptionList, Static, TextArea
 
 from replux.commands import Command, CommandDispatcher, CommandParser, ParsedCommand
+from replux.config import REASONING_EFFORTS, ReasoningEffort
 from replux.permissions import PERMISSION_MODES, PermissionMode
 
 
@@ -160,6 +161,7 @@ Choice = TypeVar("Choice", bound=str)
 
 class ChoiceMenu(ModalScreen[Choice | None], Generic[Choice]):
     BINDINGS = [Binding("escape", "cancel", "Cancel", priority=True)]
+    hint = "↑/↓ select · Enter confirm · Esc cancel"
     DEFAULT_CSS = """
     ChoiceMenu { align: center middle; }
     ChoiceMenu > Vertical {
@@ -185,11 +187,12 @@ class ChoiceMenu(ModalScreen[Choice | None], Generic[Choice]):
         with Vertical():
             yield Static(f"{self.heading}: {self.current}", classes="heading", markup=False)
             rows = []
+            width = max(map(len, self.choices)) if self.descriptions else 0
             for choice in self.choices:
-                label = f"{choice:<17}  {self.descriptions[choice]}" if self.descriptions else choice
+                label = f"{choice:<{width}}  {self.descriptions[choice]}" if self.descriptions else choice
                 rows.append(f"{'✓' if choice == self.current else ' '} {label}")
             yield OptionList(*rows, compact=True, markup=False)
-            yield Static("↑/↓ select · Enter confirm · Esc cancel", classes="hint")
+            yield Static(self.hint, classes="hint")
 
     def on_mount(self) -> None:
         self.query_one(OptionList).highlighted = self.choices.index(self.current)
@@ -204,3 +207,17 @@ class ChoiceMenu(ModalScreen[Choice | None], Generic[Choice]):
 class PermissionModeMenu(ChoiceMenu[PermissionMode]):
     def __init__(self, current: PermissionMode) -> None:
         super().__init__("Permission mode", current, PERMISSION_MODES, _MODE_DESCRIPTIONS)
+
+
+class ReasoningEffortMenu(ChoiceMenu[ReasoningEffort]):
+    hint = f"Supported levels vary by model.\n{ChoiceMenu.hint}"
+
+    def __init__(self, model: str, current: ReasoningEffort) -> None:
+        super().__init__(f"Reasoning effort (2/2) · {model}", current, REASONING_EFFORTS, {
+            "auto": "Use the provider default.",
+            "low": "Favor faster replies.",
+            "medium": "Balance speed and reasoning.",
+            "high": "Allow more time for reasoning.",
+            "xhigh": "Request extra reasoning time.",
+            "max": "Request the highest effort.",
+        })

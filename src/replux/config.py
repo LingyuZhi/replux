@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 from urllib.parse import urlsplit
 
 from anthropic.types import ThinkingConfigParam
@@ -33,6 +33,8 @@ _BAILIAN_MODELS = (
     "deepseek-v4-pro", "glm-5.3", "kimi-k3.1-pro",
 )
 ThinkingEffort = Literal["low", "medium", "high", "xhigh", "max"]
+ReasoningEffort = Literal["auto", ThinkingEffort]
+REASONING_EFFORTS: tuple[ReasoningEffort, ...] = get_args(ReasoningEffort)
 _PERMISSIONS_FIELDS = frozenset({"mode", "allowed_paths", "allow", "ask", "deny"})
 
 
@@ -276,9 +278,9 @@ def load_config(path: Path | None = None) -> ProviderConfig:
     if "thinking" in values:
         value = values["thinking"]
         if isinstance(value, str):
-            if value not in {"auto", "low", "medium", "high", "xhigh", "max"}:
+            if value not in REASONING_EFFORTS:
                 raise ConfigError("thinking must be auto, low, medium, high, xhigh, or max.")
-            effort = cast(ThinkingEffort, value) if value != "auto" else None
+            effort = value if value != "auto" else None
         else:
             if name is not None:
                 raise ConfigError("thinking must be auto, low, medium, high, xhigh, or max.")

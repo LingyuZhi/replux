@@ -22,7 +22,7 @@ from openai.types.responses.response_function_call_output_item_list_param import
 from openai.types.responses.response_input_param import ResponseInputItemParam
 from pydantic import TypeAdapter, ValidationError
 
-from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ThinkingEffort
+from replux.config import DEFAULT_ANTHROPIC_MAX_OUTPUT_TOKENS, ProviderConfig, ReasoningEffort, ThinkingEffort
 from replux.context_budget import ContextBudget, RequestInput
 from replux.event_stream import ReplyStream
 from replux.events import (
@@ -237,14 +237,17 @@ class LLMClient(ABC):
     skills: "SkillCatalog" = {}
     session: "Session"
     model_choices: tuple[str, ...] = ()
-    reasoning_effort: str = "auto"
+
+    @property
+    def reasoning_effort(self) -> ReasoningEffort:
+        return "auto"
 
     @property
     def base_model(self) -> str | None:
         return None
 
-    def switch_model(self, model: str) -> None:
-        """Select a base model for this run without starting a new Conversation."""
+    def switch_model(self, model: str, effort: ReasoningEffort | None = None) -> None:
+        """Select a base model and optionally change reasoning effort for this run."""
         raise NotImplementedError
 
     def switch_session(self, session_id: str | None = None) -> list["SavedTurn"]:
@@ -412,8 +415,14 @@ class ProtocolAdapter(ABC, Generic[ContextItem]):
         return self._config.model_choices
 
     @property
-    def reasoning_effort(self) -> str:
+    def reasoning_effort(self) -> ReasoningEffort:
         return self._config.thinking_effort or "auto"
+
+    def with_effort(self, effort: ReasoningEffort) -> Self:
+        """Changing effort alone preserves the model's replay and token estimates."""
+        adapter = copy(self)
+        adapter._config = replace(self._config, thinking_effort=None if effort == "auto" else effort)
+        return adapter
 
     def for_model(self, model: str) -> Self:
         """Share the provider client, keeping replay and token estimates local to this model."""

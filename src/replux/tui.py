@@ -24,10 +24,11 @@ from textual.worker import WorkerCancelled
 from textual.widgets import Collapsible, OptionList, Static, TextArea
 from textual.widgets.option_list import Option
 
-from replux.command_menu import ChoiceMenu, CommandMenu, PermissionModeMenu
+from replux.command_menu import ChoiceMenu, CommandMenu, PermissionModeMenu, ReasoningEffortMenu
 from replux.commands import (
     CommandDispatcher, CommandParser, CommandRegistry, CommandResult, TaskKind, create_command_registry,
 )
+from replux.config import ReasoningEffort
 from replux.context_budget import ContextBudget
 from replux.events import (
     AgentEvent, AgentFailed, AgentNotification, CompactionFinished, CompactionStarted, CompactionUsage, MCPWaitChanged,
@@ -555,15 +556,15 @@ class Composer(Vertical):
         with Vertical(id="statusline"):
             with Horizontal(id="model-info"):
                 yield Static(self._ui.model, id="current-model", markup=False)
-                yield Static(f" · {self._agent.reasoning_effort} · ", id="reasoning-effort", markup=False)
+                yield Static("", id="reasoning-effort", markup=False)
                 yield WorkingDirectory()
                 yield Static("", id="task-count", markup=False)
             with Horizontal(id="session-info"):
                 yield Static("", id="mode", markup=False)
                 yield Static(" · ", id="mode-separator", markup=False)
                 yield Static("", id="permission-mode", markup=False)
-                yield Static("", id="context-bar", markup=False)
                 yield Static("", id="context-budget", markup=False)
+                yield Static("", id="context-usage", markup=False)
                 yield Static("· / commands", id="commands-hint", markup=False)
 
     def update_modes(self) -> None:
@@ -598,7 +599,7 @@ class Composer(Vertical):
         single_line = width >= 128
         # Reserve room for the model and directory when both warnings are visible.
         self.set_class(width >= (140 if single_line else 72), "show-hint")
-        self.set_class(width >= 108, "wide")
+        self.set_class(width >= 80, "show-usage")
         self.set_class(single_line, "single-line")
         compact = width < 88
         if compact != self.has_class("compact"):
@@ -611,15 +612,15 @@ class Composer(Vertical):
         label = self.query_one("#current-model", Static)
         if label.content != model:
             label.update(model)
+        effort = self.query_one("#reasoning-effort", Static)
+        value = f" · {self._agent.reasoning_effort} · "
+        if effort.content != value:
+            effort.update(value)
         budget = self._agent.context_budget(draft if CommandParser.parse(draft) is None else "")
         if budget == self._budget:
             return
         self._budget = budget
         self._show_token_counts(budget)
-        filled = min(10, round(10 * budget.input_tokens / budget.context_window))
-        bar = self.query_one("#context-bar", Static)
-        bar.update("█" * filled + "░" * (10 - filled))
-        bar.set_class(budget.should_compact, "warning")
 
     def _show_token_counts(self, budget: ContextBudget) -> None:
         label = "Context"
@@ -628,6 +629,10 @@ class Composer(Vertical):
         indicator = self.query_one("#context-budget", Static)
         indicator.update(f"{label} ~{_token_count(budget.input_tokens)} / {_token_count(budget.context_window)}")
         indicator.set_class(budget.should_compact, "warning")
+        percent = 100 * budget.input_tokens // budget.context_window
+        usage = self.query_one("#context-usage", Static)
+        usage.update("(<1%)" if percent == 0 and budget.input_tokens else f"({percent}%)")
+        usage.set_class(budget.should_compact, "warning")
 
     @property
     def elapsed(self) -> float:
@@ -735,14 +740,13 @@ class RepluxApp(App[None]):
     #task-count { color: #c6b8eb; }
     #mode { color: #92cfaa; text-style: bold; }
     #mode.plan { color: #c6b8eb; }
-    #context-bar, #context-budget, #commands-hint { margin-left: 2; }
+    #context-budget, #commands-hint { margin-left: 2; }
     #statusline #context-budget { width: 1fr; text-align: right; }
-    #context-bar { display: none; }
-    #composer.wide #context-bar { display: block; width: 1fr; text-align: right; }
-    #composer.wide #context-budget { width: auto; }
+    #context-usage { display: none; margin-left: 1; color: #92cfaa; }
+    #composer.show-usage #context-usage { display: block; }
     #composer.single-line #statusline { layout: horizontal; height: 1; }
     #composer.single-line #model-info { width: 1fr; margin-right: 2; }
-    #composer.single-line #session-info, #composer.single-line #context-bar { width: auto; }
+    #composer.single-line #session-info, #composer.single-line #context-budget { width: auto; }
     #composer.compact #statusline { padding: 0 1; }
     #composer.compact #context-budget, #composer.compact #commands-hint { margin-left: 1; }
     #commands-hint { display: none; }
@@ -1075,20 +1079,26 @@ class RepluxApp(App[None]):
             self.notify("Work Mode. Submit a new task to implement changes.")
 
     def show_model_menu(self) -> None:
-        def choose(model: str | None) -> None:
-            if model is not None:
-                self.switch_model(model)
+        def choose_model(model: str | None) -> None:
+            if model is None:
+                return
+
+            def choose_effort(effort: ReasoningEffort | None) -> None:
+                if effort is not None:
+                    self.switch_model(model, effort)
+
+            self.push_screen(ReasoningEffortMenu(model, self._agent.reasoning_effort), choose_effort)
 
         self._composer.prompt.clear()
-        self.push_screen(ChoiceMenu("Base model", self.model, self._agent.model_choices), choose)
+        self.push_screen(ChoiceMenu("Base model (1/2)", self.model, self._agent.model_choices), choose_model)
 
-    def switch_model(self, model: str) -> None:
-        self._agent.switch_model(model)
+    def switch_model(self, model: str, effort: ReasoningEffort | None = None) -> None:
+        self._agent.switch_model(model, effort)
         self._composer.prompt.clear()
         self._composer.update_budget()
         self.query_one("#startup-model", Static).update(model)
         active = self._agent.skill_model(model)
-        message = f"Base model set to {model}."
+        message = f"Base model: {model} · Reasoning effort: {self._agent.reasoning_effort}."
         if active != model:
             message += f" Active Skill uses {active}."
         self.notify(message, markup=False)

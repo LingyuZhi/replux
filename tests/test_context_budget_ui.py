@@ -41,7 +41,8 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
         assert len(status) == (1 if width >= 128 else 2)
         assert "nova-code · auto · ~/workspace" in status[0]
         assert ("/ commands" in line) == (width >= 80)
-        assert ("░" in line) == (width >= 120)
+        assert "░" not in line and "█" not in line
+        assert ("%" in line) == (width >= 80)
         red, green, blue = text_color(app, "Work Mode")
         assert green > max(red, blue)
         normal = text_color(app, "Context")
@@ -55,8 +56,10 @@ async def test_statusline_keeps_mode_and_both_warnings_visible_as_the_draft_grow
         assert blue > red > green
         warning = text_color(app, "High")
         assert warning != normal and warning == text_color(app, "bypassPermissions")
-        if width >= 120:
-            assert "██████████" in line
+        if width >= 80:
+            percent = 100 * agent.context_budget(prompt.text).input_tokens // config.context_window
+            assert percent > 100 and f"({percent}%)" in line
+            assert text_color(app, f"({percent}%)") == warning
         prompt.text = "/status"
         await pilot.pause()
         assert "High" not in screen_lines(app)[-1] and not transport.requests
@@ -79,6 +82,7 @@ async def test_resizing_keeps_both_warnings_and_the_complete_context_window() ->
                 assert item in line
             model_row = widget_rows(app, "#statusline")[0]
             assert config.model in model_row and "workspace" in model_row
+            assert ("(80%)" in line) == (width >= 80)
             assert ("/ commands" in line) == (width not in {56, 128})
 
 
