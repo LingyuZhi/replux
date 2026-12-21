@@ -32,7 +32,7 @@ async def test_startup_guides_scroll_with_the_transcript() -> None:
     app = RepluxApp(create_client(config, transport=transport), model=config.model)
     async with app.run_test(size=(56, 24)) as pilot:
         screen = screen_text(app)
-        for item in ("▄█▄", f"Replux v{version('replux')}", config.model, "~/workspace", "/help", "/session"):
+        for item in ("▄█▄", ">_", f"Replux v{version('replux')}", config.model, "~/workspace", "/help", "/session"):
             assert item in screen
         await pilot.press("h", "i", "enter")
         await asyncio.wait_for(app.workers.wait_for_complete(), 3)

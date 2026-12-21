@@ -52,9 +52,9 @@ from replux.transcript import ThinScrollBarRender, TranscriptScroll
 
 SPARK_LOGO = "\n".join((
     "     ▄█▄     ",
-    "  ▄▄█████▄▄  ",
-    "████  █  ████",
-    "  ▀▀█████▀▀  ",
+    "   ▄█████▄   ",
+    "▐██▌  >_ ▐██▌",
+    "   ▀█████▀   ",
     "     ▀█▀     ",
 ))
 

@@ -1,6 +1,10 @@
 # Personal documents
 my_docs/
 docs/
+!/docs/
+/docs/*
+!/docs/en/
+!/docs/zh-CN/
 
 # Developing AGENTS.md
 AGENTS.md
